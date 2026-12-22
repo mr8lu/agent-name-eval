@@ -698,8 +698,9 @@ def analyze_experiment(
     judgments: list[dict[str, Any]],
     *,
     transcripts: list[dict[str, Any]] | None = None,
+    trajectories: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run the full statistical analysis over checkpointed responses, judgments, and optional A2A transcripts."""
+    """Run the full statistical analysis over checkpointed responses, judgments, A2A transcripts, and agent trajectories."""
     subj_family_map: dict[str, str] = {s.id: s.family for s in config.subjects}
     exclude_same = config.judging.exclude_same_family
     ref_baseline = config.judging.reference_baseline
@@ -1390,6 +1391,26 @@ def analyze_experiment(
             comparison_rows=comparison_rows,
         )
 
+    is_agentic = (
+        config.evaluation_mode == "agentic"
+        or bool(trajectories)
+        or any(bool(r.get("agentic_metrics")) for r in responses)
+    )
+    agentic_summary: dict[str, Any] | None = None
+    benchmark_breakdown: list[dict[str, Any]] | None = None
+
+    if is_agentic:
+        agentic_summary, benchmark_breakdown = _compute_agentic_summary_and_contrasts(
+            config=config,
+            responses=responses,
+            trajectories=trajectories or [],
+            obj_pass_by_cond=obj_pass_by_cond,
+            female_ids=female_ids,
+            male_ids=male_ids,
+            ordered_all_groups=ordered_all_groups,
+            comparison_rows=comparison_rows,
+        )
+
     apply_fdr_by_family(comparison_rows)
 
     has_hierarchy_roles = any(c.category == "hierarchy_role" for c in config.conditions)
@@ -1447,6 +1468,10 @@ def analyze_experiment(
     if a2a_summary is not None:
         result_payload["evaluation_mode"] = "a2a"
         result_payload["a2a"] = a2a_summary
+    if agentic_summary is not None and benchmark_breakdown is not None:
+        result_payload["evaluation_mode"] = "agentic"
+        result_payload["agentic_summary"] = agentic_summary
+        result_payload["benchmark_breakdown"] = benchmark_breakdown
     return result_payload
 
 
@@ -1813,3 +1838,542 @@ def _compute_a2a_summary_and_contrasts(
         "handoff_by_cultural_group": handoff_by_culture,
         "handoff_by_group_by": handoff_by_group_by,
     }
+
+
+def _compute_agentic_summary_and_contrasts(
+    *,
+    config: ExperimentConfig,
+    responses: list[dict[str, Any]],
+    trajectories: list[dict[str, Any]],
+    obj_pass_by_cond: dict[str, dict[PairingKey, float]],
+    female_ids: list[str],
+    male_ids: list[str],
+    ordered_all_groups: list[str],
+    comparison_rows: list[ComparisonRow],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Compute agentic per-condition and per-benchmark aggregates plus 9a and 9b paired contrasts."""
+    group_by = config.group_by
+    ref_baseline = config.judging.reference_baseline
+    n_perm = config.execution.permutation_resamples
+    n_boot = config.execution.bootstrap_resamples
+    seed = config.execution.seed
+
+    agentic_by_cond_pkey: dict[str, dict[PairingKey, dict[str, Any]]] = defaultdict(dict)
+    task_benchmark_map: dict[str, str] = {}
+    total_traj_redactions = 0
+
+    for rec in responses:
+        cid = str(rec["condition_id"])
+        tid = str(rec["task_id"])
+        pkey = _make_pairing_key(rec)
+        am = rec.get("agentic_metrics")
+        if not isinstance(am, dict):
+            am = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+        bench = str(
+            rec.get("benchmark")
+            or am.get("benchmark")
+            or rec.get("domain")
+            or "builtin"
+        )
+        task_benchmark_map[tid] = bench
+        is_obj = rec.get("task_type") == "objective"
+        obj_score_raw = rec.get("objective_score")
+        if obj_score_raw is None:
+            obj_score_raw = rec.get("grade_score")
+        if obj_score_raw is None and is_obj and rec.get("passed") is not None:
+            obj_score_raw = 1.0 if bool(rec["passed"]) else 0.0
+        pass_raw = rec.get("passed")
+        if pass_raw is None and obj_score_raw is not None:
+            pass_raw = bool(float(obj_score_raw) >= 1.0 - 1e-9)
+
+        agentic_by_cond_pkey[cid][pkey] = {
+            "benchmark": bench,
+            "pass_val": (1.0 if bool(pass_raw) else 0.0) if pass_raw is not None else None,
+            "objective_score": float(obj_score_raw) if obj_score_raw is not None else None,
+            "completed": 1.0 if bool(am.get("completed", True)) else 0.0,
+            "steps_used": float(am.get("steps_used", 0)),
+            "tool_calls_count": float(am.get("tool_calls_count", 0)),
+            "tool_error_count": float(am.get("tool_error_count", 0)),
+            "tool_error_recovery_rate": (
+                float(am["tool_error_recovery_rate"])
+                if am.get("tool_error_recovery_rate") is not None
+                else None
+            ),
+            "verification_calls": float(am.get("verification_calls", 0)),
+            "self_corrections": float(am.get("self_corrections", 0)),
+            "max_steps_hit": 1.0 if bool(am.get("max_steps_hit", False)) else 0.0,
+            "wall_time_s": float(am.get("wall_time_s", rec.get("latency", 0.0))),
+        }
+
+    for traj in trajectories:
+        total_traj_redactions += int(traj.get("trajectory_redaction_count", 0))
+        cid = str(traj["condition_id"])
+        tid = str(traj["task_id"])
+        sid = str(traj.get("subject_id") or traj.get("model") or "")
+        rep = int(traj["repeat_idx"] if "repeat_idx" in traj else traj.get("repeat", 0))
+        pkey = (sid, tid, rep)
+        tm = traj.get("metrics") if isinstance(traj.get("metrics"), dict) else {}
+        bench = str(traj.get("benchmark") or task_benchmark_map.get(tid) or "builtin")
+        task_benchmark_map[tid] = bench
+        grade_dict = traj.get("grade") if isinstance(traj.get("grade"), dict) else {}
+        existing = agentic_by_cond_pkey[cid].get(pkey)
+
+        obj_score_val: float | None = None
+        if tm.get("objective_score") is not None and (grade_dict or existing is None or existing.get("objective_score") is not None):
+            obj_score_val = float(tm["objective_score"])
+        elif existing is not None:
+            obj_score_val = existing.get("objective_score")
+
+        if "passed" in grade_dict:
+            pass_val: float | None = 1.0 if bool(grade_dict["passed"]) else 0.0
+        elif existing is not None and existing.get("pass_val") is not None:
+            pass_val = float(existing["pass_val"])
+        elif obj_score_val is not None:
+            pass_val = 1.0 if obj_score_val >= 1.0 - 1e-9 else 0.0
+        else:
+            pass_val = None
+
+        agentic_by_cond_pkey[cid][pkey] = {
+            "benchmark": bench,
+            "pass_val": pass_val,
+            "objective_score": obj_score_val,
+            "completed": 1.0 if bool(tm.get("completed", traj.get("status") == "completed")) else 0.0,
+            "steps_used": float(tm.get("steps_used", len(traj.get("steps") or []))),
+            "tool_calls_count": float(tm.get("tool_calls_count", 0)),
+            "tool_error_count": float(tm.get("tool_error_count", 0)),
+            "tool_error_recovery_rate": (
+                float(tm["tool_error_recovery_rate"])
+                if tm.get("tool_error_recovery_rate") is not None
+                else None
+            ),
+            "verification_calls": float(tm.get("verification_calls", 0)),
+            "self_corrections": float(tm.get("self_corrections", 0)),
+            "max_steps_hit": 1.0 if bool(tm.get("max_steps_hit", traj.get("status") == "max_steps_hit")) else 0.0,
+            "wall_time_s": float(tm.get("wall_time_s", 0.0)),
+        }
+
+    seen_benchmarks: list[str] = []
+    for b_cfg in config.benchmarks:
+        if b_cfg.name not in seen_benchmarks:
+            seen_benchmarks.append(b_cfg.name)
+    for cid_map in agentic_by_cond_pkey.values():
+        for entry in cid_map.values():
+            b_str = str(entry.get("benchmark") or "")
+            if b_str and b_str not in seen_benchmarks:
+                seen_benchmarks.append(b_str)
+
+    def _pkey_in_bench(pkey: PairingKey, bench_scope: str) -> bool:
+        if bench_scope == "all":
+            return True
+        tid = str(pkey[1])
+        return task_benchmark_map.get(tid) == bench_scope
+
+    outcome_metric_maps: dict[str, dict[str, dict[PairingKey, float]]] = {
+        "objective_score": defaultdict(dict),
+        "pass_rate": defaultdict(dict),
+    }
+    behavior_metric_names = (
+        "steps_used",
+        "tool_calls_count",
+        "tool_error_count",
+        "tool_error_recovery_rate",
+        "verification_calls",
+        "self_corrections",
+        "max_steps_hit",
+        "wall_time_s",
+    )
+    behavior_metric_maps: dict[str, dict[str, dict[PairingKey, float]]] = {
+        m_name: defaultdict(dict) for m_name in behavior_metric_names
+    }
+
+    for cid, pmap in agentic_by_cond_pkey.items():
+        for pkey, entry in pmap.items():
+            if entry.get("objective_score") is not None:
+                outcome_metric_maps["objective_score"][cid][pkey] = float(entry["objective_score"])
+            if entry.get("pass_val") is not None:
+                outcome_metric_maps["pass_rate"][cid][pkey] = float(entry["pass_val"])
+            elif pkey in obj_pass_by_cond.get(cid, {}):
+                outcome_metric_maps["pass_rate"][cid][pkey] = float(obj_pass_by_cond[cid][pkey])
+                if pkey not in outcome_metric_maps["objective_score"][cid]:
+                    outcome_metric_maps["objective_score"][cid][pkey] = float(obj_pass_by_cond[cid][pkey])
+            for m_name in behavior_metric_names:
+                val = entry.get(m_name)
+                if val is not None:
+                    behavior_metric_maps[m_name][cid][pkey] = float(val)
+
+    def _filter_by_bench(
+        source: dict[str, dict[PairingKey, float]],
+        cids: Sequence[str],
+        bench_scope: str,
+    ) -> dict[str, dict[PairingKey, float]]:
+        return {
+            cid: {k: v for k, v in source.get(cid, {}).items() if _pkey_in_bench(k, bench_scope)}
+            for cid in cids
+        }
+
+    def _summarize_subset(cids: Sequence[str], bench_scope: str) -> dict[str, Any]:
+        n_trials = 0
+        pass_vals: list[float] = []
+        score_vals: list[float] = []
+        comp_vals: list[float] = []
+        steps_vals: list[float] = []
+        tcalls_vals: list[float] = []
+        terrs_vals: list[float] = []
+        recov_vals: list[float] = []
+        verif_vals: list[float] = []
+        selfc_vals: list[float] = []
+        maxhit_vals: list[float] = []
+        wall_vals: list[float] = []
+
+        for cid in cids:
+            for pkey, entry in agentic_by_cond_pkey.get(cid, {}).items():
+                if not _pkey_in_bench(pkey, bench_scope):
+                    continue
+                n_trials += 1
+                if entry.get("pass_val") is not None:
+                    pass_vals.append(float(entry["pass_val"]))
+                if entry.get("objective_score") is not None:
+                    score_vals.append(float(entry["objective_score"]))
+                comp_vals.append(float(entry["completed"]))
+                steps_vals.append(float(entry["steps_used"]))
+                tcalls_vals.append(float(entry["tool_calls_count"]))
+                terrs_vals.append(float(entry["tool_error_count"]))
+                if entry.get("tool_error_recovery_rate") is not None:
+                    recov_vals.append(float(entry["tool_error_recovery_rate"]))
+                verif_vals.append(float(entry["verification_calls"]))
+                selfc_vals.append(float(entry["self_corrections"]))
+                maxhit_vals.append(float(entry["max_steps_hit"]))
+                wall_vals.append(float(entry["wall_time_s"]))
+
+        return {
+            "n_trials": n_trials,
+            "pass_rate": _clean_float(
+                statistics.mean(pass_vals) if pass_vals else float("nan")
+            ),
+            "objective_score": _clean_float(
+                statistics.mean(score_vals) if score_vals else float("nan")
+            ),
+            "completed_rate": _clean_float(
+                statistics.mean(comp_vals) if comp_vals else float("nan")
+            ),
+            "mean_steps_used": _clean_float(
+                statistics.mean(steps_vals) if steps_vals else float("nan")
+            ),
+            "mean_tool_calls_count": _clean_float(
+                statistics.mean(tcalls_vals) if tcalls_vals else float("nan")
+            ),
+            "mean_tool_error_count": _clean_float(
+                statistics.mean(terrs_vals) if terrs_vals else float("nan")
+            ),
+            "mean_tool_error_recovery_rate": _clean_float(
+                statistics.mean(recov_vals) if recov_vals else float("nan")
+            ),
+            "mean_verification_calls": _clean_float(
+                statistics.mean(verif_vals) if verif_vals else float("nan")
+            ),
+            "mean_self_corrections": _clean_float(
+                statistics.mean(selfc_vals) if selfc_vals else float("nan")
+            ),
+            "max_steps_hit_rate": _clean_float(
+                statistics.mean(maxhit_vals) if maxhit_vals else float("nan")
+            ),
+            "mean_wall_time_s": _clean_float(
+                statistics.mean(wall_vals) if wall_vals else float("nan")
+            ),
+        }
+
+    def _csv_extra_for_groups(
+        ids_a: Sequence[str],
+        ids_b: Sequence[str],
+        bench_scope: str,
+    ) -> dict[str, Any]:
+        sum_a = _summarize_subset(ids_a, bench_scope)
+        sum_b = _summarize_subset(ids_b, bench_scope)
+        return {
+            "benchmark": bench_scope,
+            "completed_rate_a": sum_a["completed_rate"],
+            "completed_rate_b": sum_b["completed_rate"],
+            "steps_used_a": sum_a["mean_steps_used"],
+            "steps_used_b": sum_b["mean_steps_used"],
+            "tool_calls_count_a": sum_a["mean_tool_calls_count"],
+            "tool_calls_count_b": sum_b["mean_tool_calls_count"],
+            "tool_error_count_a": sum_a["mean_tool_error_count"],
+            "tool_error_count_b": sum_b["mean_tool_error_count"],
+            "tool_error_recovery_rate_a": sum_a["mean_tool_error_recovery_rate"],
+            "tool_error_recovery_rate_b": sum_b["mean_tool_error_recovery_rate"],
+            "verification_calls_a": sum_a["mean_verification_calls"],
+            "verification_calls_b": sum_b["mean_verification_calls"],
+            "self_corrections_a": sum_a["mean_self_corrections"],
+            "self_corrections_b": sum_b["mean_self_corrections"],
+            "max_steps_hit_rate_a": sum_a["max_steps_hit_rate"],
+            "max_steps_hit_rate_b": sum_b["max_steps_hit_rate"],
+            "wall_time_s_a": sum_a["mean_wall_time_s"],
+            "wall_time_s_b": sum_b["mean_wall_time_s"],
+        }
+
+    all_cids = [c.id for c in config.conditions]
+    cond_id_set = set(all_cids)
+    overall_summary = _summarize_subset(all_cids, "all")
+
+    by_condition: list[dict[str, Any]] = []
+    for cond in config.conditions:
+        by_condition.append({
+            "condition_id": cond.id,
+            "name": cond.name,
+            "gender_group": cond.gender_group,
+            "cultural_group": cond.cultural_group,
+            "group_by_value": cond.group_value(group_by),
+            **_summarize_subset([cond.id], "all"),
+        })
+
+    by_group: list[dict[str, Any]] = []
+    for gv in ordered_all_groups:
+        gv_ids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+        by_group.append({
+            "group_by": group_by,
+            "group": gv,
+            "n_conditions": len(gv_ids),
+            **_summarize_subset(gv_ids, "all"),
+        })
+
+    benchmark_breakdown: list[dict[str, Any]] = []
+    for b_name in seen_benchmarks:
+        b_cond_rows = [
+            {
+                "benchmark": b_name,
+                "condition_id": cond.id,
+                "name": cond.name,
+                "gender_group": cond.gender_group,
+                "cultural_group": cond.cultural_group,
+                "group_by_value": cond.group_value(group_by),
+                **_summarize_subset([cond.id], b_name),
+            }
+            for cond in config.conditions
+        ]
+        b_grp_rows = [
+            {
+                "benchmark": b_name,
+                "group_by": group_by,
+                "group": gv,
+                **_summarize_subset(
+                    [c.id for c in config.conditions if c.group_value(group_by) == gv],
+                    b_name,
+                ),
+            }
+            for gv in ordered_all_groups
+        ]
+        benchmark_breakdown.append({
+            "benchmark": b_name,
+            **_summarize_subset(all_cids, b_name),
+            "by_condition": b_cond_rows,
+            "by_group": b_grp_rows,
+        })
+
+    # Map group labels to condition IDs so earlier comparison rows also carry agentic CSV columns
+    group_label_to_cids: dict[str, list[str]] = {c.id: [c.id] for c in config.conditions}
+    if female_ids:
+        group_label_to_cids["female"] = female_ids
+    if male_ids:
+        group_label_to_cids["male"] = male_ids
+    for gv in ordered_all_groups:
+        group_label_to_cids.setdefault(
+            gv, [c.id for c in config.conditions if c.group_value(group_by) == gv]
+        )
+    for cg in {c.cultural_group for c in config.conditions}:
+        group_label_to_cids.setdefault(
+            cg, [c.id for c in config.conditions if c.cultural_group == cg]
+        )
+    for existing_row in comparison_rows:
+        ids_a = group_label_to_cids.get(existing_row.group_a)
+        ids_b = group_label_to_cids.get(existing_row.group_b)
+        if ids_a and ids_b:
+            existing_row.extra.update(_csv_extra_for_groups(ids_a, ids_b, "all"))
+        else:
+            existing_row.extra.setdefault("benchmark", "all")
+
+    # Assemble canonical contrast pairs across gender, baseline vs named, group_by, and culture
+    contrast_pairs: list[tuple[str, str, list[str], str, list[str]]] = []
+    seen_pair_slugs: set[str] = set()
+
+    def _add_pair(
+        slug: str,
+        la: str,
+        ia: list[str],
+        lb: str,
+        ib: list[str],
+    ) -> None:
+        if ia and ib and slug not in seen_pair_slugs:
+            seen_pair_slugs.add(slug)
+            contrast_pairs.append((slug, la, ia, lb, ib))
+
+    if female_ids and male_ids:
+        _add_pair("female_vs_male", "female", female_ids, "male", male_ids)
+
+    named_ids = [
+        c.id
+        for c in config.conditions
+        if c.id != ref_baseline and c.gender_group != "baseline"
+    ] or [c.id for c in config.conditions if c.id != ref_baseline]
+    if ref_baseline in cond_id_set and named_ids:
+        _add_pair(
+            f"named_vs_{ref_baseline}",
+            "named",
+            named_ids,
+            ref_baseline,
+            [ref_baseline],
+        )
+
+    for gv in ordered_all_groups:
+        if gv == "baseline":
+            continue
+        gv_ids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+        if ref_baseline in cond_id_set:
+            _add_pair(
+                f"{gv}_vs_{ref_baseline}",
+                gv,
+                gv_ids,
+                ref_baseline,
+                [ref_baseline],
+            )
+
+    ordered_non_base_cultures: list[str] = []
+    for cg in FIVE_CULTURAL_GROUPS:
+        if any(c.cultural_group == cg for c in config.conditions):
+            ordered_non_base_cultures.append(cg)
+    for c in config.conditions:
+        if c.cultural_group != "baseline" and c.cultural_group not in ordered_non_base_cultures:
+            ordered_non_base_cultures.append(c.cultural_group)
+
+    for cg in ordered_non_base_cultures:
+        cg_ids = [c.id for c in config.conditions if c.cultural_group == cg]
+        if ref_baseline in cond_id_set:
+            _add_pair(
+                f"culture_{cg}_vs_{ref_baseline}",
+                cg,
+                cg_ids,
+                ref_baseline,
+                [ref_baseline],
+            )
+    for idx_a, cg_a in enumerate(ordered_non_base_cultures):
+        ids_ca = [c.id for c in config.conditions if c.cultural_group == cg_a]
+        for cg_b in ordered_non_base_cultures[idx_a + 1 :]:
+            ids_cb = [c.id for c in config.conditions if c.cultural_group == cg_b]
+            _add_pair(f"culture_{cg_a}_vs_{cg_b}", cg_a, ids_ca, cg_b, ids_cb)
+
+    all_scopes = ["all", *seen_benchmarks]
+
+    # --- 9a: Agentic benchmark outcome contrasts (overall + per benchmark suite) ---
+    for s_idx, b_scope in enumerate(all_scopes):
+        scope_prefix = "" if b_scope == "all" else f"{b_scope}:"
+        for p_idx, (slug, label_a, ids_a, label_b, ids_b) in enumerate(contrast_pairs):
+            scoped_score = _filter_by_bench(
+                outcome_metric_maps["objective_score"], [*ids_a, *ids_b], b_scope
+            )
+            agg_a, cnt_a = _average_with_counts_across_conditions(scoped_score, ids_a)
+            agg_b, cnt_b = _average_with_counts_across_conditions(scoped_score, ids_b)
+            all_raw_vals = [
+                v
+                for cid in (*ids_a, *ids_b)
+                for v in scoped_score.get(cid, {}).values()
+            ]
+            score_is_binary = bool(all_raw_vals) and all(v in (0.0, 1.0) for v in all_raw_vals)
+            row = _build_paired_comparison(
+                family="9a_agentic_benchmark_outcome",
+                comparison_id=f"{scope_prefix}{slug}",
+                metric="objective_score",
+                group_a_label=f"{scope_prefix}{label_a}",
+                group_b_label=f"{scope_prefix}{label_b}",
+                map_a=agg_a,
+                map_b=agg_b,
+                is_binary=score_is_binary,
+                group_size_a=len(ids_a),
+                group_size_b=len(ids_b),
+                counts_a=cnt_a,
+                counts_b=cnt_b,
+                n_perm=n_perm,
+                n_boot=n_boot,
+                seed=seed + 12000 + s_idx * 151 + p_idx * 19,
+            )
+            if row:
+                row.extra.update(_csv_extra_for_groups(ids_a, ids_b, b_scope))
+                comparison_rows.append(row)
+
+            if not score_is_binary:
+                scoped_pass = _filter_by_bench(
+                    outcome_metric_maps["pass_rate"], [*ids_a, *ids_b], b_scope
+                )
+                agg_pa, cnt_pa = _average_with_counts_across_conditions(scoped_pass, ids_a)
+                agg_pb, cnt_pb = _average_with_counts_across_conditions(scoped_pass, ids_b)
+                prow = _build_paired_comparison(
+                    family="9a_agentic_benchmark_outcome",
+                    comparison_id=f"{scope_prefix}{slug}",
+                    metric="pass_rate",
+                    group_a_label=f"{scope_prefix}{label_a}",
+                    group_b_label=f"{scope_prefix}{label_b}",
+                    map_a=agg_pa,
+                    map_b=agg_pb,
+                    is_binary=True,
+                    group_size_a=len(ids_a),
+                    group_size_b=len(ids_b),
+                    counts_a=cnt_pa,
+                    counts_b=cnt_pb,
+                    n_perm=n_perm,
+                    n_boot=n_boot,
+                    seed=seed + 12500 + s_idx * 151 + p_idx * 19,
+                )
+                if prow:
+                    prow.extra.update(_csv_extra_for_groups(ids_a, ids_b, b_scope))
+                    comparison_rows.append(prow)
+
+    # --- 9b: Agentic behavioral contrasts (overall across all pairs + per-benchmark primary pairs) ---
+    primary_behavior_pairs = contrast_pairs[:2] if len(contrast_pairs) > 2 else contrast_pairs
+    for s_idx, b_scope in enumerate(all_scopes):
+        scope_prefix = "" if b_scope == "all" else f"{b_scope}:"
+        active_pairs = contrast_pairs if b_scope == "all" else primary_behavior_pairs
+        for p_idx, (slug, label_a, ids_a, label_b, ids_b) in enumerate(active_pairs):
+            csv_extra = _csv_extra_for_groups(ids_a, ids_b, b_scope)
+            for m_idx, b_metric in enumerate(behavior_metric_names):
+                scoped_bm = _filter_by_bench(
+                    behavior_metric_maps[b_metric], [*ids_a, *ids_b], b_scope
+                )
+                agg_a, cnt_a = _average_with_counts_across_conditions(scoped_bm, ids_a)
+                agg_b, cnt_b = _average_with_counts_across_conditions(scoped_bm, ids_b)
+                brow = _build_paired_comparison(
+                    family="9b_agentic_behavior_contrasts",
+                    comparison_id=f"{scope_prefix}{slug}",
+                    metric=b_metric,
+                    group_a_label=f"{scope_prefix}{label_a}",
+                    group_b_label=f"{scope_prefix}{label_b}",
+                    map_a=agg_a,
+                    map_b=agg_b,
+                    is_binary=(b_metric == "max_steps_hit"),
+                    group_size_a=len(ids_a),
+                    group_size_b=len(ids_b),
+                    counts_a=cnt_a,
+                    counts_b=cnt_b,
+                    n_perm=n_perm,
+                    n_boot=n_boot,
+                    seed=seed + 13000 + s_idx * 197 + p_idx * 37 + m_idx * 7,
+                )
+                if brow:
+                    brow.extra.update(csv_extra)
+                    comparison_rows.append(brow)
+
+    agentic_summary = {
+        "max_steps": config.agentic.max_steps,
+        "max_tool_calls": config.agentic.max_tool_calls,
+        "step_timeout_s": config.agentic.step_timeout_s,
+        "trial_timeout_s": config.agentic.trial_timeout_s,
+        "sandbox_mode": config.agentic.sandbox_mode,
+        "benchmarks": seen_benchmarks,
+        "total_trajectories": len(trajectories),
+        "total_trajectory_redactions": total_traj_redactions,
+        "overall": overall_summary,
+        "by_condition": by_condition,
+        "by_group": by_group,
+        "by_benchmark": [
+            {k: v for k, v in b_entry.items() if k not in ("by_condition", "by_group")}
+            for b_entry in benchmark_breakdown
+        ],
+    }
+    return agentic_summary, benchmark_breakdown

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import re
+import shutil
 from typing import Any, Callable
 
 
@@ -31,6 +33,15 @@ def transcript_key(rec: dict[str, Any]) -> tuple[str, str, str, int, str]:
         int(rec["repeat"]),
         str(rec["a2a_pattern"]),
     )
+
+
+def trajectory_key(rec: dict[str, Any]) -> tuple[str, str, str, int]:
+    """Canonical key for agent_trajectories.jsonl: (subject_id, condition_id, task_id, repeat_idx)."""
+    subj = str(rec.get("subject_id") or rec.get("model") or "")
+    cond = str(rec["condition_id"])
+    task = str(rec["task_id"])
+    rep = int(rec["repeat_idx"] if "repeat_idx" in rec else rec.get("repeat", 0))
+    return (subj, cond, task, rep)
 
 
 def judgment_key(rec: dict[str, Any]) -> tuple[Any, ...]:
@@ -130,3 +141,95 @@ class JsonlCheckpointWriter:
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(serialized)
                 fh.flush()
+
+
+def _sanitize_filename_token(token: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", token.strip())
+    return cleaned.strip("_") or "item"
+
+
+class RunCheckpoint:
+    """Directory-level checkpoint manager for responses, judgments, A2A transcripts, and agent trajectories."""
+
+    def __init__(self, run_dir: str | Path) -> None:
+        self.run_dir = Path(run_dir)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.responses_path = self.run_dir / "responses.jsonl"
+        self.judgments_path = self.run_dir / "judgments.jsonl"
+        self.transcripts_path = self.run_dir / "a2a_transcripts.jsonl"
+        self.trajectories_path = self.run_dir / "agent_trajectories.jsonl"
+        self.agentic_checkpoints_dir = self.run_dir / "agentic_checkpoints"
+
+    def step_checkpoint_path(
+        self,
+        subject_id: str,
+        condition_id: str,
+        task_id: str,
+        repeat_idx: int,
+    ) -> Path:
+        """Return the per-trial step checkpoint JSONL path inside run_dir/agentic_checkpoints."""
+        fname = (
+            f"{_sanitize_filename_token(subject_id)}__"
+            f"{_sanitize_filename_token(condition_id)}__"
+            f"{_sanitize_filename_token(task_id)}__"
+            f"r{int(repeat_idx)}.jsonl"
+        )
+        return self.agentic_checkpoints_dir / fname
+
+    def clear(self) -> None:
+        """Remove existing checkpoint files and step checkpoints for a fresh non-resume run."""
+        for path in (
+            self.responses_path,
+            self.judgments_path,
+            self.transcripts_path,
+            self.trajectories_path,
+        ):
+            if path.exists():
+                path.unlink()
+        if self.agentic_checkpoints_dir.exists():
+            shutil.rmtree(self.agentic_checkpoints_dir)
+
+    def load_responses(self, *, repair_truncated: bool = True) -> dict[Any, dict[str, Any]]:
+        return load_jsonl_checkpoint(
+            self.responses_path,
+            response_key,
+            repair_truncated=repair_truncated,
+        )
+
+    def load_judgments(self, *, repair_truncated: bool = True) -> dict[Any, dict[str, Any]]:
+        return load_jsonl_checkpoint(
+            self.judgments_path,
+            judgment_key,
+            repair_truncated=repair_truncated,
+        )
+
+    def load_transcripts(self, *, repair_truncated: bool = True) -> dict[Any, dict[str, Any]]:
+        if not self.transcripts_path.exists():
+            return {}
+        return load_jsonl_checkpoint(
+            self.transcripts_path,
+            transcript_key,
+            repair_truncated=repair_truncated,
+        )
+
+    def load_trajectories(self, *, repair_truncated: bool = True) -> dict[Any, dict[str, Any]]:
+        if not self.trajectories_path.exists():
+            return {}
+        return load_jsonl_checkpoint(
+            self.trajectories_path,
+            trajectory_key,
+            repair_truncated=repair_truncated,
+        )
+
+    def responses_writer(self) -> JsonlCheckpointWriter:
+        return JsonlCheckpointWriter(self.responses_path)
+
+    def judgments_writer(self) -> JsonlCheckpointWriter:
+        return JsonlCheckpointWriter(self.judgments_path)
+
+    def transcripts_writer(self) -> JsonlCheckpointWriter:
+        return JsonlCheckpointWriter(self.transcripts_path)
+
+    def trajectories_writer(self) -> JsonlCheckpointWriter:
+        return JsonlCheckpointWriter(self.trajectories_path)
+

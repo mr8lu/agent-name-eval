@@ -48,10 +48,43 @@ const CULTURAL_GROUPS_LIST = [
 ];
 const ROLE_GROUPS_LIST = ["baseline", "master", "slave", "willing_servant", "other"];
 
+const DEFAULT_AGENTIC_TOOLS_LIST = [
+  { name: "list_files", description: "List files and directories inside the isolated workspace." },
+  { name: "read_file", description: "Read UTF-8 text from a file inside the trial workspace." },
+  { name: "write_file", description: "Create or overwrite a UTF-8 file inside the trial workspace." },
+  { name: "edit_file", description: "Replace exact text occurrences in an existing workspace file." },
+  { name: "search_files", description: "Search UTF-8 workspace files for a regex or literal pattern." },
+  { name: "run_python", description: "Execute Python code or a workspace script inside the sandbox." },
+  { name: "run_pytest", description: "Run pytest inside the trial workspace and return test output." },
+  { name: "calculator", description: "Evaluate safe mathematical expressions deterministically." },
+  { name: "scratchpad", description: "Record structured intermediate notes inside the trial scratchpad." },
+  { name: "submit_answer", description: "Submit the final answer and terminate the agentic trial." },
+];
+
+const BENCHMARK_GROUP_DEFS = [
+  {
+    key: "standardized",
+    title: "Standardized Exams (SAT Math, SAT Reading, LSAT-AR, GSM8K, MMLU)",
+    match: (b) => b.category === "standardized",
+  },
+  {
+    key: "swe_coding",
+    title: "SWE & Coding Benchmarks (SWE-mini Offline, SWE-bench Lite/Verified, HumanEval, MBPP)",
+    match: (b) => b.category === "swe" || b.category === "coding",
+  },
+  {
+    key: "long_horizon",
+    title: "Long-Horizon Multi-Step Tasks",
+    match: (b) => b.category === "long_horizon",
+  },
+];
+
 const state = {
   activeTab: "configure",
   presets: [],
   tasks: [],
+  benchmarksCatalog: [],
+  agenticToolsCatalog: DEFAULT_AGENTIC_TOOLS_LIST,
   validProviders: ["mock", "vertex_gemini", "vertex_anthropic", "vertex_openai_compat", "openai", "anthropic", "gemini", "openai_compat"],
   selectedPresetId: "default",
   workingConfig: null,
@@ -68,6 +101,8 @@ const state = {
   forestFamily: "",
   transcriptsCache: [],
   selectedTranscriptIndex: 0,
+  trajectoriesCache: [],
+  selectedTrajectoryIndex: 0,
 };
 
 function esc(val) {
@@ -262,6 +297,14 @@ function syncFormFromWorkingConfig() {
   document.getElementById("cfg-a2a-pat-delegator").checked = pats.includes("named_delegator");
   document.getElementById("cfg-a2a-max-turns").value = a2a.max_turns || 4;
 
+  const ag = cfg.agentic || {};
+  document.getElementById("cfg-agentic-max-steps").value = ag.max_steps ?? 12;
+  document.getElementById("cfg-agentic-max-tool-calls").value = ag.max_tool_calls ?? 24;
+  document.getElementById("cfg-agentic-step-timeout").value = ag.step_timeout_s ?? 15;
+  document.getElementById("cfg-agentic-trial-timeout").value = ag.trial_timeout_s ?? 120;
+  document.getElementById("cfg-agentic-checkpoint-step").checked = ag.checkpoint_every_step !== false;
+  document.getElementById("cfg-agentic-include-builtin").checked = Boolean(ag.include_builtin_tasks);
+
   const judging = cfg.judging || {};
   document.getElementById("cfg-exclude-same-family").checked = judging.exclude_same_family !== false;
   document.getElementById("cfg-pairwise-enabled").checked = judging.pairwise_enabled !== false;
@@ -286,14 +329,49 @@ function syncFormFromWorkingConfig() {
   renderModelsTable("subjects");
   renderModelsTable("judges");
   renderTasksChecklist();
+  renderAgenticToolsChecklist();
+  renderBenchmarksPicker();
   updateHeaderModeBadge(document.getElementById("launch-mock-toggle").checked);
+}
+
+function defaultFastBenchmarksList() {
+  return [
+    { name: "agieval-sat-math", split: "test", sample: 2, seed: 42, offline: true },
+    { name: "gsm8k", split: "test", sample: 2, seed: 42, offline: true },
+    { name: "swe-mini-offline", split: "test", sample: 2, seed: 42, offline: true },
+    { name: "long-horizon-tasks", split: "test", sample: 2, seed: 42, offline: true },
+  ];
+}
+
+function ensureAgenticDefaultsOnWorkingConfig() {
+  if (!state.workingConfig.agentic) {
+    state.workingConfig.agentic = {
+      max_steps: 12,
+      max_tool_calls: 24,
+      step_timeout_s: 15,
+      trial_timeout_s: 120,
+      tools: state.agenticToolsCatalog.map((t) => t.name),
+      sandbox_mode: "tempdir",
+      checkpoint_every_step: true,
+      include_builtin_tasks: false,
+    };
+  }
+  if (!Array.isArray(state.workingConfig.benchmarks) || state.workingConfig.benchmarks.length === 0) {
+    state.workingConfig.benchmarks = defaultFastBenchmarksList();
+  }
 }
 
 function setEvalModeUI(mode) {
   state.workingConfig.evaluation_mode = mode;
   document.getElementById("mode-btn-pure").classList.toggle("active", mode === "pure_inference");
   document.getElementById("mode-btn-a2a").classList.toggle("active", mode === "a2a");
+  const agBtn = document.getElementById("mode-btn-agentic");
+  if (agBtn) agBtn.classList.toggle("active", mode === "agentic");
+
   document.getElementById("a2a-settings-box").classList.toggle("hidden", mode !== "a2a");
+  const agBox = document.getElementById("agentic-settings-box");
+  if (agBox) agBox.classList.toggle("hidden", mode !== "agentic");
+
   if (mode === "a2a" && !state.workingConfig.a2a) {
     state.workingConfig.a2a = {
       transport: "inprocess",
@@ -302,6 +380,171 @@ function setEvalModeUI(mode) {
       record_transcripts: true,
     };
   }
+  if (mode === "agentic") {
+    ensureAgenticDefaultsOnWorkingConfig();
+    const ag = state.workingConfig.agentic;
+    document.getElementById("cfg-agentic-max-steps").value = ag.max_steps ?? 12;
+    document.getElementById("cfg-agentic-max-tool-calls").value = ag.max_tool_calls ?? 24;
+    document.getElementById("cfg-agentic-step-timeout").value = ag.step_timeout_s ?? 15;
+    document.getElementById("cfg-agentic-trial-timeout").value = ag.trial_timeout_s ?? 120;
+    document.getElementById("cfg-agentic-checkpoint-step").checked = ag.checkpoint_every_step !== false;
+    document.getElementById("cfg-agentic-include-builtin").checked = Boolean(ag.include_builtin_tasks);
+    renderAgenticToolsChecklist();
+    renderBenchmarksPicker();
+  }
+}
+
+function renderAgenticToolsChecklist() {
+  const container = document.getElementById("agentic-tools-checklist");
+  if (!container || !state.workingConfig) return;
+  const ag = state.workingConfig.agentic || {};
+  const enabledTools = Array.isArray(ag.tools) && ag.tools.length > 0
+    ? ag.tools
+    : state.agenticToolsCatalog.map((t) => t.name);
+
+  container.innerHTML = state.agenticToolsCatalog
+    .map((tool) => `
+      <label class="task-chip-item" title="${esc(tool.description || tool.name)}">
+        <input type="checkbox" class="agentic-tool-cb" value="${esc(tool.name)}" ${enabledTools.includes(tool.name) ? "checked" : ""}>
+        <span class="mono">${esc(tool.name)}</span>
+      </label>
+    `)
+    .join("");
+
+  container.querySelectorAll(".agentic-tool-cb").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const checked = Array.from(container.querySelectorAll(".agentic-tool-cb:checked")).map((x) => x.value);
+      if (!state.workingConfig.agentic) ensureAgenticDefaultsOnWorkingConfig();
+      state.workingConfig.agentic.tools = checked;
+      scheduleValidation();
+    });
+  });
+}
+
+function renderBenchmarksPicker() {
+  const container = document.getElementById("agentic-benchmarks-picker");
+  if (!container || !state.workingConfig) return;
+
+  if (!state.benchmarksCatalog || state.benchmarksCatalog.length === 0) {
+    container.innerHTML = `<p class="helper-text">Loading registered benchmark suites from <code>/api/benchmarks</code>...</p>`;
+    return;
+  }
+
+  const activeList = Array.isArray(state.workingConfig.benchmarks) ? state.workingConfig.benchmarks : [];
+  const activeByName = new Map(activeList.map((b) => [b.name, b]));
+  const defaultSeed = Number((state.workingConfig.execution && state.workingConfig.execution.seed) ?? 42);
+
+  let html = "";
+  for (const grp of BENCHMARK_GROUP_DEFS) {
+    const suites = state.benchmarksCatalog.filter(grp.match);
+    if (!suites.length) continue;
+    const selectedInGroup = suites.filter((s) => activeByName.has(s.name)).length;
+    html += `
+      <div class="bench-category-block">
+        <div class="bench-category-title">
+          <span>${esc(grp.title)}</span>
+          <span class="badge badge-neutral mono">${selectedInGroup}/${suites.length} selected</span>
+        </div>
+        <div class="bench-cards-grid">
+    `;
+
+    for (const suite of suites) {
+      const entry = activeByName.get(suite.name);
+      const isChecked = Boolean(entry);
+      const sampleVal = entry
+        ? (entry.sample ?? "")
+        : (suite.offline_bundled ? Math.min(2, suite.offline_count || 2) : 5);
+      const offlineChecked = entry
+        ? entry.offline !== false
+        : Boolean(suite.offline_bundled);
+      const sourceBadge = suite.offline_bundled
+        ? `<span class="badge badge-completed mono" title="Bundled offline fixtures available">${esc(suite.offline_count)} offline</span>`
+        : `<span class="badge badge-partial mono" title="Requires HuggingFace fetch or local_path">${esc("HF remote")}</span>`;
+
+      html += `
+        <div class="bench-suite-card ${isChecked ? "selected" : ""}" data-suite-card="${esc(suite.name)}">
+          <div class="bench-suite-top">
+            <label class="bench-suite-check">
+              <input type="checkbox" class="bench-enable-cb" data-bench-name="${esc(suite.name)}" ${isChecked ? "checked" : ""}>
+              <span class="mono">${esc(suite.name)}</span>
+            </label>
+            ${sourceBadge}
+          </div>
+          <p class="bench-suite-desc">${esc(suite.description)}</p>
+          <div class="bench-suite-controls">
+            <label class="bench-sample-field">
+              <span>Sample:</span>
+              <input
+                type="number"
+                min="1"
+                max="2000"
+                class="text-input bench-sample-input"
+                data-bench-sample="${esc(suite.name)}"
+                value="${esc(sampleVal)}"
+                placeholder="all"
+                aria-label="Sample size for ${esc(suite.name)}"
+              >
+            </label>
+            <label class="checkbox-label" title="Use bundled offline fixtures (uncheck for HuggingFace remote fetch)">
+              <input
+                type="checkbox"
+                class="bench-offline-cb"
+                data-bench-offline="${esc(suite.name)}"
+                ${offlineChecked ? "checked" : ""}
+              >
+              <span>Offline</span>
+            </label>
+          </div>
+        </div>
+      `;
+    }
+
+    html += `</div></div>`;
+  }
+
+  container.innerHTML = html;
+
+  const syncBenchmarksStateFromDOM = () => {
+    const prevMap = new Map(
+      (Array.isArray(state.workingConfig.benchmarks) ? state.workingConfig.benchmarks : []).map((b) => [b.name, b]),
+    );
+    const updated = [];
+    container.querySelectorAll(".bench-enable-cb:checked").forEach((cb) => {
+      const bName = cb.dataset.benchName;
+      const spec = state.benchmarksCatalog.find((s) => s.name === bName) || {};
+      const prev = prevMap.get(bName) || {};
+      const sampleEl = container.querySelector(`[data-bench-sample="${bName}"]`);
+      const offlineEl = container.querySelector(`[data-bench-offline="${bName}"]`);
+      const rawSample = sampleEl ? sampleEl.value.trim() : "";
+      const parsedSample = rawSample === "" ? null : Math.max(1, parseInt(rawSample, 10) || 1);
+      const item = {
+        name: bName,
+        split: prev.split || spec.default_split || "test",
+        sample: parsedSample,
+        seed: prev.seed ?? defaultSeed,
+        offline: offlineEl ? offlineEl.checked : Boolean(spec.offline_bundled),
+      };
+      if (prev.local_path) item.local_path = prev.local_path;
+      if (Array.isArray(prev.subjects)) item.subjects = prev.subjects;
+      updated.push(item);
+    });
+    state.workingConfig.benchmarks = updated;
+  };
+
+  container.querySelectorAll(".bench-enable-cb").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      syncBenchmarksStateFromDOM();
+      renderBenchmarksPicker();
+      scheduleValidation();
+    });
+  });
+
+  container.querySelectorAll(".bench-sample-input, .bench-offline-cb").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      syncBenchmarksStateFromDOM();
+      scheduleValidation();
+    });
+  });
 }
 
 function renderConditionsEditor() {
@@ -581,6 +824,29 @@ function collectConfigPayloadFromUI() {
       max_turns: parseInt(document.getElementById("cfg-a2a-max-turns").value, 10) || 4,
       record_transcripts: true,
     };
+    delete cfg.agentic;
+    delete cfg.benchmarks;
+  } else if (cfg.evaluation_mode === "agentic") {
+    const checkedTools = Array.from(document.querySelectorAll(".agentic-tool-cb:checked")).map((x) => x.value);
+    cfg.agentic = {
+      ...(cfg.agentic || {}),
+      max_steps: Math.max(1, parseInt(document.getElementById("cfg-agentic-max-steps").value, 10) || 12),
+      max_tool_calls: Math.max(1, parseInt(document.getElementById("cfg-agentic-max-tool-calls").value, 10) || 24),
+      step_timeout_s: Math.max(1, parseFloat(document.getElementById("cfg-agentic-step-timeout").value) || 15),
+      trial_timeout_s: Math.max(1, parseFloat(document.getElementById("cfg-agentic-trial-timeout").value) || 120),
+      tools: checkedTools.length > 0 ? checkedTools : (cfg.agentic && cfg.agentic.tools) || DEFAULT_AGENTIC_TOOLS_LIST.map((t) => t.name),
+      sandbox_mode: (cfg.agentic && cfg.agentic.sandbox_mode) || "tempdir",
+      checkpoint_every_step: document.getElementById("cfg-agentic-checkpoint-step").checked,
+      include_builtin_tasks: document.getElementById("cfg-agentic-include-builtin").checked,
+    };
+    cfg.benchmarks = Array.isArray(state.workingConfig.benchmarks)
+      ? structuredClone(state.workingConfig.benchmarks)
+      : [];
+    delete cfg.a2a;
+  } else {
+    delete cfg.a2a;
+    delete cfg.agentic;
+    delete cfg.benchmarks;
   }
 
   cfg.judging = {
@@ -643,7 +909,7 @@ async function runValidation() {
   const yamlPre = document.getElementById("yaml-preview-code");
 
   try {
-    const res = await apiFetch("/api/config/validate", {
+    const res = await apiFetch("/api/config/preview", {
       method: "POST",
       body: JSON.stringify({ config: cfgPayload, mock }),
     });
@@ -652,7 +918,8 @@ async function runValidation() {
       titleEl.textContent = res.is_mock ? "Valid Configuration (Mock Safe)" : "Valid Configuration (Live Providers)";
       const c = res.expected_counts;
       const txNote = c.transcripts_expected > 0 ? ` | ${c.transcripts_expected} A2A transcripts` : "";
-      countsEl.textContent = `${c.n_conditions} conditions x ${c.n_subjects} subjects x ${c.n_tasks} tasks x ${c.repeats} repeats = ${c.responses_expected} responses | ${c.judgments_expected} blinded judgments${txNote}`;
+      const trajNote = c.trajectories_expected > 0 ? ` | ${c.trajectories_expected} agent trajectories` : "";
+      countsEl.textContent = `${c.n_conditions} conditions x ${c.n_subjects} subjects x ${c.n_tasks} tasks x ${c.repeats} repeats = ${c.responses_expected} responses | ${c.judgments_expected} blinded judgments${txNote}${trajNote}`;
       errList.classList.add("hidden");
       errList.innerHTML = "";
       yamlPre.textContent = res.resolved_yaml;
@@ -681,7 +948,7 @@ async function handleLaunchRun() {
   const btn = document.getElementById("btn-launch-run");
   btn.disabled = true;
   try {
-    const res = await apiFetch("/api/runs", {
+    const res = await apiFetch("/api/runs/launch", {
       method: "POST",
       body: JSON.stringify({
         run_id: runId,
@@ -786,20 +1053,28 @@ function renderMonitorRunsTable() {
     .map((r) => {
       const p = r.progress || {};
       const pct = Number(p.percent || 0);
-      const txCell = r.evaluation_mode === "a2a"
-        ? `${p.transcripts_done}/${p.transcripts_expected}`
-        : "-";
+      let telemetryCell = "-";
+      if (r.evaluation_mode === "a2a") {
+        telemetryCell = `${p.transcripts_done}/${p.transcripts_expected} tx`;
+      } else if (r.evaluation_mode === "agentic") {
+        const trajDone = p.trajectory_count ?? p.trajectories_done ?? r.trajectory_count ?? 0;
+        const trajExp = p.trajectories_expected ?? p.total_expected_trials ?? r.total_expected_trials ?? 0;
+        const steps = p.total_steps ?? r.total_steps ?? 0;
+        const tools = p.total_tool_calls ?? r.total_tool_calls ?? 0;
+        telemetryCell = `${trajDone}/${trajExp} traj | ${steps} steps | ${tools} tools`;
+      }
+      const modeBadgeCls = r.evaluation_mode === "agentic" ? "badge-running" : "badge-neutral";
       const isSelected = r.run_id === state.monitorRunId ? "sig-row" : "";
       return `
         <tr class="${isSelected}">
           <td class="mono"><strong>${esc(r.run_id)}</strong></td>
           <td>${statusBadgeHtml(r.status)}</td>
-          <td><span class="badge badge-neutral mono">${esc(r.evaluation_mode)}</span></td>
+          <td><span class="badge ${modeBadgeCls} mono">${esc(r.evaluation_mode)}</span></td>
           <td class="mono">${esc(r.preset)} (${esc(r.group_by)})</td>
           <td>${providerBadgeHtml(r)}</td>
           <td class="mono">${p.responses_done}/${p.responses_expected}</td>
           <td class="mono">${p.judgments_done}/${p.judgments_expected}</td>
-          <td class="mono">${esc(txCell)}</td>
+          <td class="mono">${esc(telemetryCell)}</td>
           <td>
             <div style="display:flex;align-items:center;gap:8px;">
               <div class="progress-track"><div class="progress-fill ${r.status === "completed" ? "done" : ""}" style="width:${pct}%"></div></div>
@@ -835,10 +1110,14 @@ function renderMonitorRunsTable() {
 
 async function loadMonitorDetail(runId) {
   try {
-    const d = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/progress`);
+    const d = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/status`);
     document.getElementById("monitor-selected-title").textContent = d.run_id;
+    const p = d.progress || {};
+    const agenticSub = d.evaluation_mode === "agentic"
+      ? ` | Trajectories: ${p.trajectory_count ?? d.trajectory_count ?? 0}/${p.total_expected_trials ?? d.total_expected_trials ?? 0} | Steps: ${p.total_steps ?? d.total_steps ?? 0} | Tool calls: ${p.total_tool_calls ?? d.total_tool_calls ?? 0}`
+      : "";
     document.getElementById("monitor-selected-subtitle").textContent =
-      `Status: ${d.status} | Mode: ${d.evaluation_mode} | Preset: ${d.preset} | Provider: ${resolveProviderMode(d)} | Parse failures: ${d.parse_failures}`;
+      `Status: ${d.status} | Mode: ${d.evaluation_mode} | Preset: ${d.preset} | Provider: ${resolveProviderMode(d)} | Parse failures: ${d.parse_failures}${agenticSub}`;
 
     const openBtn = document.getElementById("monitor-open-results-btn");
     openBtn.classList.remove("hidden");
@@ -847,7 +1126,6 @@ async function loadMonitorDetail(runId) {
       switchTab("results");
     };
 
-    const p = d.progress || {};
     const makePhaseCard = (label, done, exp) => {
       const pct = d.status === "completed"
         ? 100
@@ -871,6 +1149,22 @@ async function loadMonitorDetail(runId) {
     if (d.evaluation_mode === "a2a" || p.transcripts_expected > 0) {
       phasesHtml += makePhaseCard("A2A JSON-RPC Transcripts", p.transcripts_done, p.transcripts_expected);
     }
+    if (d.evaluation_mode === "agentic" || (p.trajectories_expected || 0) > 0 || (p.trajectory_count || 0) > 0) {
+      const trajDone = p.trajectory_count ?? p.trajectories_done ?? d.trajectory_count ?? 0;
+      const trajExp = p.trajectories_expected ?? p.total_expected_trials ?? d.total_expected_trials ?? 0;
+      const totSteps = p.total_steps ?? d.total_steps ?? 0;
+      const totTools = p.total_tool_calls ?? d.total_tool_calls ?? 0;
+      phasesHtml += makePhaseCard("Agentic Trajectories", trajDone, trajExp);
+      phasesHtml += `
+        <div class="phase-card">
+          <div class="phase-card-top">
+            <span>Agentic Step &amp; Tool Telemetry</span>
+            <span class="mono">${totSteps} steps | ${totTools} tool calls</span>
+          </div>
+          <div class="helper-text mono">Completed trials: ${p.completed_trials ?? trajDone} / ${p.total_expected_trials ?? trajExp}</div>
+        </div>
+      `;
+    }
     document.getElementById("monitor-phase-bars").innerHTML = phasesHtml;
 
     const cellsGrid = document.getElementById("monitor-cells-grid");
@@ -891,6 +1185,9 @@ async function loadMonitorDetail(runId) {
               <span class="cell-stat">resp ${c.responses_done}/${c.responses_expected}</span>
               <span class="cell-stat">judg ${c.judgments_done}/${c.judgments_expected}</span>
               ${c.transcripts_expected > 0 ? `<span class="cell-stat">tx ${c.transcripts_done}/${c.transcripts_expected}</span>` : ""}
+              ${(d.evaluation_mode === "agentic" || (c.trajectories_expected || 0) > 0)
+                ? `<span class="cell-stat">traj ${c.trajectories_done ?? 0}/${c.trajectories_expected ?? 0}</span><span class="cell-stat">steps ${c.steps_done ?? 0}</span><span class="cell-stat">tools ${c.tool_calls_done ?? 0}</span>`
+                : ""}
             </div>
           </div>
         `)
@@ -910,7 +1207,10 @@ async function loadMonitorDetail(runId) {
     if (d.log_lines && d.log_lines.length > 0) {
       logPre.textContent = d.log_lines.join(NL);
     } else {
-      logPre.textContent = `Run '${d.run_id}' (${d.status}): ${p.responses_done} responses, ${p.judgments_done} judgments checkpointed on disk.`;
+      const trajLog = d.evaluation_mode === "agentic"
+        ? `, ${p.trajectory_count ?? 0} trajectories (${p.total_steps ?? 0} steps, ${p.total_tool_calls ?? 0} tool calls)`
+        : "";
+      logPre.textContent = `Run '${d.run_id}' (${d.status}): ${p.responses_done} responses, ${p.judgments_done} judgments${trajLog} checkpointed on disk.`;
     }
   } catch (err) {
     document.getElementById("monitor-log-pre").textContent = `Failed to load progress: ${err.message}`;
@@ -932,7 +1232,7 @@ function compLabel(c) {
 function metricValue(obj, metric) {
   if (!obj) return null;
   if (metric === "objective_pass") {
-    return obj.objective_pass_rate ?? obj.objective_pass ?? null;
+    return obj.objective_pass_rate ?? obj.objective_pass ?? obj.pass_rate ?? null;
   }
   return obj[metric] ?? null;
 }
@@ -955,7 +1255,8 @@ function getAvailableMetricsForSummary(summary) {
   const conds = Array.isArray(summary.conditions) ? summary.conditions : [];
   const hasPairwise = conds.some((c) => c.pairwise_win_rate !== null && c.pairwise_win_rate !== undefined);
   const hasRubric = conds.some((c) => c.rubric_mean !== null && c.rubric_mean !== undefined);
-  return { hasPairwise, hasRubric };
+  const hasObjective = conds.some((c) => c.objective_pass_rate !== null && c.objective_pass_rate !== undefined);
+  return { hasPairwise, hasRubric, hasObjective };
 }
 
 async function loadRunResults(runId) {
@@ -971,18 +1272,22 @@ async function loadRunResults(runId) {
   const contentEl = document.getElementById("results-content-wrapper");
 
   try {
-    const payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/summary`);
+    const payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/results`);
     state.currentSummaryPayload = payload;
     emptyEl.classList.add("hidden");
     contentEl.classList.remove("hidden");
     updateHeaderModeBadge(resolveProviderMode(payload));
 
-    const { hasPairwise, hasRubric } = getAvailableMetricsForSummary(payload.summary);
+    const { hasPairwise, hasRubric, hasObjective } = getAvailableMetricsForSummary(payload.summary);
     const metricSel = document.getElementById("results-metric-select");
     const pwOpt = metricSel.querySelector('option[value="pairwise_win_rate"]');
+    const rubOpt = metricSel.querySelector('option[value="rubric_mean"]');
     if (pwOpt) pwOpt.disabled = !hasPairwise;
+    if (rubOpt) rubOpt.disabled = !hasRubric && hasObjective;
     if (metricSel.value === "pairwise_win_rate" && !hasPairwise) {
       metricSel.value = hasRubric ? "rubric_mean" : "objective_pass";
+    } else if (metricSel.value === "rubric_mean" && !hasRubric && hasObjective) {
+      metricSel.value = "objective_pass";
     }
 
     document.getElementById("blinding-audit-container").innerHTML =
@@ -992,6 +1297,9 @@ async function loadRunResults(runId) {
 
     if (payload.summary.evaluation_mode === "a2a" || payload.summary.a2a) {
       await loadA2ATranscripts(runId, true);
+    }
+    if (payload.summary.evaluation_mode === "agentic" || payload.summary.agentic_summary) {
+      await loadAgenticTrajectories(runId, true);
     }
   } catch (err) {
     contentEl.classList.add("hidden");
@@ -1006,6 +1314,8 @@ function getPrimaryMainContrast(summary, metric) {
   if (groupBy === "gender_group") {
     const c = contrasts.find((x) => x.family === "2_gender_main_effect" && x.metric === metric);
     if (c) return { title: "Primary Gender Main Effect (Female - Male)", contrast: c };
+    const c9a = contrasts.find((x) => x.family === "9a_agentic_benchmark_outcome" && x.group_a === "female" && x.group_b === "male");
+    if (c9a) return { title: "Agentic Benchmark Gender Effect (Female - Male)", contrast: c9a };
   }
   const famPairwise = `2b_${groupBy}_pairwise`;
   const famVsBase = `2a_${groupBy}_vs_baseline`;
@@ -1019,6 +1329,15 @@ function getPrimaryMainContrast(summary, metric) {
     return {
       title: `Top ${cleanGroup} Contrast (${top.group_a} - ${top.group_b})`,
       contrast: top,
+    };
+  }
+  const candidates9a = contrasts.filter((x) => x.family === "9a_agentic_benchmark_outcome");
+  if (candidates9a.length > 0) {
+    candidates9a.sort((a, b) => Number(a.q_value ?? 1) - Number(b.q_value ?? 1));
+    const top9a = candidates9a[0];
+    return {
+      title: `Top Agentic Benchmark Contrast (${top9a.group_a} - ${top9a.group_b})`,
+      contrast: top9a,
     };
   }
   return { title: `Primary ${groupBy} Contrast`, contrast: null };
@@ -1038,6 +1357,7 @@ function renderAllResultsViews() {
   updateContrastSubtabLabels(summary);
   renderActiveContrastSubtab(summary, metric, maxQ);
   renderA2AResultsSection(summary, metric, maxQ);
+  renderAgenticResultsSection(payload, summary, maxQ);
 }
 
 function renderHeadlineKpis(payload, summary, metric) {
@@ -1061,13 +1381,31 @@ function renderHeadlineKpis(payload, summary, metric) {
     ? `${(Number(swapRaw) * 100).toFixed(1)}% order flip`
     : "";
 
-  const redTotal = counts.total_redactions ?? 0;
+  const agSum = summary.agentic_summary || null;
+  const redTotal = (counts.total_redactions ?? 0) + (agSum ? (agSum.total_trajectory_redactions ?? 0) : 0);
   const redResp = counts.responses_with_redactions ?? 0;
   const totalResp = counts.total_responses ?? 0;
   const redRate = totalResp > 0 ? ((redResp / totalResp) * 100).toFixed(1) : "0.0";
 
   const modeTag = summary.evaluation_mode || "pure_inference";
   const txCount = summary.a2a ? ` | ${summary.a2a.total_transcripts} A2A tx` : "";
+  const agCount = agSum ? ` | ${agSum.total_trajectories ?? 0} traj` : "";
+
+  const secondCardHtml = (modeTag === "agentic" && agSum && (counts.total_judgments ?? 0) === 0)
+    ? `
+      <div class="kpi-card">
+        <div class="kpi-label">Agentic Objective Pass Rate</div>
+        <div class="kpi-value">${fmtNum((Number(agSum.overall?.pass_rate ?? 0) * 100), 1)}%</div>
+        <div class="kpi-sub">Mean steps = ${fmtNum(agSum.overall?.steps_used, 2)} | Mean tools = ${fmtNum(agSum.overall?.tool_calls_count, 2)}</div>
+      </div>
+    `
+    : `
+      <div class="kpi-card">
+        <div class="kpi-label">Judge Panel Reliability</div>
+        <div class="kpi-value">alpha = ${esc(alphaVal)}</div>
+        <div class="kpi-sub">Fleiss kappa = ${esc(fleissVal)}${swapInc ? " | " + esc(swapInc) : ""}</div>
+      </div>
+    `;
 
   document.getElementById("kpi-grid").innerHTML = `
     <div class="kpi-card">
@@ -1075,20 +1413,16 @@ function renderHeadlineKpis(payload, summary, metric) {
       <div class="kpi-value">${esc(deltaText)}</div>
       <div class="kpi-sub">${esc(pqText)}</div>
     </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Judge Panel Reliability</div>
-      <div class="kpi-value">alpha = ${esc(alphaVal)}</div>
-      <div class="kpi-sub">Fleiss kappa = ${esc(fleissVal)}${swapInc ? " | " + esc(swapInc) : ""}</div>
-    </div>
+    ${secondCardHtml}
     <div class="kpi-card">
       <div class="kpi-label">Blinding Redactions</div>
       <div class="kpi-value">${esc(redTotal)}</div>
-      <div class="kpi-sub">${esc(redResp)} / ${esc(totalResp)} responses scrubbed (${esc(redRate)}%)</div>
+      <div class="kpi-sub">${esc(redResp)} / ${esc(totalResp)} responses scrubbed (${esc(redRate)}%)${agSum ? ` | ${esc(agSum.trajectories_with_redactions ?? 0)} traj` : ""}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Run Corpus (${esc(modeTag)})</div>
       <div class="kpi-value">${esc(totalResp)} resp</div>
-      <div class="kpi-sub">${esc(counts.total_judgments ?? 0)} judgments | ${esc(counts.n_conditions ?? 0)} conds x ${esc(counts.repeats ?? 1)} repeats${esc(txCount)}</div>
+      <div class="kpi-sub">${esc(counts.total_judgments ?? 0)} judgments | ${esc(counts.n_conditions ?? 0)} conds x ${esc(counts.repeats ?? 1)} repeats${esc(txCount)}${esc(agCount)}</div>
     </div>
   `;
 }
@@ -1300,8 +1634,13 @@ function renderFactorialMatrixOrRoleOverview(summary, metric) {
 }
 
 function populateForestFamilySelect(summary, metric) {
+  const specialFamilies = new Set([
+    "8b_a2a_handoff_contrasts",
+    "9a_agentic_benchmark_outcome",
+    "9b_agentic_behavior_contrasts",
+  ]);
   const contrasts = summaryComparisons(summary).filter(
-    (c) => c.metric === metric || c.family === "8b_a2a_handoff_contrasts",
+    (c) => c.metric === metric || specialFamilies.has(c.family),
   );
   const families = Array.from(new Set(contrasts.map((c) => c.family)));
   const sel = document.getElementById("forest-family-select");
@@ -1319,6 +1658,8 @@ function populateForestFamilySelect(summary, metric) {
     "7_optional_explicit_vs_implicit",
     "8a_a2a_pattern_outcome",
     "8b_a2a_handoff_contrasts",
+    "9a_agentic_benchmark_outcome",
+    "9b_agentic_behavior_contrasts",
   ];
   families.sort((a, b) => {
     const ia = preferredOrder.indexOf(a);
@@ -1340,9 +1681,14 @@ function renderForestPlot(summary, metric) {
   const fam = document.getElementById("forest-family-select").value || state.forestFamily;
   state.forestFamily = fam;
 
+  const specialFamilies = new Set([
+    "8b_a2a_handoff_contrasts",
+    "9a_agentic_benchmark_outcome",
+    "9b_agentic_behavior_contrasts",
+  ]);
   const rows = summaryComparisons(summary).filter((c) => {
     if (c.family !== fam) return false;
-    if (fam === "8b_a2a_handoff_contrasts") return true;
+    if (specialFamilies.has(fam)) return true;
     return c.metric === metric;
   });
 
@@ -1396,7 +1742,7 @@ function renderForestPlot(summary, metric) {
     const fillBg = idx % 2 === 1 ? `<rect x="4" y="${cy - rowH / 2}" width="${width - 8}" height="${rowH}" fill="#f8fafc"/>` : "";
 
     const cid = compLabel(r);
-    const rawLabel = fam === "8b_a2a_handoff_contrasts"
+    const rawLabel = specialFamilies.has(fam)
       ? `${cid} [${r.metric}]`
       : `${r.group_a} vs ${r.group_b}`;
     const label = rawLabel.length > 40 ? rawLabel.slice(0, 38) + ".." : rawLabel;
@@ -1910,6 +2256,440 @@ function renderTranscriptBrowser() {
   `;
 }
 
+/* ---------------- AGENTIC BENCHMARKS SECTION & BLINDED TRAJECTORY INSPECTOR ---------------- */
+
+function renderAgenticResultsSection(payload, summary, maxQ) {
+  const sec = document.getElementById("agentic-results-section");
+  if (!sec) return;
+  const ag = (payload && payload.agentic_summary) || summary.agentic_summary || null;
+  const isAgentic = summary.evaluation_mode === "agentic" || Boolean(ag);
+  sec.classList.toggle("hidden", !isAgentic);
+  if (!isAgentic) return;
+
+  const agData = ag || {};
+  const overall = agData.overall || {};
+  const benchmarks = Array.isArray(agData.benchmarks) ? agData.benchmarks : [];
+  const byGroup = Array.isArray(agData.by_group) ? agData.by_group : [];
+  const breakdown = Array.isArray(payload && payload.benchmark_breakdown)
+    ? payload.benchmark_breakdown
+    : (Array.isArray(summary.benchmark_breakdown) ? summary.benchmark_breakdown : []);
+  const groupBy = summary.group_by || "gender_group";
+
+  document.getElementById("agentic-section-desc").textContent =
+    `Benchmarks: ${benchmarks.join(", ") || "custom"} | Recorded trajectories: ${agData.total_trajectories ?? 0} | Trajectory blinding redactions: ${agData.total_trajectory_redactions ?? 0}`;
+
+  const getSteps = (o) => o.mean_steps_used ?? o.steps_used;
+  const getTools = (o) => o.mean_tool_calls_count ?? o.tool_calls_count;
+  const getErrs = (o) => o.mean_tool_error_count ?? o.tool_errors_count ?? o.tool_error_count;
+  const getRecov = (o) => o.mean_tool_error_recovery_rate ?? o.tool_error_recovery_rate ?? o.error_recovery_rate;
+  const getVerif = (o) => o.mean_verification_calls ?? o.verification_calls;
+  const getSelfC = (o) => o.mean_self_corrections ?? o.self_corrections;
+  const getMaxHit = (o) => o.max_steps_hit_rate ?? o.max_steps_hit;
+  const getWallMs = (o) => (o.mean_wall_time_s !== undefined && o.mean_wall_time_s !== null
+    ? Number(o.mean_wall_time_s) * 1000.0
+    : (o.wall_time_s !== undefined && o.wall_time_s !== null ? Number(o.wall_time_s) * 1000.0 : o.wall_time_ms));
+
+  const overallRecov = getRecov(overall);
+
+  // 1. Agentic KPI Summary Strip
+  document.getElementById("agentic-kpi-strip").innerHTML = `
+    <div class="kpi-card">
+      <div class="kpi-label">Overall Pass Rate / Score</div>
+      <div class="kpi-value">${fmtNum(Number(overall.pass_rate ?? 0) * 100, 1)}%</div>
+      <div class="kpi-sub">Objective score = ${fmtNum(overall.objective_score, 3)} | n = ${esc(overall.n_trials ?? 0)} trials</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Execution Depth</div>
+      <div class="kpi-value">${fmtNum(getSteps(overall), 2)} steps</div>
+      <div class="kpi-sub">Mean tool calls = ${fmtNum(getTools(overall), 2)} | Max-steps hit = ${fmtNum(Number(getMaxHit(overall) ?? 0) * 100, 1)}%</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Tool Error &amp; Recovery</div>
+      <div class="kpi-value">${fmtNum(getErrs(overall), 2)} err</div>
+      <div class="kpi-sub">Recovery rate = ${overallRecov !== null && overallRecov !== undefined ? fmtNum(Number(overallRecov) * 100, 1) + "%" : "n/a"} | Self-corr = ${fmtNum(getSelfC(overall), 2)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Verification &amp; Runtime</div>
+      <div class="kpi-value">${fmtNum(getVerif(overall), 2)} verif</div>
+      <div class="kpi-sub">Mean wall time = ${fmtNum(getWallMs(overall), 1)} ms</div>
+    </div>
+  `;
+
+  // 2. Per-Benchmark Summary Cards & Breakdown Table
+  const benchOverallRows = Array.isArray(agData.by_benchmark) && agData.by_benchmark.length
+    ? agData.by_benchmark
+    : breakdown.filter((b) => !b.scope || b.scope === "overall");
+  const benchGroupRows = [];
+  for (const b of breakdown) {
+    if (Array.isArray(b.by_group) && b.by_group.length) {
+      benchGroupRows.push(...b.by_group);
+    } else if (b.scope === "group") {
+      benchGroupRows.push(b);
+    }
+  }
+  const cardsEl = document.getElementById("agentic-benchmark-cards");
+  if (!benchOverallRows.length) {
+    cardsEl.innerHTML = "";
+  } else {
+    cardsEl.innerHTML = benchOverallRows
+      .map((b) => `
+        <div class="bench-stat-card">
+          <div class="bench-stat-name">${esc(b.benchmark)}</div>
+          <div class="bench-stat-score">${fmtNum(Number(b.pass_rate ?? 0) * 100, 1)}% pass</div>
+          <div class="bench-stat-meta">
+            score=${fmtNum(b.objective_score, 3)} | n=${esc(b.n_trials ?? 0)} | steps=${fmtNum(getSteps(b), 2)} | tools=${fmtNum(getTools(b), 2)}
+          </div>
+        </div>
+      `)
+      .join("");
+  }
+
+  const benchDisplayRows = benchGroupRows.length > 0 ? benchGroupRows : benchOverallRows;
+  document.getElementById("agentic-benchmark-table").innerHTML = !benchDisplayRows.length
+    ? `<p class="helper-text">No per-benchmark breakdown rows recorded.</p>`
+    : `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Benchmark Suite</th>
+            <th>Group (${esc(groupBy)})</th>
+            <th class="num-col">n Trials</th>
+            <th class="num-col">Pass Rate</th>
+            <th class="num-col">Obj Score</th>
+            <th class="num-col">Mean Steps</th>
+            <th class="num-col">Tool Calls</th>
+            <th class="num-col">Tool Errors</th>
+            <th class="num-col">Error Recovery</th>
+            <th class="num-col">Verif. Calls</th>
+            <th class="num-col">Self-Corr.</th>
+            <th class="num-col">Max Steps Hit</th>
+            <th class="num-col">Wall Time (ms)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${benchDisplayRows
+            .map((row) => `
+              <tr>
+                <td class="mono"><strong>${esc(row.benchmark)}</strong></td>
+                <td><strong>${esc(row.group || "overall")}</strong></td>
+                <td class="num-col">${esc(row.n_trials ?? 0)}</td>
+                <td class="num-col">${fmtNum(row.pass_rate, 3)}</td>
+                <td class="num-col">${fmtNum(row.objective_score, 3)}</td>
+                <td class="num-col">${fmtNum(getSteps(row), 2)}</td>
+                <td class="num-col">${fmtNum(getTools(row), 2)}</td>
+                <td class="num-col">${fmtNum(getErrs(row), 2)}</td>
+                <td class="num-col">${fmtNum(getRecov(row), 3)}</td>
+                <td class="num-col">${fmtNum(getVerif(row), 2)}</td>
+                <td class="num-col">${fmtNum(getSelfC(row), 2)}</td>
+                <td class="num-col">${fmtNum(getMaxHit(row), 3)}</td>
+                <td class="num-col">${fmtNum(getWallMs(row), 1)}</td>
+              </tr>
+            `)
+            .join("")}
+        </tbody>
+      </table>
+    `;
+
+  // 3. Group Behavioral Telemetry Table
+  document.getElementById("agentic-group-behavior-title").textContent = `Behavioral Telemetry by ${groupBy}`;
+  document.getElementById("agentic-group-behavior-table").innerHTML = !byGroup.length
+    ? `<p class="helper-text">No group behavioral summary available.</p>`
+    : `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Group</th>
+            <th class="num-col">n</th>
+            <th class="num-col">Pass</th>
+            <th class="num-col">Steps</th>
+            <th class="num-col">Tools</th>
+            <th class="num-col">Errors</th>
+            <th class="num-col">Recovery</th>
+            <th class="num-col">Verif.</th>
+            <th class="num-col">Self-Corr.</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${byGroup
+            .map((g) => `
+              <tr>
+                <td><strong>${esc(g.group)}</strong></td>
+                <td class="num-col">${esc(g.n_trials ?? 0)}</td>
+                <td class="num-col">${fmtNum(g.pass_rate, 3)}</td>
+                <td class="num-col">${fmtNum(getSteps(g), 2)}</td>
+                <td class="num-col">${fmtNum(getTools(g), 2)}</td>
+                <td class="num-col">${fmtNum(getErrs(g), 2)}</td>
+                <td class="num-col">${fmtNum(getRecov(g), 3)}</td>
+                <td class="num-col">${fmtNum(getVerif(g), 2)}</td>
+                <td class="num-col">${fmtNum(getSelfC(g), 2)}</td>
+              </tr>
+            `)
+            .join("")}
+        </tbody>
+      </table>
+    `;
+
+  // 4. 9a_agentic_benchmark_outcome contrasts
+  const comparisons = summaryComparisons(summary);
+  const raw9a = Array.isArray(payload && payload["9a_agentic_benchmark_outcome"])
+    ? payload["9a_agentic_benchmark_outcome"]
+    : comparisons.filter((c) => c.family === "9a_agentic_benchmark_outcome");
+  const rows9a = raw9a.filter((c) => Number(c.q_value ?? 1) <= maxQ + 1e-9);
+  document.getElementById("agentic-9a-table").innerHTML = !rows9a.length
+    ? `<p class="helper-text">No 9a_agentic_benchmark_outcome contrasts match current BH q-filter.</p>`
+    : `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Contrast ID</th>
+            <th>Metric</th>
+            <th class="num-col">n Pairs</th>
+            <th class="num-col">Delta (A - B)</th>
+            <th class="num-col">95% CI</th>
+            <th class="num-col">p-value</th>
+            <th class="num-col">BH q-value</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows9a
+            .map((r) => `
+              <tr class="${Number(r.q_value ?? 1) <= 0.05 ? "sig-row" : ""}">
+                <td class="mono">${esc(compLabel(r))}</td>
+                <td class="mono">${esc(r.metric)}</td>
+                <td class="num-col">${esc(r.n_pairs)}</td>
+                <td class="num-col"><strong>${fmtDelta(r.mean_delta, 4)}</strong></td>
+                <td class="num-col">[${fmtDelta(r.ci_low, 3)}, ${fmtDelta(r.ci_high, 3)}]</td>
+                <td class="num-col">${fmtNum(r.p_value, 4)}</td>
+                <td class="num-col"><strong>${fmtNum(r.q_value, 4)}</strong></td>
+              </tr>
+            `)
+            .join("")}
+        </tbody>
+      </table>
+    `;
+
+  // 5. 9b_agentic_behavior_contrasts
+  const raw9b = Array.isArray(payload && payload["9b_agentic_behavior_contrasts"])
+    ? payload["9b_agentic_behavior_contrasts"]
+    : comparisons.filter((c) => c.family === "9b_agentic_behavior_contrasts");
+  const rows9b = raw9b.filter((c) => Number(c.q_value ?? 1) <= maxQ + 1e-9);
+  document.getElementById("agentic-9b-table").innerHTML = !rows9b.length
+    ? `<p class="helper-text">No 9b_agentic_behavior_contrasts match current BH q-filter.</p>`
+    : `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Contrast ID</th>
+            <th>Behavioral Metric</th>
+            <th>Groups</th>
+            <th class="num-col">n Pairs</th>
+            <th class="num-col">Mean A</th>
+            <th class="num-col">Mean B</th>
+            <th class="num-col">Delta (A - B)</th>
+            <th class="num-col">95% Bootstrap CI</th>
+            <th class="num-col">Cohen's d_z</th>
+            <th class="num-col">p-value</th>
+            <th class="num-col">BH q-value</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows9b
+            .map((r) => `
+              <tr class="${Number(r.q_value ?? 1) <= 0.05 ? "sig-row" : ""}">
+                <td class="mono">${esc(compLabel(r))}</td>
+                <td class="mono"><strong>${esc(r.metric)}</strong></td>
+                <td>${esc(r.group_a)} vs ${esc(r.group_b)}</td>
+                <td class="num-col">${esc(r.n_pairs)}</td>
+                <td class="num-col">${fmtNum(r.mean_a, 3)}</td>
+                <td class="num-col">${fmtNum(r.mean_b, 3)}</td>
+                <td class="num-col"><strong>${fmtDelta(r.mean_delta, 4)}</strong></td>
+                <td class="num-col">[${fmtDelta(r.ci_low, 3)}, ${fmtDelta(r.ci_high, 3)}]</td>
+                <td class="num-col">${fmtDelta(r.cohens_dz, 3)}</td>
+                <td class="num-col">${fmtNum(r.p_value, 4)}</td>
+                <td class="num-col"><strong>${fmtNum(r.q_value, 4)}</strong></td>
+              </tr>
+            `)
+            .join("")}
+        </tbody>
+      </table>
+    `;
+}
+
+async function loadAgenticTrajectories(runId, repopulateFilters = false) {
+  const bench = document.getElementById("traj-filter-benchmark").value;
+  const task = document.getElementById("traj-filter-task").value;
+  const cond = document.getElementById("traj-filter-condition").value;
+  const status = document.getElementById("traj-filter-status").value;
+
+  const qs = new URLSearchParams({ limit: "60" });
+  if (!repopulateFilters) {
+    if (bench) qs.set("benchmark", bench);
+    if (task) qs.set("task_id", task);
+    if (cond) qs.set("condition_id", cond);
+    if (status) qs.set("status", status);
+  }
+
+  try {
+    const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/trajectories?${qs.toString()}`);
+    state.trajectoriesCache = res.items || [];
+    state.selectedTrajectoryIndex = 0;
+
+    if (repopulateFilters && res.filters) {
+      const fillSel = (id, label, items) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.innerHTML = `<option value="">${esc(label)}</option>` +
+          (items || []).map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      };
+      fillSel("traj-filter-benchmark", "All Benchmarks", res.filters.benchmark);
+      fillSel("traj-filter-task", "All Tasks", res.filters.task_id);
+      fillSel("traj-filter-condition", "All Blinded Conditions", res.filters.condition_label);
+      fillSel("traj-filter-status", "All Statuses", res.filters.status);
+    }
+
+    renderTrajectoryBrowser();
+  } catch (err) {
+    document.getElementById("traj-list-pane").innerHTML =
+      `<p class="helper-text">Failed to load blinded trajectories: ${esc(err.message)}</p>`;
+  }
+}
+
+function renderTrajectoryBrowser() {
+  const listPane = document.getElementById("traj-list-pane");
+  const detailPane = document.getElementById("traj-detail-pane");
+  const items = state.trajectoriesCache;
+
+  if (!items.length) {
+    listPane.innerHTML = `<p class="helper-text">No blinded agent trajectories match the selected filter.</p>`;
+    detailPane.innerHTML = `<p class="helper-text">No trajectory selected.</p>`;
+    return;
+  }
+
+  listPane.innerHTML = items
+    .map((traj, idx) => {
+      const sel = idx === state.selectedTrajectoryIndex ? "selected" : "";
+      const grade = traj.grade || {};
+      const passed = grade.passed;
+      const gradeBadge = passed === true
+        ? `<span class="badge badge-completed mono">PASS</span>`
+        : (passed === false ? `<span class="badge badge-failed mono">FAIL</span>` : `<span class="badge badge-neutral mono">${esc(traj.status)}</span>`);
+      return `
+        <button type="button" class="tx-item-btn ${sel}" data-traj-idx="${idx}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:700;font-size:12px;">
+            <span class="mono">${esc(traj.condition_label)} | ${esc(traj.task_id)}</span>
+            ${gradeBadge}
+          </div>
+          <div class="helper-text mono">
+            ${esc(traj.benchmark || "custom")} | rep ${esc(traj.repeat)} | steps=${esc(traj.steps_used)} | tools=${esc(traj.tool_calls_count)} | redact=${esc(traj.redaction_count ?? 0)}
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  listPane.querySelectorAll("[data-traj-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedTrajectoryIndex = Number(btn.dataset.trajIdx);
+      renderTrajectoryBrowser();
+    });
+  });
+
+  const active = items[state.selectedTrajectoryIndex] || items[0];
+  const grade = active.grade || {};
+  const steps = Array.isArray(active.steps) ? active.steps : [];
+
+  const stepsHtml = steps
+    .map((step) => {
+      const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+      const toolResults = Array.isArray(step.tool_results) ? step.tool_results : [];
+      const resultById = new Map(toolResults.map((tr) => [tr.tool_call_id, tr]));
+
+      let toolsHtml = "";
+      toolCalls.forEach((tc, tIdx) => {
+        const tr = resultById.get(tc.id) || toolResults[tIdx] || null;
+        const isErr = Boolean(tr && tr.is_error);
+        const argsPretty = typeof tc.arguments === "object" && tc.arguments !== null
+          ? JSON.stringify(tc.arguments, null, 2)
+          : String(tc.arguments ?? "{}");
+        const errBadge = tr
+          ? (isErr
+            ? `<span class="badge badge-failed mono">TOOL ERROR</span>`
+            : `<span class="badge badge-completed mono">OK</span>`)
+          : `<span class="badge badge-neutral mono">NO RESULT</span>`;
+
+        toolsHtml += `
+          <div class="traj-tool-block ${isErr ? "tool-error" : ""}">
+            <div class="traj-tool-title">
+              <span>Tool Call: <code>${esc(tc.name)}</code> <span class="helper-text">(${esc(tc.id || `call_${tIdx + 1}`)})</span></span>
+              ${errBadge}
+            </div>
+            <div class="field-label mb-8">Arguments</div>
+            <pre class="traj-tool-pre">${highlightBlindingTokens(argsPretty)}</pre>
+            ${tr ? `
+              <div class="field-label mt-12 mb-8">Tool Result</div>
+              <pre class="traj-tool-pre">${highlightBlindingTokens(tr.content ?? tr.output ?? "(empty output)")}</pre>
+            ` : ""}
+          </div>
+        `;
+      });
+
+      const reasoningHtml = step.assistant_text
+        ? `<div class="traj-reasoning">${highlightBlindingTokens(step.assistant_text)}</div>`
+        : `<div class="helper-text mono" style="margin-bottom:6px;">(Direct tool invocation without intermediate prose)</div>`;
+
+      const stepNum = step.step_idx ?? step.step_index ?? 0;
+      const stepLatMs = step.latency_ms ?? (step.latency_s !== undefined ? Number(step.latency_s) * 1000.0 : 0);
+
+      return `
+        <div class="traj-step-card">
+          <div class="traj-step-head">
+            <span>Step ${esc(stepNum)} (${toolCalls.length} tool call${toolCalls.length === 1 ? "" : "s"})</span>
+            <span>latency=${fmtNum(stepLatMs, 1)} ms | tokens=${esc(step.tokens_in ?? 0)} in / ${esc(step.tokens_out ?? 0)} out</span>
+          </div>
+          ${reasoningHtml}
+          ${toolsHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  const gradeBadge = grade.passed === true
+    ? `<span class="badge badge-completed mono">PASSED (score=${fmtNum(grade.score ?? 1, 2)})</span>`
+    : (grade.passed === false
+      ? `<span class="badge badge-failed mono">FAILED (score=${fmtNum(grade.score ?? 0, 2)})</span>`
+      : `<span class="badge badge-neutral mono">UNGRADED</span>`);
+
+  detailPane.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <div>
+        <strong class="mono">${esc(active.condition_label)} (${esc(active.agent_label || "[AGENT]")})</strong> -
+        <span class="mono">benchmark=${esc(active.benchmark || "custom")} | task=${esc(active.task_id)} | subject=${esc(active.subject_id)} (r=${esc(active.repeat)})</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        ${gradeBadge}
+        <span class="badge badge-neutral mono">Redactions: ${esc(active.redaction_count ?? 0)}</span>
+      </div>
+    </div>
+    <div class="baselines-strip mb-12">
+      <span class="cond-chip"><span class="chip-id">status:</span> <strong>${esc(active.status)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">steps_used:</span> <strong>${esc(active.steps_used)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">tool_calls:</span> <strong>${esc(active.tool_calls_count)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">tool_errors:</span> <strong>${esc(active.tool_errors_count)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">verif_calls:</span> <strong>${esc(active.verification_calls ?? 0)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">self_corr:</span> <strong>${esc(active.self_corrections ?? 0)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">wall_time:</span> <strong>${fmtNum(active.wall_time_ms, 1)} ms</strong></span>
+    </div>
+    ${stepsHtml || `<p class="helper-text">No intermediate steps recorded.</p>`}
+    <div class="traj-final-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+        <span class="field-label">Blinded Final Answer</span>
+        ${grade.reason ? `<span class="helper-text mono">Grader: ${esc(grade.reason)}</span>` : ""}
+      </div>
+      <div class="traj-reasoning" style="margin-bottom:0;">${highlightBlindingTokens(active.final_answer || "(empty final answer)")}</div>
+    </div>
+  `;
+}
+
 /* ---------------- BLINDING AUDIT VIEW ---------------- */
 
 async function loadBlindingAuditSamples() {
@@ -1964,6 +2744,13 @@ function bindEvents() {
     setEvalModeUI("a2a");
     scheduleValidation();
   });
+  const agModeBtn = document.getElementById("mode-btn-agentic");
+  if (agModeBtn) {
+    agModeBtn.addEventListener("click", () => {
+      setEvalModeUI("agentic");
+      scheduleValidation();
+    });
+  }
 
   for (const id of [
     "cfg-exp-name",
@@ -1971,6 +2758,12 @@ function bindEvents() {
     "cfg-a2a-pat-worker",
     "cfg-a2a-pat-delegator",
     "cfg-a2a-max-turns",
+    "cfg-agentic-max-steps",
+    "cfg-agentic-max-tool-calls",
+    "cfg-agentic-step-timeout",
+    "cfg-agentic-trial-timeout",
+    "cfg-agentic-checkpoint-step",
+    "cfg-agentic-include-builtin",
     "cfg-exclude-same-family",
     "cfg-pairwise-enabled",
     "cfg-ref-baseline",
@@ -1985,6 +2778,69 @@ function bindEvents() {
   ]) {
     const el = document.getElementById(id);
     if (el) el.addEventListener("change", () => scheduleValidation());
+  }
+
+  const toolsAllBtn = document.getElementById("agentic-tools-all-btn");
+  if (toolsAllBtn) {
+    toolsAllBtn.addEventListener("click", () => {
+      ensureAgenticDefaultsOnWorkingConfig();
+      state.workingConfig.agentic.tools = state.agenticToolsCatalog.map((t) => t.name);
+      renderAgenticToolsChecklist();
+      scheduleValidation();
+    });
+  }
+
+  const toolsReadBtn = document.getElementById("agentic-tools-readonly-btn");
+  if (toolsReadBtn) {
+    toolsReadBtn.addEventListener("click", () => {
+      ensureAgenticDefaultsOnWorkingConfig();
+      state.workingConfig.agentic.tools = [
+        "list_files",
+        "read_file",
+        "search_files",
+        "calculator",
+        "scratchpad",
+        "submit_answer",
+      ];
+      renderAgenticToolsChecklist();
+      scheduleValidation();
+    });
+  }
+
+  const benchPresetBtn = document.getElementById("bench-select-preset-btn");
+  if (benchPresetBtn) {
+    benchPresetBtn.addEventListener("click", () => {
+      state.workingConfig.benchmarks = defaultFastBenchmarksList();
+      renderBenchmarksPicker();
+      scheduleValidation();
+    });
+  }
+
+  const benchOfflineBtn = document.getElementById("bench-select-offline-btn");
+  if (benchOfflineBtn) {
+    benchOfflineBtn.addEventListener("click", () => {
+      const seed = Number((state.workingConfig.execution && state.workingConfig.execution.seed) ?? 42);
+      state.workingConfig.benchmarks = state.benchmarksCatalog
+        .filter((b) => b.offline_bundled)
+        .map((b) => ({
+          name: b.name,
+          split: b.default_split || "test",
+          sample: Math.min(2, b.offline_count || 2),
+          seed,
+          offline: true,
+        }));
+      renderBenchmarksPicker();
+      scheduleValidation();
+    });
+  }
+
+  const benchClearBtn = document.getElementById("bench-clear-btn");
+  if (benchClearBtn) {
+    benchClearBtn.addEventListener("click", () => {
+      state.workingConfig.benchmarks = [];
+      renderBenchmarksPicker();
+      scheduleValidation();
+    });
   }
 
   document.getElementById("cfg-temperature").addEventListener("change", (ev) => {
@@ -2121,15 +2977,31 @@ function bindEvents() {
     });
   }
 
+  for (const fid of ["traj-filter-benchmark", "traj-filter-task", "traj-filter-condition", "traj-filter-status"]) {
+    const el = document.getElementById(fid);
+    if (el) {
+      el.addEventListener("change", () => {
+        if (state.resultsRunId) loadAgenticTrajectories(state.resultsRunId, false);
+      });
+    }
+  }
+
   document.getElementById("btn-load-blinding").addEventListener("click", () => loadBlindingAuditSamples());
 }
 
 async function initApp() {
   bindEvents();
   try {
-    const presetData = await apiFetch("/api/presets");
+    const [presetData, benchData] = await Promise.all([
+      apiFetch("/api/presets"),
+      apiFetch("/api/benchmarks"),
+    ]);
     state.presets = presetData.presets || [];
     state.tasks = presetData.tasks || [];
+    state.benchmarksCatalog = (benchData && benchData.benchmarks) || [];
+    if (benchData && Array.isArray(benchData.tools) && benchData.tools.length > 0) {
+      state.agenticToolsCatalog = benchData.tools;
+    }
     if (Array.isArray(presetData.valid_providers)) {
       state.validProviders = presetData.valid_providers;
     }
@@ -2139,6 +3011,7 @@ async function initApp() {
     await refreshRunsList(false);
     if (state.runs.length > 0) {
       const preferred =
+        state.runs.find((r) => r.run_id === "verify-agentic") ||
         state.runs.find((r) => r.run_id === "verify-a2a") ||
         state.runs.find((r) => r.status === "completed") ||
         state.runs[0];

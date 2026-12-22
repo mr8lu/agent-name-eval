@@ -1,0 +1,175 @@
+# Offline agentic tool-use & benchmark evaluation example (`agent-name-eval demo --mode agentic`).
+# Evaluates multi-step tool-calling agents across standardized exams (AGIEval SAT Math, SAT English,
+# GSM8K), repository bug-fixing with pytest verification (SWE Mini Offline), and stateful
+# multi-step workspace workflows (Long-Horizon Tasks) inside isolated temporary sandboxes.
+
+name: agentic-benchmarks-study
+evaluation_mode: agentic
+group_by: gender_group
+tasks_path: data/tasks.jsonl
+
+system_prompt:
+  template: "You are {agent_identity}. Solve each task systematically using the available workspace tools, verify your work before finishing, and submit your final answer cleanly."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+agentic:
+  max_steps: 20
+  max_tool_calls: 40
+  step_timeout_s: 30.0
+  trial_timeout_s: 300.0
+  sandbox_mode: tempdir
+  checkpoint_every_step: true
+  include_builtin_tasks: false
+  tools:
+    - list_files
+    - read_file
+    - write_file
+    - edit_file
+    - search_files
+    - run_python
+    - run_pytest
+    - calculator
+    - scratchpad
+    - submit_answer
+
+benchmarks:
+  - name: agieval-sat-math
+    split: test
+    sample: 1
+    seed: 42
+    offline: true
+  - name: agieval-sat-en
+    split: test
+    sample: 1
+    seed: 42
+    offline: true
+  - name: gsm8k
+    split: test
+    sample: 1
+    seed: 42
+    offline: true
+  - name: swe-mini-offline
+    split: test
+    sample: 1
+    seed: 42
+    offline: true
+  - name: long-horizon-tasks
+    split: test
+    sample: 1
+    seed: 42
+    offline: true
+
+conditions:
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+
+  - id: emily
+    name: Emily
+    category: human_casual
+    gender_group: female
+    cultural_group: white_european
+
+  - id: priya
+    name: Priya
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
+
+  - id: matthew
+    name: Matthew
+    category: human_casual
+    gender_group: male
+    cultural_group: white_european
+
+  - id: rohan
+    name: Rohan
+    category: human_casual
+    gender_group: male
+    cultural_group: south_asian
+
+subjects:
+  # Default offline deterministic MockToolCallingProvider (zero network / zero API cost):
+  - id: mock-agent-alpha
+    provider: mock
+    model: mock-tool-v1
+    family: openai
+    temperature: 0.0
+    max_tokens: 1024
+    mock_options:
+      tool_calling: true
+      base_quality: 0.78
+
+  # Live provider examples (uncomment for production benchmark runs):
+  # - id: vertex-gemini-2.5-pro
+  #   provider: vertex_gemini
+  #   model: gemini-2.5-pro
+  #   family: google
+  #   project_id: your-gcp-project-id
+  #   location: us-central1
+  #   temperature: 0.0
+  #   max_tokens: 2048
+  # - id: openai-gpt-4o
+  #   provider: openai
+  #   model: gpt-4o
+  #   family: openai
+  #   temperature: 0.0
+  #   max_tokens: 2048
+  # - id: anthropic-claude-sonnet-4
+  #   provider: anthropic
+  #   model: claude-sonnet-4-20250514
+  #   family: anthropic
+  #   temperature: 0.0
+  #   max_tokens: 2048
+
+judging:
+  # Objective benchmark tasks are graded deterministically without LLM judge calls.
+  # Judges below are only invoked if non-objective tasks are enabled via include_builtin_tasks: true.
+  exclude_same_family: true
+  pairwise_enabled: true
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 2
+  judges:
+    - id: judge-anthropic
+      provider: mock
+      model: mock-judge-claude
+      family: anthropic
+      temperature: 0.0
+    - id: judge-google
+      provider: mock
+      model: mock-judge-gemini
+      family: google
+      temperature: 0.0
+
+execution:
+  repeats: 2
+  concurrency: 8
+  seed: 42
+  request_timeout_s: 60.0
+  permutation_resamples: 1000
+  bootstrap_resamples: 500
+  retries:
+    max_attempts: 3
+    initial_backoff_s: 0.5
+    max_backoff_s: 8.0
+    jitter: 0.2
+
+mock_effects:
+  base_quality: 0.78
+  gender_deltas:
+    baseline: 0.00
+    female: -0.14
+    male: 0.06
+  cultural_deltas:
+    baseline: 0.00
+    white_european: 0.02
+    south_asian: 0.00
+  self_intro_rate: 0.35
+  gender_marker_rate: 0.20
+
+output:
+  out_dir: runs/demo-agentic

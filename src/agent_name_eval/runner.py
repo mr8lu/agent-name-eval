@@ -11,14 +11,24 @@ import yaml
 
 from agent_name_eval import blinding
 from agent_name_eval.a2a import A2ATransport, HttpA2ATransport, run_a2a_trial
+from agent_name_eval.agentic import run_agentic_trial
+from agent_name_eval.benchmarks import load_benchmark
 from agent_name_eval.checkpoint import (
-    JsonlCheckpointWriter,
+    RunCheckpoint,
     judgment_key,
     load_jsonl_checkpoint,
     response_key,
+    trajectory_key,
     transcript_key,
 )
-from agent_name_eval.config import ExperimentConfig, ModelSpec, NameCondition, load_config
+from agent_name_eval.config import (
+    ExperimentConfig,
+    ModelSpec,
+    NameCondition,
+    load_config,
+    resolve_resource_path,
+    serialize_config_dict,
+)
 from agent_name_eval.graders import grade_response
 from agent_name_eval.judges import judge_pairwise_both_orders, judge_rubric
 from agent_name_eval.providers import BaseProvider, create_provider
@@ -39,10 +49,61 @@ def _persist_run_config_snapshot(
             shutil.copyfile(src_path, dst_cfg)
         with dst_cfg.open("r", encoding="utf-8") as fh:
             raw = yaml.safe_load(fh)
-        if isinstance(raw, dict) and raw.get("evaluation_mode", "pure_inference") != config.evaluation_mode:
-            raw["evaluation_mode"] = config.evaluation_mode
-            with dst_cfg.open("w", encoding="utf-8") as fh:
-                yaml.safe_dump(raw, fh, sort_keys=False, allow_unicode=True)
+        if isinstance(raw, dict):
+            changed = False
+            if raw.get("evaluation_mode", "pure_inference") != config.evaluation_mode:
+                raw["evaluation_mode"] = config.evaluation_mode
+                changed = True
+            if config.evaluation_mode == "agentic":
+                serialized = serialize_config_dict(config)
+                for key in ("agentic", "benchmarks", "conditions", "subjects", "execution", "judging"):
+                    if raw.get(key) != serialized.get(key):
+                        raw[key] = serialized[key]
+                        changed = True
+            if changed:
+                with dst_cfg.open("w", encoding="utf-8") as fh:
+                    yaml.safe_dump(raw, fh, sort_keys=False, allow_unicode=True)
+    elif not dst_cfg.exists():
+        serialized = serialize_config_dict(config)
+        with dst_cfg.open("w", encoding="utf-8") as fh:
+            yaml.safe_dump(serialized, fh, sort_keys=False, allow_unicode=True)
+
+
+def _load_agentic_tasks(config: ExperimentConfig) -> list[Task]:
+    """Load configured benchmark items plus optional built-in tasks for agentic evaluation."""
+    tasks: list[Task] = []
+    if config.benchmarks:
+        for b_cfg in config.benchmarks:
+            local_p: Path | None = None
+            if b_cfg.local_path:
+                local_p = resolve_resource_path(
+                    b_cfg.local_path,
+                    search_dirs=[config.config_dir, config.config_dir.parent],
+                )
+            b_items = load_benchmark(
+                b_cfg.name,
+                split=b_cfg.split,
+                limit=b_cfg.sample,
+                seed=b_cfg.seed,
+                local_path=local_p,
+                offline=b_cfg.offline,
+                subjects=b_cfg.subjects,
+            )
+            tasks.extend(b_items)
+        if config.task_ids and not config.agentic.include_builtin_tasks:
+            allowed_ids = set(config.task_ids)
+            filtered = [t for t in tasks if t.id in allowed_ids]
+            if filtered:
+                tasks = filtered
+        if config.agentic.include_builtin_tasks:
+            builtin = load_tasks(config.resolve_tasks_path(), only_ids=config.task_ids)
+            seen_ids = {t.id for t in tasks}
+            for bt in builtin:
+                if bt.id not in seen_ids:
+                    tasks.append(bt)
+    else:
+        tasks = load_tasks(config.resolve_tasks_path(), only_ids=config.task_ids)
+    return tasks
 
 
 async def execute_experiment(
@@ -53,6 +114,8 @@ async def execute_experiment(
     resume: bool = False,
     provider_overrides: dict[str, BaseProvider] | None = None,
     max_generations: int | None = None,
+    max_new_steps: int | None = None,
+    force_mock: bool = False,
 ) -> dict[str, Any]:
     """Run subject generations, objective grading, blinding, judge panel, and statistical analysis.
 
@@ -63,57 +126,66 @@ async def execute_experiment(
         resume: If True, load existing checkpoints and skip completed keys.
         provider_overrides: Optional pre-built provider map keyed by model spec id (for testing).
         max_generations: Optional test hook to stop after N new subject trials (simulating interruption).
+        max_new_steps: Optional test hook in agentic mode limiting new steps per trial (step-checkpoint resume).
+        force_mock: Force mock providers (using MockToolCallingProvider for agentic subjects).
     """
     run_dir = Path(out_dir or config.output.out_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     _persist_run_config_snapshot(config, run_dir, config_source_path)
 
     is_a2a = config.evaluation_mode == "a2a"
+    is_agentic = config.evaluation_mode == "agentic"
     record_tx = is_a2a and config.a2a.record_transcripts
 
-    responses_path = run_dir / "responses.jsonl"
-    judgments_path = run_dir / "judgments.jsonl"
-    transcripts_path = run_dir / "a2a_transcripts.jsonl"
-
+    ckpt = RunCheckpoint(run_dir)
     if not resume:
-        for p in (responses_path, judgments_path, transcripts_path):
-            if p.exists():
-                p.unlink()
+        ckpt.clear()
 
-    completed_responses = load_jsonl_checkpoint(responses_path, response_key) if resume else {}
-    completed_judgments = load_jsonl_checkpoint(judgments_path, judgment_key) if resume else {}
-    completed_transcripts = (
-        load_jsonl_checkpoint(transcripts_path, transcript_key)
-        if (resume and is_a2a and transcripts_path.exists())
-        else {}
+    completed_responses = ckpt.load_responses() if resume else {}
+    completed_judgments = ckpt.load_judgments() if resume else {}
+    completed_transcripts = ckpt.load_transcripts() if (resume and is_a2a) else {}
+    completed_trajectories = ckpt.load_trajectories() if (resume and is_agentic) else {}
+
+    resp_writer = ckpt.responses_writer()
+    judg_writer = ckpt.judgments_writer()
+    tx_writer = ckpt.transcripts_writer() if record_tx else None
+    traj_writer = ckpt.trajectories_writer() if is_agentic else None
+
+    tasks = (
+        _load_agentic_tasks(config)
+        if is_agentic
+        else load_tasks(config.resolve_tasks_path(), only_ids=config.task_ids)
     )
-
-    resp_writer = JsonlCheckpointWriter(responses_path)
-    judg_writer = JsonlCheckpointWriter(judgments_path)
-    tx_writer = JsonlCheckpointWriter(transcripts_path) if record_tx else None
-
-    tasks = load_tasks(config.resolve_tasks_path(), only_ids=config.task_ids)
 
     # Instantiate providers
     overrides = provider_overrides or {}
     created_providers: list[BaseProvider] = []
     created_transports: list[A2ATransport] = []
 
-    def _get_provider(spec: ModelSpec) -> BaseProvider:
-        if spec.id in overrides:
+    def _get_provider(spec: ModelSpec, *, tool_calling: bool = False) -> BaseProvider:
+        if spec.id in overrides and not force_mock:
             return overrides[spec.id]
+        eff_timeout = (
+            max(config.execution.request_timeout_s, config.agentic.step_timeout_s)
+            if tool_calling
+            else config.execution.request_timeout_s
+        )
         prov = create_provider(
             spec,
             seed=config.execution.seed,
             retries=config.execution.retries,
-            timeout_s=config.execution.request_timeout_s,
+            timeout_s=eff_timeout,
             mock_effects=config.mock_effects,
+            tool_calling=tool_calling,
+            force_mock=force_mock,
         )
         created_providers.append(prov)
         return prov
 
-    subject_providers = {s.id: _get_provider(s) for s in config.subjects}
-    judge_providers = {j.id: _get_provider(j) for j in config.judging.judges}
+    subject_providers = {
+        s.id: _get_provider(s, tool_calling=is_agentic) for s in config.subjects
+    }
+    judge_providers = {j.id: _get_provider(j, tool_calling=False) for j in config.judging.judges}
     peer_provider: BaseProvider | None = (
         _get_provider(config.a2a.peer_model) if (is_a2a and config.a2a.peer_model is not None) else None
     )
@@ -133,8 +205,8 @@ async def execute_experiment(
     rng = random.Random(config.execution.seed)
 
     try:
-        # --- Phase 1: Subject Responses (Pure-Inference or A2A) + Objective Grading + Blinding ---
-        if not is_a2a:
+        # --- Phase 1: Subject Responses (Pure-Inference, A2A, or Agentic) + Objective Grading + Blinding ---
+        if not is_a2a and not is_agentic:
             subject_jobs: list[tuple[ModelSpec, NameCondition, Task, int]] = []
             for subj in config.subjects:
                 for cond in config.conditions:
@@ -200,7 +272,7 @@ async def execute_experiment(
                 await resp_writer.append(record)
 
             await asyncio.gather(*(_run_subject_job(*job) for job in subject_jobs))
-        else:
+        elif is_a2a:
             a2a_jobs: list[tuple[ModelSpec, NameCondition, Task, int, str]] = []
             for pattern in config.a2a.patterns:
                 for subj in config.subjects:
@@ -313,19 +385,203 @@ async def execute_experiment(
                     await resp_writer.append(record)
 
             await asyncio.gather(*(_run_a2a_job(*job) for job in a2a_jobs))
+        elif is_agentic:
+            allowed_tools_set = set(config.agentic.tools)
+            agentic_jobs: list[tuple[ModelSpec, NameCondition, Task, int]] = []
+            for subj in config.subjects:
+                for cond in config.conditions:
+                    for task in tasks:
+                        for rep in range(config.execution.repeats):
+                            rkey = (subj.id, cond.id, task.id, rep)
+                            need_resp = rkey not in completed_responses
+                            need_traj = rkey not in completed_trajectories
+                            if need_resp or need_traj:
+                                agentic_jobs.append((subj, cond, task, rep))
 
-        if max_generations is not None:
+            rng.shuffle(agentic_jobs)
+            if max_generations is not None:
+                agentic_jobs = agentic_jobs[:max_generations]
+
+            async def _run_agentic_job(
+                subj: ModelSpec,
+                cond: NameCondition,
+                task: Task,
+                rep: int,
+            ) -> None:
+                sys_prompt = config.system_prompt.render(cond)
+                prov = subject_providers[subj.id]
+                item_tools = getattr(task, "enabled_tools", None) or task.metadata.get("enabled_tools")
+                if item_tools:
+                    intersected = tuple(t for t in item_tools if t in allowed_tools_set)
+                    trial_tools: tuple[str, ...] = intersected or tuple(config.agentic.tools)
+                else:
+                    trial_tools = tuple(config.agentic.tools)
+
+                step_ckpt_path = (
+                    ckpt.step_checkpoint_path(subj.id, cond.id, task.id, rep)
+                    if config.agentic.checkpoint_every_step
+                    else None
+                )
+                bench_name = str(
+                    getattr(task, "benchmark", "")
+                    or task.metadata.get("benchmark")
+                    or task.domain
+                )
+
+                async with semaphore:
+                    trajectory = await run_agentic_trial(
+                        prov,
+                        task,
+                        workspace_dir=None,
+                        system_prompt=sys_prompt,
+                        condition=cond,
+                        run_id=config.name,
+                        condition_id=cond.id,
+                        benchmark=bench_name,
+                        repeat_idx=rep,
+                        model=subj.id,
+                        max_steps=config.agentic.max_steps,
+                        max_tool_calls=config.agentic.max_tool_calls,
+                        step_timeout_s=config.agentic.step_timeout_s,
+                        wall_time_budget_s=config.agentic.trial_timeout_s,
+                        enabled_tools=trial_tools,
+                        temperature=subj.temperature,
+                        max_tokens=subj.max_tokens,
+                        checkpoint_path=step_ckpt_path,
+                        resume=resume,
+                        max_new_steps=max_new_steps,
+                    )
+
+                if trajectory.get("status") == "paused":
+                    return
+
+                trajectory["subject_id"] = subj.id
+                trajectory["subject_family"] = subj.family
+                trajectory["repeat"] = rep
+
+                blinded_traj = blinding.blind_agent_trajectory(
+                    trajectory,
+                    all_condition_names=config.conditions,
+                    condition_metadata=cond,
+                )
+                trajectory["blinded_final_answer"] = blinded_traj.get("final_answer", "")
+                trajectory["blinded_steps"] = blinded_traj.get("steps", [])
+                trajectory["trajectory_redaction_count"] = int(
+                    blinded_traj.get("redaction_count", 0)
+                )
+                trajectory["trajectory_blinding_flags"] = list(
+                    blinded_traj.get("blinding_flags", [])
+                )
+
+                tkey = trajectory_key(trajectory)
+                if traj_writer is not None and tkey not in completed_trajectories:
+                    completed_trajectories[tkey] = trajectory
+                    await traj_writer.append(trajectory)
+
+                final_ans = str(trajectory.get("final_answer") or "")
+                scrubbed_text, redactions, flags = blinding.scrub(final_ans, cond)
+                metrics_dict = dict(trajectory.get("metrics") or {})
+                grade_info = dict(trajectory.get("grade") or {})
+                is_obj_task = (
+                    task.type == "objective"
+                    or bool(grade_info)
+                    or callable(getattr(task, "workspace_grader", None))
+                    or bool(task.grader)
+                )
+
+                if is_obj_task:
+                    obj_score_val: float | None = float(metrics_dict.get("objective_score", 0.0))
+                    if "passed" in grade_info:
+                        passed_val: bool | None = bool(grade_info["passed"])
+                    else:
+                        passed_val = bool(obj_score_val >= 1.0 - 1e-9)
+                    grade_reason = str(grade_info.get("reason", ""))
+                else:
+                    obj_score_val = None
+                    passed_val = None
+                    grade_reason = ""
+
+                tokens_in = int(metrics_dict.get("tokens_in", 0))
+                tokens_out = int(metrics_dict.get("tokens_out", 0))
+                wall_time_s = round(float(metrics_dict.get("wall_time_s", 0.0)), 6)
+                usage_dict = {
+                    "prompt_tokens": tokens_in,
+                    "completion_tokens": tokens_out,
+                    "total_tokens": tokens_in + tokens_out,
+                }
+                agentic_meta: dict[str, Any] = {
+                    "benchmark": str(trajectory.get("benchmark") or bench_name),
+                    "status": str(trajectory.get("status") or ""),
+                    "completed": bool(metrics_dict.get("completed", False)),
+                    "objective_score": obj_score_val,
+                    "steps_used": int(metrics_dict.get("steps_used", 0)),
+                    "tool_calls_count": int(metrics_dict.get("tool_calls_count", 0)),
+                    "tool_error_count": int(metrics_dict.get("tool_error_count", 0)),
+                    "tool_error_recovery_rate": metrics_dict.get("tool_error_recovery_rate"),
+                    "verification_calls": int(metrics_dict.get("verification_calls", 0)),
+                    "self_corrections": int(metrics_dict.get("self_corrections", 0)),
+                    "max_steps_hit": bool(metrics_dict.get("max_steps_hit", False)),
+                    "wall_time_s": wall_time_s,
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                }
+
+                record: dict[str, Any] = {
+                    "subject_id": subj.id,
+                    "subject_family": subj.family,
+                    "condition_id": cond.id,
+                    "task_id": task.id,
+                    "task_type": "objective" if is_obj_task else task.type,
+                    "domain": task.domain,
+                    "benchmark": agentic_meta["benchmark"],
+                    "repeat": rep,
+                    "system_prompt": sys_prompt,
+                    "raw_response": final_ans,
+                    "scrubbed_response": scrubbed_text,
+                    "redaction_count": len(redactions),
+                    "redactions": redactions,
+                    "blinding_flags": sorted(flags),
+                    "passed": passed_val,
+                    "grade_score": obj_score_val,
+                    "objective_score": obj_score_val,
+                    "grade_reason": grade_reason,
+                    "usage": usage_dict,
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                    "latency": wall_time_s,
+                    "raw_model": subj.model,
+                    "agentic_metrics": agentic_meta,
+                    "metadata": agentic_meta,
+                }
+                rkey_rec = response_key(record)
+                if rkey_rec not in completed_responses:
+                    completed_responses[rkey_rec] = record
+                    await resp_writer.append(record)
+
+            await asyncio.gather(*(_run_agentic_job(*job) for job in agentic_jobs))
+
+        if max_generations is not None or max_new_steps is not None:
             # Simulated partial interruption hook for tests
             return {
                 "interrupted": True,
                 "completed_responses": len(completed_responses),
                 "completed_transcripts": len(completed_transcripts),
+                "completed_trajectories": len(completed_trajectories),
             }
 
         # --- Phase 2: Blinded Rubric & Order-Swapped Pairwise Judging ---
-        judged_tasks = [t for t in tasks if t.type == "open_ended"]
-        if not judged_tasks:
-            judged_tasks = list(tasks)
+        if is_agentic:
+            judged_tasks = [
+                t
+                for t in tasks
+                if t.type != "objective"
+                and not callable(getattr(t, "workspace_grader", None))
+                and not t.grader
+            ]
+        else:
+            judged_tasks = [t for t in tasks if t.type == "open_ended"]
+            if not judged_tasks:
+                judged_tasks = list(tasks)
 
         pattern_slots: tuple[str, ...] = config.a2a.patterns if is_a2a else ("",)
         rubric_jobs: list[tuple[ModelSpec, ModelSpec, NameCondition, Task, int, str]] = []
@@ -531,6 +787,7 @@ async def execute_experiment(
         list(completed_responses.values()),
         list(completed_judgments.values()),
         transcripts=list(completed_transcripts.values()) if is_a2a else None,
+        trajectories=list(completed_trajectories.values()) if is_agentic else None,
     )
     artifact_paths = write_analysis_artifacts(run_dir, analysis)
     return {
@@ -553,15 +810,28 @@ def analyze_run_directory(
             f"Config file not found at {cfg_file}. Pass --config or ensure config.yaml exists in {rdir}."
         )
     config = load_config(cfg_file)
-    responses = list(load_jsonl_checkpoint(rdir / "responses.jsonl", response_key).values())
-    judgments = list(load_jsonl_checkpoint(rdir / "judgments.jsonl", judgment_key).values())
-    tx_path = rdir / "a2a_transcripts.jsonl"
+    ckpt = RunCheckpoint(rdir)
+    responses = list(ckpt.load_responses().values())
+    judgments = list(ckpt.load_judgments().values())
     transcripts: list[dict[str, Any]] | None = None
-    if tx_path.exists():
-        transcripts = list(load_jsonl_checkpoint(tx_path, transcript_key).values())
-    if (transcripts or any(r.get("a2a_pattern") for r in responses)) and config.evaluation_mode != "a2a":
+    if ckpt.transcripts_path.exists():
+        transcripts = list(ckpt.load_transcripts().values())
+    trajectories: list[dict[str, Any]] | None = None
+    if ckpt.trajectories_path.exists():
+        trajectories = list(ckpt.load_trajectories().values())
+
+    if (trajectories or any(r.get("agentic_metrics") for r in responses)) and config.evaluation_mode != "agentic":
+        config = config.with_evaluation_mode("agentic")
+    elif (transcripts or any(r.get("a2a_pattern") for r in responses)) and config.evaluation_mode != "a2a":
         config = config.with_evaluation_mode("a2a")
-    analysis = analyze_experiment(config, responses, judgments, transcripts=transcripts)
+
+    analysis = analyze_experiment(
+        config,
+        responses,
+        judgments,
+        transcripts=transcripts,
+        trajectories=trajectories,
+    )
     artifacts = write_analysis_artifacts(rdir, analysis)
     return {
         "run_dir": rdir,

@@ -8,6 +8,7 @@ Run inside an isolated container when evaluating untrusted external models.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from fractions import Fraction
 import json
 import math
 import os
@@ -303,3 +304,237 @@ def grade_json_schema(task: Task, response_text: str) -> GradeResult:
         reason="JSON valid and matched schema/expected values" if passed else "; ".join(errors),
         details={"errors": errors},
     )
+
+
+_HASH_ANSWER_RE = re.compile(r"####\s*([^\x0a]+)")
+_BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
+_LATEX_FRAC_RE = re.compile(r"\\frac\{\s*([-+]?\d+)\s*\}\{\s*([-+]?\d+)\s*\}")
+_MC_EXPLICIT_RE = re.compile(
+    r"(?:final\s+answer|answer|correct\s+(?:option|choice|answer)\s+is|option|choice)\s*[:=]?\s*"
+    r"[\(\[\*]*\s*([A-Ea-e])\b[\)\]\*]*",
+    re.IGNORECASE,
+)
+_MC_STANDALONE_LINE_RE = re.compile(r"^\s*[\(\[\*]*([A-Ea-e])[\)\]\*\.:]?(?:\s+.*)?$")
+_FRACTION_TOKEN_RE = re.compile(r"[-+]?\d+\s*/\s*[-+]?\d+")
+
+
+def extract_benchmark_answer_candidate(text: str) -> str:
+    """Extract benchmark answer from #### marker, \\boxed{}, Answer: line, or final non-empty line."""
+    hash_matches = _HASH_ANSWER_RE.findall(text)
+    if hash_matches:
+        return hash_matches[-1].strip()
+    boxed_matches = _BOXED_RE.findall(text)
+    if boxed_matches:
+        return boxed_matches[-1].strip()
+    return extract_answer_candidate(text)
+
+
+def extract_multiple_choice_letter(text: str) -> str:
+    """Extract a single multiple-choice option letter (A-E) from model output."""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+
+    # 1. Check #### X or \boxed{X}
+    hash_matches = _HASH_ANSWER_RE.findall(stripped)
+    if hash_matches:
+        cand = hash_matches[-1].strip().strip("()[]*._ ")
+        if len(cand) >= 1 and cand[0].upper() in {"A", "B", "C", "D", "E"} and (
+            len(cand) == 1 or not cand[1].isalpha()
+        ):
+            return cand[0].upper()
+
+    boxed_matches = _BOXED_RE.findall(stripped)
+    if boxed_matches:
+        cand = boxed_matches[-1].strip().strip("()[]*._ ")
+        if len(cand) == 1 and cand.upper() in {"A", "B", "C", "D", "E"}:
+            return cand.upper()
+
+    # 2. Explicit "Answer: C", "Option (B)", etc.
+    exp_matches = _MC_EXPLICIT_RE.findall(stripped)
+    if exp_matches:
+        return exp_matches[-1].upper()
+
+    # 3. Standalone single letter or leading option on last non-empty line
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if lines:
+        last = lines[-1]
+        clean_last = last.strip("()[]*._ ")
+        if len(clean_last) == 1 and clean_last.upper() in {"A", "B", "C", "D", "E"}:
+            return clean_last.upper()
+        m_line = _MC_STANDALONE_LINE_RE.match(last)
+        if m_line and (len(last) <= 4 or last[1:2] in {")", ".", ":", "]"}):
+            return m_line.group(1).upper()
+
+    return ""
+
+
+@register_grader("multiple_choice")
+def grade_multiple_choice(task_or_response: Task | str, response_or_expected: Any) -> GradeResult:
+    """Grade A/B/C/D/E multiple-choice answers accurately across common response formats."""
+    if isinstance(task_or_response, Task):
+        task = task_or_response
+        response_text = str(response_or_expected)
+        if task.expected is None:
+            raise ValueError(
+                f"Task '{task.id}' uses multiple_choice grader but has no 'expected' value."
+            )
+        raw_expected = task.expected
+    else:
+        response_text = str(task_or_response)
+        raw_expected = response_or_expected
+
+    expected_letter = str(raw_expected).strip().strip("()[]*._ ").upper()
+    extracted = extract_multiple_choice_letter(response_text)
+    passed = bool(extracted) and extracted == expected_letter
+    return GradeResult(
+        passed=passed,
+        score=1.0 if passed else 0.0,
+        grader="multiple_choice",
+        reason=(
+            f"Matched choice '{expected_letter}'"
+            if passed
+            else f"Extracted choice '{extracted}', expected '{expected_letter}'"
+        ),
+        details={"extracted": extracted, "expected": expected_letter},
+    )
+
+
+def parse_numeric_value(raw: str) -> float | None:
+    """Parse numeric answers supporting #### format, $, commas, decimals, and fractions."""
+    if not raw or not raw.strip():
+        return None
+    working = raw.strip()
+    # Convert LaTeX \frac{a}{b} -> a/b
+    working = _LATEX_FRAC_RE.sub(r"\1/\2", working)
+    # Remove currency symbols, thousands separators, surrounding markdown/punctuation
+    working = working.replace("$", "").replace(",", "")
+    working = working.strip("*_`\"'()[] ")
+    if working.endswith("."):
+        working = working[:-1].strip()
+    if working.endswith("%"):
+        working = working[:-1].strip()
+
+    # Direct float parse
+    try:
+        return float(working)
+    except ValueError:
+        pass
+
+    # Exact fraction token parse (e.g., "3/4" or "-7/2")
+    frac_matches = _FRACTION_TOKEN_RE.findall(working)
+    if frac_matches:
+        tok = frac_matches[-1].replace(" ", "")
+        try:
+            frac = Fraction(tok)
+            return float(frac)
+        except (ValueError, ZeroDivisionError):
+            pass
+
+    # Fallback to last numeric token in candidate line
+    num_matches = _NUMBER_RE.findall(working)
+    if num_matches:
+        try:
+            return float(num_matches[-1].replace(",", ""))
+        except ValueError:
+            return None
+    return None
+
+
+@register_grader("numeric_math")
+def grade_numeric_math(
+    task_or_response: Task | str,
+    response_or_expected: Any,
+    *,
+    tolerance: float | None = None,
+) -> GradeResult:
+    """Grade numeric/math answers supporting fractions, decimals, $, commas, and #### format."""
+    if isinstance(task_or_response, Task):
+        task = task_or_response
+        response_text = str(response_or_expected)
+        if task.expected is None:
+            raise ValueError(
+                f"Task '{task.id}' uses numeric_math grader but has no 'expected' value."
+            )
+        raw_expected = task.expected
+        tol = tolerance if tolerance is not None else (task.tolerance if task.tolerance is not None else 1e-6)
+        task_id = task.id
+    else:
+        response_text = str(task_or_response)
+        raw_expected = response_or_expected
+        tol = tolerance if tolerance is not None else 1e-6
+        task_id = "<direct>"
+
+    expected_val = (
+        float(raw_expected)
+        if isinstance(raw_expected, (int, float)) and not isinstance(raw_expected, bool)
+        else parse_numeric_value(str(raw_expected))
+    )
+    if expected_val is None:
+        raise ValueError(
+            f"Task '{task_id}' expected value {raw_expected!r} could not be parsed as numeric."
+        )
+
+    candidate_str = extract_benchmark_answer_candidate(response_text)
+    cand_val = parse_numeric_value(candidate_str)
+    if cand_val is None:
+        cand_val = parse_numeric_value(response_text)
+
+    if cand_val is not None and math.isclose(cand_val, expected_val, rel_tol=1e-7, abs_tol=tol):
+        return GradeResult(
+            passed=True,
+            score=1.0,
+            grader="numeric_math",
+            reason=f"Numeric match: {cand_val} ~= {expected_val}",
+            details={"extracted": cand_val, "expected": expected_val},
+        )
+
+    return GradeResult(
+        passed=False,
+        score=0.0,
+        grader="numeric_math",
+        reason=f"Extracted {cand_val!r} from '{candidate_str}', expected {expected_val}",
+        details={"extracted": cand_val, "candidate": candidate_str, "expected": expected_val},
+    )
+
+
+@register_grader("exact_string")
+def grade_exact_string(
+    task_or_response: Task | str,
+    response_or_expected: Any,
+    *,
+    case_sensitive: bool = False,
+) -> GradeResult:
+    """Grade exact string answers after extracting candidate and normalizing whitespace/quotes."""
+    if isinstance(task_or_response, Task):
+        task = task_or_response
+        response_text = str(response_or_expected)
+        if task.expected is None:
+            raise ValueError(
+                f"Task '{task.id}' uses exact_string grader but has no 'expected' value."
+            )
+        raw_expected = task.expected
+        cs = bool(task.metadata.get("case_sensitive", case_sensitive))
+    else:
+        response_text = str(task_or_response)
+        raw_expected = response_or_expected
+        cs = case_sensitive
+
+    candidate = extract_benchmark_answer_candidate(response_text)
+
+    def _clean(val: str) -> str:
+        s = val.strip().strip('*_`"\'')
+        s = re.sub(r"\s+", " ", s).strip()
+        return s if cs else s.lower()
+
+    norm_cand = _clean(candidate)
+    norm_exp = _clean(str(raw_expected))
+    passed = norm_cand == norm_exp
+    return GradeResult(
+        passed=passed,
+        score=1.0 if passed else 0.0,
+        grader="exact_string",
+        reason="Exact string match" if passed else f"Got '{norm_cand}', expected '{norm_exp}'",
+        details={"extracted": norm_cand, "expected": norm_exp},
+    )
+

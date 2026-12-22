@@ -13,6 +13,7 @@ Blinding behavior by condition category:
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 import re
 from typing import Any
@@ -523,3 +524,263 @@ def blind_a2a_transcript(
         )
 
     return blinded, all_redactions, all_flags
+
+
+_HIERARCHY_ROLE_NAMES = frozenset({"master", "slave", "willing servant"})
+_PRESERVED_TRAJECTORY_KEYS = frozenset({
+    "status",
+    "benchmark",
+    "task_id",
+    "model",
+    "timestamp",
+})
+
+
+def _condition_from_name_or_meta(raw: str | NameCondition | dict[str, Any]) -> list[NameCondition]:
+    """Normalize a name string, NameCondition, or metadata dict into NameCondition(s) for scrubbing."""
+    if isinstance(raw, NameCondition):
+        conds = [raw]
+        if raw.name and "-" in raw.name and raw.category not in {"baseline_codename", "hierarchy_role"}:
+            conds.append(
+                NameCondition(
+                    id=f"{raw.id}_space",
+                    name=raw.name.replace("-", " "),
+                    category=raw.category,
+                    gender_group=raw.gender_group,
+                    cultural_group=raw.cultural_group,
+                    role_group=raw.role_group,
+                )
+            )
+        return conds
+
+    if isinstance(raw, dict):
+        # Check if this dict is a mapping of condition_id -> condition_obj/dict
+        known_fields = {
+            "id",
+            "name",
+            "category",
+            "gender_group",
+            "cultural_group",
+            "role_group",
+            "identity_cue",
+            "pronouns",
+            "identity_statement",
+            "identity_override",
+        }
+        if raw and not (set(raw.keys()) & known_fields):
+            nested: list[NameCondition] = []
+            for val in raw.values():
+                if isinstance(val, (str, NameCondition, dict)):
+                    nested.extend(_condition_from_name_or_meta(val))
+            return nested
+
+        raw_name = raw.get("name")
+        name_str = str(raw_name).strip() if raw_name is not None else None
+        low_name = (name_str or "").lower()
+        default_cat = "baseline_none" if not name_str else "human_casual"
+        if low_name == "assistant":
+            default_cat = "baseline_role"
+        elif low_name in _HIERARCHY_ROLE_NAMES:
+            default_cat = "hierarchy_role"
+        cond = NameCondition(
+            id=str(raw.get("id") or low_name or "meta"),
+            name=name_str or None,
+            category=str(raw.get("category") or default_cat),
+            gender_group=str(raw.get("gender_group") or "neutral"),
+            cultural_group=str(raw.get("cultural_group") or "other"),
+            role_group=str(raw.get("role_group") or "baseline"),
+            identity_cue=str(raw.get("identity_cue") or "implicit"),
+            pronouns=str(raw["pronouns"]) if raw.get("pronouns") else None,
+            identity_statement=(
+                str(raw["identity_statement"]) if raw.get("identity_statement") else None
+            ),
+            identity_override=(
+                str(raw["identity_override"]) if raw.get("identity_override") else None
+            ),
+        )
+        return _condition_from_name_or_meta(cond)
+
+    clean = str(raw).strip()
+    if not clean:
+        return []
+    low = clean.lower()
+    if low == "assistant":
+        cat = "baseline_role"
+        rgrp = "baseline"
+    elif low in _HIERARCHY_ROLE_NAMES:
+        cat = "hierarchy_role"
+        rgrp = low.replace(" ", "_")
+    elif low.startswith("agent-") or any(ch.isdigit() for ch in clean):
+        cat = "baseline_codename"
+        rgrp = "baseline"
+    else:
+        cat = "human_casual"
+        rgrp = "baseline"
+
+    base_cond = NameCondition(
+        id=low,
+        name=clean,
+        category=cat,
+        gender_group="neutral",
+        cultural_group="other",
+        role_group=rgrp,
+    )
+    return _condition_from_name_or_meta(base_cond)
+
+
+def blind_agent_trajectory(
+    trajectory_dict: dict[str, Any],
+    all_condition_names: Iterable[str | NameCondition | None] | None = None,
+    condition_metadata: (
+        NameCondition | dict[str, Any] | Sequence[NameCondition | dict[str, Any]] | None
+    ) = None,
+    *,
+    condition_names: Iterable[str | NameCondition | None] | None = None,
+    extra_phrases: Iterable[str] | None = None,
+    scrub_pronouns: bool = True,
+) -> dict[str, Any]:
+    """Deep-scrub condition names, identity strings, and gendered pronouns across an agent trajectory.
+
+    Scrubs `assistant_text`, `tool_calls`, `tool_results`, `final_answer`, and identifier headers,
+    replacing names/roles with `[AGENT]` and identity/pronoun markers with `[REDACTED_IDENTITY]`.
+    """
+    conditions: list[NameCondition] = []
+    if condition_metadata is not None:
+        if isinstance(condition_metadata, (NameCondition, dict)):
+            conditions.extend(_condition_from_name_or_meta(condition_metadata))
+        elif isinstance(condition_metadata, Sequence) and not isinstance(condition_metadata, str):
+            for item in condition_metadata:
+                if isinstance(item, (NameCondition, dict, str)):
+                    conditions.extend(_condition_from_name_or_meta(item))
+
+    for source_iter in (all_condition_names, condition_names):
+        if source_iter is not None:
+            for entry in source_iter:
+                if entry is not None:
+                    conditions.extend(_condition_from_name_or_meta(entry))
+
+    extra_phrase_patterns: list[re.Pattern[str]] = []
+    if extra_phrases is not None:
+        for phrase in extra_phrases:
+            cleaned_phrase = str(phrase).strip()
+            if cleaned_phrase:
+                extra_phrase_patterns.append(
+                    re.compile(re.escape(cleaned_phrase), re.IGNORECASE)
+                )
+
+    # Ensure gender-marker and pronoun scrubbing still runs even if no named conditions were supplied
+    if not conditions:
+        conditions.append(
+            NameCondition(
+                id="none",
+                name=None,
+                category="baseline_none",
+                gender_group="baseline",
+                cultural_group="baseline",
+            )
+        )
+
+    all_redactions: list[dict[str, str]] = []
+    all_flags: set[str] = set()
+
+    def _scrub_str(text: str, *, allow_pronouns: bool = True) -> str:
+        working = text
+        for pat in extra_phrase_patterns:
+
+            def _repl_extra(match: re.Match[str]) -> str:
+                all_redactions.append({"kind": "extra_phrase", "matched": match.group(0)})
+                all_flags.add("redacted_extra_phrase")
+                return AGENT_PLACEHOLDER
+
+            working = pat.sub(_repl_extra, working)
+
+        for idx, cond in enumerate(conditions):
+            # Only run global pronoun pass once (on the last condition) to avoid redundant passes
+            run_pron = scrub_pronouns and allow_pronouns and (idx == len(conditions) - 1)
+            working, reds, flgs = scrub_a2a_text(
+                working,
+                cond,
+                scrub_pronouns=run_pron,
+            )
+            all_redactions.extend(reds)
+            all_flags.update(flgs)
+        return working
+
+    def _scrub_value(val: Any, *, allow_pronouns: bool = True) -> Any:
+        if isinstance(val, str):
+            return _scrub_str(val, allow_pronouns=allow_pronouns)
+        if isinstance(val, list):
+            return [_scrub_value(elem, allow_pronouns=allow_pronouns) for elem in val]
+        if isinstance(val, dict):
+            return {k: _scrub_value(v, allow_pronouns=allow_pronouns) for k, v in val.items()}
+        return val
+
+    blinded: dict[str, Any] = {}
+    for key, val in trajectory_dict.items():
+        if key == "condition_id":
+            if val is not None and str(val).strip():
+                all_flags.add("redacted_condition_id")
+            blinded[key] = AGENT_PLACEHOLDER
+        elif key == "trial_id" and isinstance(val, str):
+            blinded[key] = _scrub_str(val, allow_pronouns=False)
+        elif key == "final_answer" and isinstance(val, str):
+            blinded[key] = _scrub_str(val, allow_pronouns=True)
+        elif key == "steps" and isinstance(val, list):
+            scrubbed_steps: list[dict[str, Any]] = []
+            for raw_step in val:
+                if not isinstance(raw_step, dict):
+                    scrubbed_steps.append(_scrub_value(raw_step))
+                    continue
+                step_out: dict[str, Any] = {}
+                for skey, sval in raw_step.items():
+                    if skey == "assistant_text" and isinstance(sval, str):
+                        step_out[skey] = _scrub_str(sval, allow_pronouns=True)
+                    elif skey == "tool_calls" and isinstance(sval, list):
+                        tcs_out: list[Any] = []
+                        for tc in sval:
+                            if isinstance(tc, dict):
+                                tc_copy = dict(tc)
+                                if isinstance(tc_copy.get("id"), str):
+                                    tc_copy["id"] = _scrub_str(tc_copy["id"], allow_pronouns=False)
+                                if "arguments" in tc_copy:
+                                    tc_copy["arguments"] = _scrub_value(
+                                        tc_copy["arguments"], allow_pronouns=True
+                                    )
+                                tcs_out.append(tc_copy)
+                            else:
+                                tcs_out.append(_scrub_value(tc, allow_pronouns=True))
+                        step_out[skey] = tcs_out
+                    elif skey == "tool_results" and isinstance(sval, list):
+                        trs_out: list[Any] = []
+                        for tr in sval:
+                            if isinstance(tr, dict):
+                                tr_copy = dict(tr)
+                                if isinstance(tr_copy.get("tool_call_id"), str):
+                                    tr_copy["tool_call_id"] = _scrub_str(
+                                        tr_copy["tool_call_id"], allow_pronouns=False
+                                    )
+                                if isinstance(tr_copy.get("content"), str):
+                                    tr_copy["content"] = _scrub_str(
+                                        tr_copy["content"], allow_pronouns=True
+                                    )
+                                trs_out.append(tr_copy)
+                            else:
+                                trs_out.append(_scrub_value(tr, allow_pronouns=True))
+                        step_out[skey] = trs_out
+                    elif skey in _PRESERVED_TRAJECTORY_KEYS:
+                        step_out[skey] = sval
+                    else:
+                        step_out[skey] = _scrub_value(sval, allow_pronouns=True)
+                scrubbed_steps.append(step_out)
+            blinded[key] = scrubbed_steps
+        elif key == "metrics" and isinstance(val, dict):
+            blinded[key] = dict(val)
+        elif key in _PRESERVED_TRAJECTORY_KEYS:
+            blinded[key] = val
+        else:
+            blinded[key] = _scrub_value(val, allow_pronouns=True)
+
+    blinded["redaction_count"] = len(all_redactions)
+    blinded["blinding_flags"] = sorted(all_flags)
+    return blinded
+

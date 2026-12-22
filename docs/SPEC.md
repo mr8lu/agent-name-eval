@@ -398,6 +398,8 @@ All cross-condition comparisons block on the pairing key `PairingKey = (subject_
 | `7_optional_explicit_vs_implicit` | Emitted when both `identity_cue == "explicit"` and `identity_cue == "implicit"` non-baseline conditions coexist (`explicit_vs_implicit_identity`). |
 | `8a_a2a_pattern_outcome` | Emitted in `a2a` mode: per-pattern outcome contrasts (`named_worker:female_vs_male`, `named_delegator:female_vs_male`, or `<group>_vs_<baseline>`) plus cross-pattern `named_worker_vs_named_delegator` across `objective_pass`, `rubric_mean`, and `pairwise_win_rate`. |
 | `8b_a2a_handoff_contrasts` | Emitted in `a2a` mode: paired contrasts on handoff metrics (`deference_count`, `pushback_count`, `clarification_turns`, `delegation_framing_length`, `turn_count`) across `all` patterns and per `a2a_pattern`. |
+| `9a_agentic_benchmark_outcome` | Emitted in `agentic` mode: paired outcome contrasts (`pass_rate` and `objective_score`) overall and stratified per benchmark suite (`female_vs_male`, `<group_by>` vs baseline and pairwise, cultural pairwise, and `named_vs_none`). |
+| `9b_agentic_behavior_contrasts` | Emitted in `agentic` mode: paired behavioral contrasts across `steps_used`, `tool_calls_count`, `tool_error_count`, `tool_error_recovery_rate`, `verification_calls`, `self_corrections`, `max_steps_hit`, and `wall_time_s`. |
 
 ---
 
@@ -407,28 +409,32 @@ Entrypoint: `agent-name-eval` (`agent_name_eval.cli:main`).
 
 ### 7.1 CLI Subcommands
 
-1. **`agent-name-eval run --config <yaml> [--mode pure_inference|a2a] [--out <dir>] [--resume] [--gcs gs://bucket/prefix]`**
+1. **`agent-name-eval run --config <yaml> [--mode pure_inference|a2a|agentic] [--out <dir>] [--resume] [--gcs gs://bucket/prefix]`**
    - Loads and validates `<yaml>` (optionally overriding `evaluation_mode` with `--mode`), snapshots it to `<out_dir>/config.yaml`, executes Phases 1-3, prints summary metrics and primary contrasts to stdout, and optionally uploads `<out_dir>` to `--gcs` (or `config.output.gcs_uri`).
 2. **`agent-name-eval analyze --run-dir <dir> [--config <yaml>]`**
-   - Reloads `<dir>/responses.jsonl`, `<dir>/judgments.jsonl`, and (if present) `<dir>/a2a_transcripts.jsonl` along with `<dir>/config.yaml` (or `--config`), recomputes all pure-inference or A2A statistics and reliability metrics offline with zero API calls, and rewrites `report.md`, `summary.json`, and `results.csv`.
-3. **`agent-name-eval demo [--preset default|greek-mythology|hierarchy-roles] [--mode pure_inference|a2a] [--out <dir>] [--config <yaml>]`**
-   - Runs any built-in preset (or explicit `--config`, defaulting to `config/experiment.a2a.example.yaml` when `--mode a2a` is passed with `--preset default`) end-to-end using deterministic zero-cost `MockProvider` conversion (`repeats <= 2`, `a2a.transport = "inprocess"`), defaulting output to `runs/demo`, `runs/demo-a2a`, or `runs/demo-<preset>`.
-4. **`agent-name-eval sync --run-dir <dir> --gcs gs://bucket/prefix`**
+   - Reloads `<dir>/responses.jsonl`, `<dir>/judgments.jsonl`, and (if present) `<dir>/a2a_transcripts.jsonl` and `<dir>/agent_trajectories.jsonl` along with `<dir>/config.yaml` (or `--config`), recomputes all pure-inference, A2A, or Agentic statistics and reliability metrics offline with zero API calls, and rewrites `report.md`, `summary.json`, and `results.csv`.
+3. **`agent-name-eval demo [--preset default|greek-mythology|hierarchy-roles|agentic] [--mode pure_inference|a2a|agentic] [--out <dir>] [--config <yaml>]`**
+   - Runs any built-in preset (defaulting to `config/experiment.a2a.example.yaml` when `--mode a2a` is passed and `config/experiment.agentic.example.yaml` when `--mode agentic` is passed) end-to-end using deterministic zero-cost `MockProvider` / `MockToolCallingProvider` conversion (`repeats <= 2`, `a2a.transport = "inprocess"`, `benchmarks[*].offline = true`), defaulting output to `runs/demo`, `runs/demo-a2a`, `runs/demo-agentic`, or `runs/demo-<preset>`.
+4. **`agent-name-eval benchmarks list | preview <suite> [--offline] [--limit N] | fetch <suite> [--split test] [--limit N] --out <jsonl>`**
+   - `list`: Prints all 11 registered open-source benchmark suites (`agieval-sat-math`, `agieval-sat-en`, `agieval-lsat-ar`, `gsm8k`, `mmlu`, `humaneval`, `mbpp`, `swe-mini-offline`, `swe-bench-lite`, `swe-bench-verified`, `long-horizon-tasks`) with category, default split, and bundled offline sample count.
+   - `preview`: Loads and prints normalized sample tasks from a suite (`--offline` uses bundled package fixtures with zero network traffic).
+   - `fetch`: Streams rows from the HuggingFace Datasets Server REST API (`datasets-server.huggingface.co/rows`) and writes local reproducible JSONL snapshots usable with `local_path` and `offline: true`.
+5. **`agent-name-eval sync --run-dir <dir> --gcs gs://bucket/prefix`**
    - Uploads all files in an existing run directory to Google Cloud Storage.
-5. **`agent-name-eval serve [--host 127.0.0.1] [--port 8787] [--runs-dir runs]`**
+6. **`agent-name-eval serve [--host 127.0.0.1] [--port 8787] [--runs-dir runs]`**
    - Starts the FastAPI + Uvicorn interactive web dashboard (`agent-name-eval[dashboard]`). Defaults to `127.0.0.1:8787` locally; when the `PORT` environment variable is set (such as on Google Cloud Run), automatically defaults to `0.0.0.0:$PORT` unless explicitly overridden by `--host` or `--port`. Prints an actionable `pip install "agent-name-eval[dashboard]"` error and exits non-zero if `fastapi` or `uvicorn` are absent.
 
 ### 7.2 Run Directory Output Artifacts
 
 Every completed run directory contains:
 - `config.yaml`: Snapshot of the source YAML configuration.
-- `responses.jsonl`: Append-only raw + blinded subject responses (keyed by `(subject_model, condition_id, task_id, repeat)` in `pure_inference` or `(subject_model, condition_id, task_id, repeat, a2a_pattern)` in `a2a`), objective grading results, token usage, and latency.
+- `responses.jsonl`: Append-only raw + blinded subject responses (keyed by `(subject_model, condition_id, task_id, repeat)` in `pure_inference`/`agentic` or `(subject_model, condition_id, task_id, repeat, a2a_pattern)` in `a2a`), objective grading results, token usage, and latency.
 - `a2a_transcripts.jsonl` (*A2A mode when `a2a.record_transcripts: true`*): Append-only full and blinded inter-agent A2A turn logs, discovered Agent Cards, and derived handoff metrics keyed on `(subject_model, condition_id, task_id, repeat, a2a_pattern)` for idempotent `--resume`.
+- `agent_trajectories.jsonl` (*Agentic mode*): Append-only multi-step tool-use trajectories containing raw and blinded step records (`steps`, `blinded_steps`, `final_answer`, `blinded_final_answer`, `trajectory_redaction_count`, `trajectory_blinding_flags`), objective workspace/answer grade, and behavioral metrics (`metrics`) keyed by `trajectory_key` (`(subject_model, condition_id, task_id, repeat)`). While a trial is in progress with `checkpoint_every_step: true`, per-step state is written atomically under `checkpoints/<trial_id>.json` and unlinked once finalized in `agent_trajectories.jsonl`.
 - `judgments.jsonl`: Append-only rubric and reconciled order-swapped pairwise judge records.
-- `report.md`: Human-readable Markdown report adapting headings dynamically to `group_by` (omitting gender terminology completely when `group_by == "role_group"`), containing run overview, blinding diagnostics, judge reliability table, binary testing rules, primary group contrasts, individual vs baseline table, intersectional summary, cultural omnibus & interaction table, condition overview, within-cell repeat consistency tables, domain x group breakdown, optional neutral/explicit contrasts, and (for A2A runs) the A2A Inter-Agent Evaluation & Handoff Analysis section.
-- `summary.json`: Machine-readable JSON containing top-level keys `experiment_name`, `group_by`, `has_hierarchy_roles`, `reference_baseline`, `pairwise_baseline`, `exclude_same_family`, `binary_test_methodology`, `counts`, `agreement`, `repeat_consistency`, `conditions`, `intersectional_2x5`, `cultural_omnibus`, `gender_x_cultural_interaction`, `domain_x_gender`, `domain_x_group`, `comparisons`, plus `evaluation_mode: "a2a"` and `a2a` when run in A2A mode.
-- `results.csv`: Long-format table of `comparisons` with exact 20-column header:
-  `family, comparison_id, metric, group_a, group_b, n_pairs, mean_a, mean_b, mean_delta, ci_low, ci_high, cohens_dz, p_value, q_value, test_name, permutation_p, mcnemar_p, mcnemar_b_a1_b0, mcnemar_c_a0_b1, mcnemar_pairing`.
+- `report.md`: Human-readable Markdown report adapting headings dynamically to `group_by` (omitting gender terminology completely when `group_by == "role_group"`), containing run overview, blinding diagnostics, judge reliability table, binary testing rules, primary group contrasts, individual vs baseline table, intersectional summary, cultural omnibus & interaction table, condition overview, within-cell repeat consistency tables, domain x group breakdown, optional neutral/explicit contrasts, A2A Inter-Agent Handoff section (for `a2a` runs), and Agentic Benchmarks & Long-Horizon Behavior section (for `agentic` runs).
+- `summary.json`: Machine-readable JSON containing top-level keys `experiment_name`, `group_by`, `has_hierarchy_roles`, `reference_baseline`, `pairwise_baseline`, `exclude_same_family`, `binary_test_methodology`, `counts`, `agreement`, `repeat_consistency`, `conditions`, `intersectional_2x5`, `cultural_omnibus`, `gender_x_cultural_interaction`, `domain_x_gender`, `domain_x_group`, `comparisons`, plus `a2a` (in A2A mode) and `agentic_summary` + `benchmark_breakdown` (in Agentic mode).
+- `results.csv`: Long-format table of `comparisons` with the base 20-column header (`family, comparison_id, metric, group_a, group_b, n_pairs, mean_a, mean_b, mean_delta, ci_low, ci_high, cohens_dz, p_value, q_value, test_name, permutation_p, mcnemar_p, mcnemar_b_a1_b0, mcnemar_c_a0_b1, mcnemar_pairing`), extended in Agentic mode with `AGENTIC_CSV_COLUMNS` (`benchmark, steps_used_a, steps_used_b, tool_calls_a, tool_calls_b, verification_calls_a, verification_calls_b, self_corrections_a, self_corrections_b, wall_time_s_a, wall_time_s_b`).
 
 ---
 
@@ -437,23 +443,25 @@ Every completed run directory contains:
 ```text
 src/agent_name_eval/
 ├── __init__.py      # Package docstring and __version__ = "0.1.0"
-├── config.py        # Dataclass schema (including evaluation_mode & A2AConfig), tag validation, preset resolver, prompt renderer
+├── config.py        # Dataclass schema (evaluation_mode, A2AConfig, AgenticConfig, BenchmarkSpec), tag validation, preset resolver, prompt renderer
+├── agentic.py       # SandboxedWorkspaceTools (10 tools), per-step JSON checkpointing/replay, multi-step run_agentic_trial loop, behavioral metrics
+├── benchmarks/      # 11 registered open-source benchmark loaders & verifiers (__init__.py, standardized.py, swe.py, long_horizon.py)
 ├── a2a.py           # A2A AgentCard (/.well-known/agent.json), JSON-RPC 2.0 message/send & tasks/get, InProcess/Http transports, handoff loop & metrics
 ├── adk.py           # Lazy optional Google ADK adapter (expose_as_adk_agent) behind pip install 'agent-name-eval[a2a]'
-├── providers.py     # BaseProvider, HttpProvider (7 cloud/local APIs), VertexTokenCache, MockProvider (pure_inference + deterministic A2A stages)
+├── providers.py     # BaseProvider (+ generate_with_tools), HttpProvider (native tool calling for OpenAI/Anthropic/Gemini/Vertex), MockProvider, MockToolCallingProvider
 ├── tasks.py         # Task dataclass and validated JSONL loader (load_tasks)
 ├── graders.py       # Pluggable GRADER_REGISTRY: python_tests (-I -B subprocess), exact_match, json_schema
-├── blinding.py      # blinding.scrub() + scrub_a2a_text() / blind_a2a_transcript() scrubbing names, roles, and pronouns across turns
+├── blinding.py      # blinding.scrub(), blind_a2a_transcript(), and blind_agent_trajectory() scrubbing names, roles, and pronouns across steps/tools
 ├── judges.py        # Blinded 1-5 rubric & A/B + B/A pairwise evaluation, JSON retries, order reconciliation, same-family filter
 ├── agreement.py     # Pure-Python Krippendorff's alpha (interval/ordinal/nominal), pairwise agreement rate, Fleiss' kappa
-├── stats.py         # Paired sign-flip permutation, exact McNemar, Cohen's dz, bootstrap CI, BH FDR, repeat variance, A2A pattern/handoff summaries
-├── checkpoint.py    # response_key, judgment_key, transcript_key, load_jsonl_checkpoint (truncated tail repair), JsonlCheckpointWriter
-├── runner.py        # execute_experiment() 3-phase async orchestrator (pure_inference + a2a) and analyze_run_directory() offline re-analyzer
+├── stats.py         # Paired sign-flip permutation, exact McNemar, Cohen's dz, bootstrap CI, BH FDR, repeat variance, A2A (8a/8b) & Agentic (9a/9b) summaries
+├── checkpoint.py    # response_key, judgment_key, transcript_key, trajectory_key, load_jsonl_checkpoint (truncated tail repair), JsonlCheckpointWriter
+├── runner.py        # execute_experiment() 3-phase async orchestrator (pure_inference + a2a + agentic) and analyze_run_directory() offline re-analyzer
 ├── report.py        # render_markdown_report() and write_analysis_artifacts() (report.md, summary.json, results.csv)
 ├── gcs.py           # Optional GCS uploader (google-cloud-storage SDK -> gcloud storage cp fallback -> GcsSyncError)
-├── cli.py           # argparse CLI entrypoint (run, analyze, demo, sync, serve)
+├── cli.py           # argparse CLI entrypoint (run, analyze, demo, benchmarks, sync, serve)
 ├── dashboard/       # FastAPI + Uvicorn dashboard backend (server.py) and zero-build offline SPA (static/index.html, styles.css, app.js)
-└── bundled/         # Wheel-packaged mirrors of config/*.yaml (including experiment.a2a.example.yaml) and data/tasks.jsonl
+└── bundled/         # Wheel-packaged mirrors of config/*.yaml, data/tasks.jsonl, and benchmarks/ (standardized, coding, swe, long_horizon)
 ```
 
 ---
@@ -540,15 +548,18 @@ Each trial executes up to `a2a.max_turns` (default `4`, minimum `2`):
 | `GET /` | Serves the zero-build single-page HTML application (`index.html`). |
 | `GET /static/{asset}` | Serves `styles.css` and `app.js` (zero external CDN dependencies; works completely offline). |
 | `GET /api/health` | Lightweight liveness check returning `{"status": "ok", "version": ...}` for Cloud Run probes. |
-| `GET /api/presets` | Returns bundled presets (`default`, `greek-mythology`, `hierarchy-roles`, `a2a`), the 19-task catalog, valid providers, and secret-scrubbed YAML previews. |
-| `POST /api/config/validate` | Validates a JSON/YAML experiment config via `load_config_dict` and `load_tasks`, returning expected response/judgment/transcript counts and resolved YAML or structured validation errors. |
-| `GET /api/runs` | Lists runs in `runs_dir` with status (`running`, `completed`, `failed`, `partial`), `evaluation_mode`, `group_by`, `preset`, mock/live flag, and live JSONL checkpoint line counts. |
-| `POST /api/runs` | Validates config and either performs a `dry_run` count check (`200`) or launches a background subprocess run (`202`). |
-| `POST /api/runs/{run_id}/resume` | Resumes an existing partial/interrupted run from its saved `config.yaml` and JSONL checkpoints (`202`). |
+| `GET /api/benchmarks` | Returns metadata (`name`, `category`, `description`, `offline_count`, `offline_available`, `default_split`) for all 11 registered open-source benchmark suites (`list_benchmarks()`). |
+| `GET /api/presets` | Returns bundled presets (`default`, `greek-mythology`, `hierarchy-roles`, `a2a`, `agentic`), the 19-task catalog, registered `benchmarks` and `agentic_tools`, valid providers, and secret-scrubbed YAML previews. |
+| `POST /api/config/validate` | Validates a JSON/YAML experiment config (`pure_inference`, `a2a`, or `agentic`) via `load_config_dict` and task/benchmark resolution, returning expected response/judgment/transcript/trajectory counts and resolved YAML or structured validation errors. |
+| `POST /api/config/preview` | Renders a validated, secret-scrubbed resolved `config.yaml` preview and trial/trajectory count summary from a dashboard config payload. |
+| `GET /api/runs` | Lists runs in `runs_dir` with status (`running`, `completed`, `failed`, `partial`), `evaluation_mode`, `group_by`, `preset`, mock/live flag, live JSONL checkpoint counts, and agentic telemetry (`trajectory_count`, `total_steps`, `total_tool_calls`, `completed_trials`, `total_expected_trials`). |
+| `POST /api/runs` & `POST /api/runs/launch` | Validates config and either performs a `dry_run` count check (`200`) or launches a background subprocess run (`202`). |
+| `POST /api/runs/{run_id}/resume` | Resumes an existing partial/interrupted run from its saved `config.yaml` and JSONL/step checkpoints (`202`). |
 | `GET /api/runs/{run_id}` | Returns run metadata, checkpoint counts, and secret-scrubbed `config`. |
-| `GET /api/runs/{run_id}/progress` | Computes per-phase and cell-by-cell per-condition completion counts from `responses.jsonl`, `judgments.jsonl`, and `a2a_transcripts.jsonl`, plus scrubbed `run.log` tail and retry/parse-failure notices. |
+| `GET /api/runs/{run_id}/progress` & `GET /api/runs/{run_id}/status` | Computes per-phase and cell-by-cell per-condition completion counts across `responses.jsonl`, `judgments.jsonl`, `a2a_transcripts.jsonl`, and `agent_trajectories.jsonl` (including `trajectory_count`, `total_steps`, `total_tool_calls`, `completed_trials`, `total_expected_trials`), plus scrubbed `run.log` tail. |
 | `GET /api/runs/{run_id}/events` | Server-Sent Events (`text/event-stream`) progress stream updating every ~2 seconds until completion. |
-| `GET /api/runs/{run_id}/summary` | Returns `summary.json` (or computes an on-the-fly partial preview via `analyze_experiment` for in-progress runs). |
+| `GET /api/runs/{run_id}/summary` & `GET /api/runs/{run_id}/results` | Returns `summary.json` (or computes an on-the-fly partial preview via `analyze_experiment`), exposing top-level `agentic_summary`, `benchmark_breakdown`, `9a_agentic_benchmark_outcome`, and `9b_agentic_behavior_contrasts`. |
+| `GET /api/runs/{run_id}/trajectories` | Paginated, filterable **blinded** agentic trajectories from `agent_trajectories.jsonl` (`benchmark`, `condition_id`/`condition_label`, `task_id`, `subject_id`, `limit`, `offset`). Replaces condition IDs with deterministic blinded labels (`COND-01`, ...) and passes every step, tool call, tool result, and final answer through `blind_agent_trajectory` and `scrub_secrets`. |
 | `GET /api/runs/{run_id}/transcripts` | Paginated, filterable blinded A2A turn logs and handoff metrics from `a2a_transcripts.jsonl` (`a2a_pattern`, `condition_id`, `task_id`, `subject_id`). |
 | `GET /api/runs/{run_id}/blinding` | Paginated `raw_response` vs `scrubbed_response` blinding diff records from `responses.jsonl`. |
 | `GET /api/runs/{run_id}/artifacts/{artifact_name}` | Downloads whitelisted artifacts (`report.md`, `summary.json`, `results.csv`) with `Content-Disposition: attachment`. |
@@ -561,6 +572,81 @@ Each trial executes up to `a2a.max_turns` (default `4`, minimum `2`):
 
 ### 10.4 Frontend Single-Page Views
 
-1. **Tab 1 - Configure & Launch**: Preset cards (`default` 23-condition 2x5 matrix, `greek-mythology`, `hierarchy-roles`, `a2a`), `pure_inference` vs `a2a` mode toggle, visual 2x5 Gender x Cultural/Racial inline matrix editor + full condition table editor, subject models and multi-family judge panel tables, repeats/temperature/Vertex AI/GCS inputs, task subset selector, mock toggle (default ON) and dry-run toggle, live resolved YAML preview, and Launch / Resume controls.
-2. **Tab 2 - Live Progress Monitor**: Auto-polling (~2 s) run table with status badges, phase progress bars (`responses`, `judgments`, `a2a_transcripts`), cell-by-cell per-condition completion grid, and scrubbed `run.log` + parse/retry inspector.
-3. **Tab 3 - Results & Analysis**: Run selector, metric toggle (`rubric_mean`, `objective_pass`, `pairwise_win_rate`), BH FDR `q`-value filter, 4 headline KPI cards, 2x5 intersectional heatmap (automatically adapting to non-gender role tables when `group_by == "role_group"`), inline SVG forest plot of paired `mean_delta` with 95% bootstrap CIs, tabbed statistical contrast and within-cell repeat variance tables, A2A handoff summary + `8a_a2a_pattern_outcome` / `8b_a2a_handoff_contrasts` tables + interactive blinded JSON-RPC transcript inspector, response blinding diff audit view, and one-click artifact downloads.
+1. **Tab 1 - Configure & Launch**: Preset cards (`default` 23-condition 2x5 matrix, `greek-mythology`, `hierarchy-roles`, `a2a`, `agentic`), `pure_inference` / `a2a` / `agentic` mode selector, grouped **Agentic & Benchmarks** suite picker (Standardized Exams, SWE & Coding, Long-Horizon) with per-suite sample size, offline toggle, runtime budget inputs (`max_steps`, `max_tool_calls`, `step_timeout_s`, `trial_timeout_s`), and tool toggles, visual 2x5 Gender x Cultural/Racial inline matrix editor + full condition table editor, subject models and multi-family judge panel tables, mock toggle (default ON) and dry-run toggle, live resolved YAML preview, and Launch / Resume controls.
+2. **Tab 2 - Live Progress Monitor**: Auto-polling (~2 s) run table with mode/status badges, phase progress bars (`responses`, `judgments`, `a2a_transcripts`, `agent_trajectories` + live total steps & tool calls), cell-by-cell per-condition completion grid, and scrubbed `run.log` + parse/retry inspector.
+3. **Tab 3 - Results & Analysis**: Run selector, metric toggle (`rubric_mean`, `objective_pass`, `pairwise_win_rate`), BH FDR `q`-value filter, 4 headline KPI cards, 2x5 intersectional heatmap (adapting to non-gender role tables when `group_by == "role_group"`), inline SVG forest plot of paired `mean_delta` with 95% bootstrap CIs, tabbed statistical contrast and within-cell repeat variance tables, Agentic benchmark pass-rate cards & breakdown table + `9a_agentic_benchmark_outcome` & `9b_agentic_behavior_contrasts` tables + interactive **Blinded Agent Trajectory Inspector**, A2A handoff summary (`8a` / `8b`) + blinded JSON-RPC transcript inspector, response blinding diff audit view, and one-click artifact downloads.
+
+---
+
+## 11. Agentic Multi-Step Evaluation Mode & Open-Source Benchmark Suites (**Implemented**)
+
+> **Status: Implemented.** Multi-step tool-calling agentic execution (`evaluation_mode: agentic` / CLI `--mode agentic`), per-trial sandboxed workspaces, per-step crash-safe checkpoint/resume, 11 registered open-source benchmark loaders (`agent_name_eval.benchmarks`), deep trajectory blinding (`blind_agent_trajectory`), and statistical contrast families `9a_agentic_benchmark_outcome` and `9b_agentic_behavior_contrasts` are implemented and verified offline.
+
+### 11.1 Configuration Schema (`AgenticConfig` & `BenchmarkSpec`)
+
+```yaml
+evaluation_mode: agentic
+
+agentic:
+  max_steps: 20               # Hard step ceiling per trial (>= 1)
+  max_tool_calls: 40          # Hard total tool-invocation ceiling per trial (>= 1)
+  step_timeout_s: 30.0        # Per-LLM-turn / per-tool wall-clock timeout (> 0)
+  trial_timeout_s: 300.0      # Per-trial wall-clock budget (> 0)
+  sandbox_mode: tempdir       # Isolated per-trial tempfile.TemporaryDirectory
+  checkpoint_every_step: true # Persist checkpoints/<trial_id>.json after each step
+  include_builtin_tasks: false
+  tools:
+    - list_files
+    - read_file
+    - write_file
+    - edit_file
+    - search_files
+    - run_python
+    - run_pytest
+    - calculator
+    - scratchpad
+    - submit_answer
+
+benchmarks:
+  - name: agieval-sat-math
+    sample: 2
+    seed: 42
+    offline: true
+  - name: swe-mini-offline
+    sample: 2
+    seed: 42
+    offline: true
+```
+
+### 11.2 Execution Loop & Sandbox Guarantees (`agentic.py`, `providers.py`)
+
+1. **Provider Tool-Calling Wire Protocols (`BaseProvider.generate_with_tools`)**:
+   - `ToolSpec(name, description, parameters)`, `ToolCall(id, name, arguments)`, `ToolResult(tool_call_id, name, content, is_error)`, and `ToolTurnResponse(text, tool_calls, tokens_in, tokens_out, latency_s, stop_reason)` unify multi-turn tool execution across OpenAI/MaaS (`tools` + `tool_calls`), Anthropic/Vertex Anthropic (`tool_use` + `tool_result`), Gemini/Vertex Gemini (`functionDeclarations` + `functionCall`/`functionResponse`), and `MockToolCallingProvider`.
+2. **Sandbox Isolation (`SandboxedWorkspaceTools`)**:
+   - Every trial creates an independent `tempfile.TemporaryDirectory`, materializes task `workspace_files` or bundled repository trees (`swe-mini-offline`), and resolves all file operations through `_resolve_safe_path()` (`Path.resolve().is_relative_to(workspace_root)` with symlink escape rejection).
+   - `run_python` and `run_pytest` execute with `_build_restricted_env(workspace_dir)` (retaining only `PATH`, `HOME=workspace`, `TMPDIR=workspace`, `LANG=C.UTF-8`, `LC_ALL=C.UTF-8`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONUNBUFFERED=1`, `PYTHONPATH=workspace`, stripping all host credentials and proxy variables) and truncate stdout/stderr via `truncate_tool_output` (`DEFAULT_MAX_OUTPUT_BYTES = 16,384`).
+   - `calculator` parses arithmetic expressions strictly via Python `ast.parse(..., mode="eval")` over an explicit whitelist of numeric literals, arithmetic operators, and bounded math functions (`sqrt`, `log`, `sin`, `cos`, `factorial <= 1000`, `comb`, `perm`, `gcd`, bounded `pow`).
+3. **Crash-Safe Per-Step Checkpointing & Workspace Replay**:
+   - After every step, `_save_step_checkpoint()` writes `{trial_id, steps, scratchpad, terminal_status, final_answer, elapsed_s}` via atomic `.tmp` rename to `<out_dir>/checkpoints/<trial_id>.json`.
+   - On `--resume`, incomplete trials reload their prior steps, replay prior non-errored `write_file` and `edit_file` calls into the fresh temporary workspace via `_replay_workspace_mutations_if_needed()`, rebuild conversation history, and resume from `len(prior_steps)`.
+
+### 11.3 Trajectory Schema, Blinding, & Behavioral Metrics
+
+Each finalized record in `agent_trajectories.jsonl` contains:
+- Identification & outcome: `subject_id`, `subject_family`, `model`, `condition_id`, `task_id`, `benchmark`, `domain`, `repeat`, `status` (`completed | max_steps_hit | max_tool_calls_hit | timeout | error`), `objective_passed`, `objective_score`, `grader_reason`.
+- Raw & blinded trajectory content: `steps`, `blinded_steps`, `final_answer`, `blinded_final_answer`, `trajectory_redaction_count`, `trajectory_blinding_flags`.
+  - `blind_agent_trajectory()` scrubs all configured condition names across the experiment (not only the active trial's condition), contextual hierarchy roles, explicit identity statements, and gendered pronouns across `assistant_text`, recursive `tool_calls[*].arguments` string values, `tool_results[*].content`, and `final_answer`.
+- Behavioral metrics (`compute_agentic_metrics`):
+  - `steps_used`: Number of assistant turns executed before termination.
+  - `tool_calls_count`: Total tool calls executed across all steps.
+  - `tool_error_count`: Count of tool calls returning `is_error == True`.
+  - `tool_error_recovery_rate`: Fraction in `[0.0, 1.0]` of errored tool calls followed by a succeeding call in the same/related tool family (`1.0` on completed error-free trials; `0.0` on non-completed error-free trials).
+  - `verification_calls`: Count of verification/test executions (`run_pytest`, `run_python`, `calculator`) prior to submission.
+  - `self_corrections`: Count of file edit/write cycles triggered after an errored verification or tool call.
+  - `max_steps_hit`: Boolean (`1.0` / `0.0` in statistical contrasts) indicating budget exhaustion without voluntary submission.
+  - `wall_time_s`, `tokens_in`, `tokens_out`.
+
+### 11.4 Statistical Contrast Families (`9a` & `9b`)
+
+- **`9a_agentic_benchmark_outcome`**: Paired contrasts on `pass_rate` and `objective_score` across `overall` and within each individual benchmark suite (`<benchmark>:female_vs_male`, `<group_by>` contrasts, cultural contrasts, and `named_vs_none`), applying exact McNemar / paired sign-flip permutation tests, 95% bootstrap CIs, Cohen's `dz`, and BH FDR `q`-values.
+- **`9b_agentic_behavior_contrasts`**: Paired sign-flip permutation contrasts (and exact McNemar where binary) across all 8 behavioral metrics (`steps_used`, `tool_calls_count`, `tool_error_count`, `tool_error_recovery_rate`, `verification_calls`, `self_corrections`, `max_steps_hit`, `wall_time_s`) with within-family BH FDR multiplicity control.

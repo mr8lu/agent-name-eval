@@ -46,6 +46,9 @@ where = ["src"]
 agent_name_eval = [
   "bundled/config/*.yaml",
   "bundled/data/*.jsonl",
+  "bundled/benchmarks/*/*.jsonl",
+  "bundled/benchmarks/swe/*/*/*.py",
+  "bundled/benchmarks/swe/*/tests/*.py",
   "dashboard/static/*",
 ]
 

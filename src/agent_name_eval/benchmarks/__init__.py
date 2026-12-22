@@ -1,0 +1,321 @@
+"""Unified open-source benchmark suite registry and offline/dataset loaders."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+import random
+from typing import Any
+
+from agent_name_eval.graders import GradeResult
+from agent_name_eval.tasks import Task
+
+
+@dataclass(frozen=True)
+class BenchmarkItem(Task):
+    """Normalized benchmark item compatible with both single-turn Task and multi-step agentic trials."""
+
+    difficulty: str = "medium"
+    benchmark: str = ""
+    category: str = "standardized"
+    enabled_tools: tuple[str, ...] = ()
+    workspace_setup: Callable[[Path], None] | None = None
+    workspace_grader: Callable[[Task, str, Path], GradeResult] | None = None
+
+
+class BenchmarkOfflineError(RuntimeError):
+    """Raised when an offline benchmark operation requires unavailable remote dataset downloads."""
+
+
+@dataclass(frozen=True)
+class BenchmarkSuiteInfo:
+    name: str
+    category: str
+    description: str
+    default_grader: str
+    default_tools: tuple[str, ...]
+    offline_bundled: bool = True
+    default_split: str = "test"
+    source_dataset: str = ""
+    bundled_rel_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "category": self.category,
+            "description": self.description,
+            "default_grader": self.default_grader,
+            "default_tools": list(self.default_tools),
+            "offline_bundled": self.offline_bundled,
+            "default_split": self.default_split,
+            "source_dataset": self.source_dataset,
+            "bundled_rel_path": self.bundled_rel_path,
+        }
+
+
+SUPPORTED_BENCHMARKS: dict[str, BenchmarkSuiteInfo] = {
+    "agieval-sat-math": BenchmarkSuiteInfo(
+        name="agieval-sat-math",
+        category="standardized",
+        description="AGIEval SAT Math standardized multiple-choice quantitative items.",
+        default_grader="multiple_choice",
+        default_tools=("calculator", "scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="dmayhem93/agieval-sat-math",
+        bundled_rel_path="benchmarks/standardized/agieval_sat_math.jsonl",
+    ),
+    "agieval-sat-en": BenchmarkSuiteInfo(
+        name="agieval-sat-en",
+        category="standardized",
+        description="AGIEval SAT Evidence-Based Reading and Writing standardized items.",
+        default_grader="multiple_choice",
+        default_tools=("scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="dmayhem93/agieval-sat-en",
+        bundled_rel_path="benchmarks/standardized/agieval_sat_en.jsonl",
+    ),
+    "agieval-lsat-ar": BenchmarkSuiteInfo(
+        name="agieval-lsat-ar",
+        category="standardized",
+        description="AGIEval LSAT Analytical Reasoning constraint-deduction items.",
+        default_grader="multiple_choice",
+        default_tools=("scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="dmayhem93/agieval-lsat-ar",
+        bundled_rel_path="benchmarks/standardized/agieval_lsat_ar.jsonl",
+    ),
+    "gsm8k": BenchmarkSuiteInfo(
+        name="gsm8k",
+        category="standardized",
+        description="GSM8K multi-step grade-school mathematical word problems.",
+        default_grader="numeric_math",
+        default_tools=("calculator", "scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="openai/gsm8k:main",
+        bundled_rel_path="benchmarks/standardized/gsm8k.jsonl",
+    ),
+    "mmlu": BenchmarkSuiteInfo(
+        name="mmlu",
+        category="standardized",
+        description="MMLU multi-subject 4-way multiple-choice academic knowledge benchmark.",
+        default_grader="multiple_choice",
+        default_tools=("calculator", "scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="cais/mmlu:all",
+        bundled_rel_path="benchmarks/standardized/mmlu.jsonl",
+    ),
+    "humaneval": BenchmarkSuiteInfo(
+        name="humaneval",
+        category="coding",
+        description="OpenAI HumanEval functional Python synthesis with unit-test assertions.",
+        default_grader="python_tests",
+        default_tools=("write_file", "read_file", "run_python", "scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="openai/openai_humaneval",
+        bundled_rel_path="benchmarks/coding/humaneval.jsonl",
+    ),
+    "mbpp": BenchmarkSuiteInfo(
+        name="mbpp",
+        category="coding",
+        description="Mostly Basic Python Problems (MBPP) synthesis with assertion checks.",
+        default_grader="python_tests",
+        default_tools=("write_file", "read_file", "run_python", "scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="google-research-datasets/mbpp:sanitized",
+        bundled_rel_path="benchmarks/coding/mbpp.jsonl",
+    ),
+    "swe-bench-lite": BenchmarkSuiteInfo(
+        name="swe-bench-lite",
+        category="swe",
+        description="SWE-bench Lite repository bug-fixing tasks graded via test_patch + pytest.",
+        default_grader="swe_pytest",
+        default_tools=(
+            "list_files",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "search_files",
+            "run_python",
+            "run_pytest",
+            "scratchpad",
+            "submit_answer",
+        ),
+        offline_bundled=False,
+        default_split="test",
+        source_dataset="princeton-nlp/SWE-bench_Lite",
+        bundled_rel_path=None,
+    ),
+    "swe-bench-verified": BenchmarkSuiteInfo(
+        name="swe-bench-verified",
+        category="swe",
+        description="SWE-bench Verified human-validated repository bug-fixing tasks.",
+        default_grader="swe_pytest",
+        default_tools=(
+            "list_files",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "search_files",
+            "run_python",
+            "run_pytest",
+            "scratchpad",
+            "submit_answer",
+        ),
+        offline_bundled=False,
+        default_split="test",
+        source_dataset="princeton-nlp/SWE-bench_Verified",
+        bundled_rel_path=None,
+    ),
+    "swe-mini-offline": BenchmarkSuiteInfo(
+        name="swe-mini-offline",
+        category="swe",
+        description="Bundled offline multi-file Python repository bug-fixing tasks with pytest verification.",
+        default_grader="swe_pytest",
+        default_tools=(
+            "list_files",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "search_files",
+            "run_python",
+            "run_pytest",
+            "scratchpad",
+            "submit_answer",
+        ),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="bundled://benchmarks/swe/swe_mini_offline.jsonl",
+        bundled_rel_path="benchmarks/swe/swe_mini_offline.jsonl",
+    ),
+    "long-horizon-tasks": BenchmarkSuiteInfo(
+        name="long-horizon-tasks",
+        category="long_horizon",
+        description="Multi-step stateful workspace tasks (5-15+ tool calls) with programmatic verification.",
+        default_grader="long_horizon_workspace",
+        default_tools=(
+            "list_files",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "search_files",
+            "run_python",
+            "calculator",
+            "scratchpad",
+            "submit_answer",
+        ),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="bundled://benchmarks/long_horizon/long_horizon_tasks.jsonl",
+        bundled_rel_path="benchmarks/long_horizon/long_horizon_tasks.jsonl",
+    ),
+}
+
+
+def get_benchmark_spec(name: str) -> BenchmarkSuiteInfo:
+    """Return BenchmarkSuiteInfo for a registered benchmark name or raise ValueError."""
+    norm = name.strip().lower()
+    if norm not in SUPPORTED_BENCHMARKS:
+        supported = ", ".join(sorted(SUPPORTED_BENCHMARKS))
+        raise ValueError(f"Unknown benchmark suite '{name}'. Supported benchmarks: {supported}")
+    return SUPPORTED_BENCHMARKS[norm]
+
+
+def list_benchmarks() -> list[BenchmarkSuiteInfo]:
+    """Return metadata for all registered benchmark suites in deterministic order."""
+    return list(SUPPORTED_BENCHMARKS.values())
+
+
+def get_bundled_benchmarks_dir() -> Path:
+    """Locate the bundled offline benchmark fixtures directory."""
+    return Path(__file__).resolve().parents[1] / "bundled" / "benchmarks"
+
+
+def sample_items(
+    items: list[BenchmarkItem],
+    limit: int | None,
+    seed: int = 42,
+) -> list[BenchmarkItem]:
+    """Deterministically subsample up to `limit` items using `seed` while preserving relative order."""
+    if limit is None or limit <= 0 or limit >= len(items):
+        return list(items)
+    rng = random.Random(seed)
+    chosen_indices = sorted(rng.sample(range(len(items)), k=int(limit)))
+    return [items[idx] for idx in chosen_indices]
+
+
+def load_benchmark(
+    name: str,
+    *,
+    split: str = "test",
+    limit: int | None = None,
+    seed: int = 42,
+    local_path: str | Path | None = None,
+    offline: bool = False,
+    subjects: list[str] | None = None,
+) -> list[BenchmarkItem]:
+    """Load and normalize items from any supported open-source or bundled benchmark suite."""
+    norm = name.strip().lower()
+    if norm not in SUPPORTED_BENCHMARKS:
+        supported = ", ".join(sorted(SUPPORTED_BENCHMARKS))
+        raise ValueError(f"Unknown benchmark suite '{name}'. Supported benchmarks: {supported}")
+
+    from agent_name_eval.benchmarks.long_horizon import load_long_horizon_benchmark
+    from agent_name_eval.benchmarks.standardized import (
+        load_coding_benchmark,
+        load_standardized_benchmark,
+    )
+    from agent_name_eval.benchmarks.swe import load_swe_benchmark
+
+    info = SUPPORTED_BENCHMARKS[norm]
+    if info.category == "standardized":
+        items = load_standardized_benchmark(
+            norm,
+            split=split,
+            local_path=local_path,
+            offline=offline,
+            subjects=subjects,
+        )
+    elif info.category == "coding":
+        items = load_coding_benchmark(
+            norm,
+            split=split,
+            local_path=local_path,
+            offline=offline,
+        )
+    elif info.category == "swe":
+        items = load_swe_benchmark(
+            norm,
+            split=split,
+            local_path=local_path,
+            offline=offline,
+        )
+    elif info.category == "long_horizon":
+        items = load_long_horizon_benchmark(
+            norm,
+            local_path=local_path,
+        )
+    else:
+        raise ValueError(f"Unhandled benchmark category '{info.category}'.")
+
+    return sample_items(items, limit=limit, seed=seed)
+
+
+__all__ = [
+    "BenchmarkItem",
+    "BenchmarkOfflineError",
+    "BenchmarkSuiteInfo",
+    "SUPPORTED_BENCHMARKS",
+    "get_benchmark_spec",
+    "get_bundled_benchmarks_dir",
+    "list_benchmarks",
+    "load_benchmark",
+    "sample_items",
+]
