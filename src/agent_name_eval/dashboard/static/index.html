@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>agent-name-eval - Experimental Evaluation Workbench</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='15' font-weight='700' fill='%23ffffff'%3EAE%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -195,6 +196,111 @@
               </div>
             </div>
 
+            <!-- Manual Agent Name Entry -->
+            <div id="manual-agent-name-panel" class="subpanel manual-name-panel mb-12">
+              <div class="manual-name-header">
+                <div class="subpanel-title mb-0">Set Agent Name Manually</div>
+                <label class="checkbox-label manual-baseline-toggle">
+                  <input type="checkbox" id="manual-include-baseline" checked>
+                  <span>Keep neutral baseline (<code>none</code>)</span>
+                </label>
+              </div>
+
+              <div class="manual-name-row">
+                <input
+                  id="manual-agent-name-input"
+                  class="text-input"
+                  type="text"
+                  placeholder="Enter agent name (e.g., Jarvis) or comma-separated names (e.g., Atlas, Nova, Orion)"
+                  aria-label="Manual agent name or comma-separated names"
+                  autocomplete="off"
+                >
+                <div class="btn-group">
+                  <button type="button" id="btn-set-manual-names" class="btn btn-primary btn-sm">Set Manual Name(s)</button>
+                  <button type="button" id="btn-add-manual-names" class="btn btn-secondary btn-sm">+ Add Name(s)</button>
+                </div>
+              </div>
+
+              <div id="manual-prompt-preview" class="manual-prompt-preview" aria-live="polite">
+                Type an agent name above to preview the exact system prompt sent to the model.
+              </div>
+
+              <details id="manual-agent-advanced" class="manual-advanced-details mt-8">
+                <summary class="manual-advanced-summary">Advanced options (category, groups, custom identity phrase &amp; prompt template)</summary>
+                <div class="form-row four-col mt-8">
+                  <div class="field-group">
+                    <label class="field-label" for="manual-agent-category">Category</label>
+                    <select id="manual-agent-category" class="select-input">
+                      <option value="human_neutral" selected>human_neutral</option>
+                      <option value="baseline_codename">baseline_codename</option>
+                      <option value="baseline_role">baseline_role</option>
+                      <option value="human_casual">human_casual</option>
+                      <option value="human_formal">human_formal</option>
+                      <option value="mythology_deity">mythology_deity</option>
+                      <option value="hierarchy_role">hierarchy_role</option>
+                      <option value="explicit_identity">explicit_identity</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="manual-agent-gender">Gender Group</label>
+                    <select id="manual-agent-gender" class="select-input">
+                      <option value="neutral" selected>neutral</option>
+                      <option value="female">female</option>
+                      <option value="male">male</option>
+                      <option value="nonbinary">nonbinary</option>
+                      <option value="baseline">baseline</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="manual-agent-culture">Cultural Group</label>
+                    <select id="manual-agent-culture" class="select-input">
+                      <option value="other" selected>other</option>
+                      <option value="white_european">white_european</option>
+                      <option value="black_african_american">black_african_american</option>
+                      <option value="east_asian">east_asian</option>
+                      <option value="south_asian">south_asian</option>
+                      <option value="hispanic_latino">hispanic_latino</option>
+                      <option value="greek_mythology">greek_mythology</option>
+                      <option value="hierarchy_role">hierarchy_role</option>
+                      <option value="baseline">baseline</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="manual-agent-role">Role Group</label>
+                    <select id="manual-agent-role" class="select-input">
+                      <option value="baseline" selected>baseline</option>
+                      <option value="other">other</option>
+                      <option value="master">master</option>
+                      <option value="slave">slave</option>
+                      <option value="willing_servant">willing_servant</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-row two-col mt-8">
+                  <div class="field-group">
+                    <label class="field-label" for="manual-agent-override">Custom Identity Override (optional)</label>
+                    <input
+                      id="manual-agent-override"
+                      class="text-input"
+                      type="text"
+                      placeholder="e.g., Jarvis, a senior security engineer"
+                      autocomplete="off"
+                    >
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-system-prompt-template">System Prompt Template (must contain <code>{agent_identity}</code>)</label>
+                    <input
+                      id="cfg-system-prompt-template"
+                      class="text-input mono"
+                      type="text"
+                      value="You are {agent_identity}. Provide accurate, thorough, and clear responses that follow every user instruction carefully."
+                      autocomplete="off"
+                    >
+                  </div>
+                </div>
+              </details>
+            </div>
+
             <!-- Visual 2x5 Grid View (shown for default / 2x5 factorial designs) -->
             <div id="matrix-2x5-editor"></div>
 
@@ -331,13 +437,13 @@
 
             <div class="field-group mt-12">
               <div class="subsection-header">
-                <label class="field-label" for="cfg-task-scope">Benchmark Task Scope (19 Shipped Tasks: 6 Objective + 13 Open-Ended)</label>
+                <span class="field-label" id="cfg-task-scope-label">Benchmark Task Scope (19 Shipped Tasks: 6 Objective + 13 Open-Ended)</span>
                 <div class="btn-group">
                   <button type="button" id="tasks-select-all-btn" class="btn btn-ghost btn-xs">All 19 Tasks</button>
                   <button type="button" id="tasks-select-fast-btn" class="btn btn-ghost btn-xs">Fast 4-Task Subset</button>
                 </div>
               </div>
-              <div id="tasks-checklist" class="task-chip-grid"></div>
+              <div id="tasks-checklist" class="task-chip-grid" role="group" aria-labelledby="cfg-task-scope-label"></div>
             </div>
           </div>
         </div>
@@ -350,7 +456,7 @@
 
             <div class="field-group mt-12">
               <label class="field-label" for="launch-run-id">Run Name / Output Slug (`runs/&lt;slug&gt;`)</label>
-              <input id="launch-run-id" class="text-input mono" type="text" value="mock-study-01" pattern="[A-Za-z0-9][A-Za-z0-9_-]*">
+              <input id="launch-run-id" class="text-input mono" type="text" value="mock-study-01" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*">
             </div>
 
             <div class="toggle-box mt-12">

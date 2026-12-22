@@ -1532,6 +1532,14 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             expected = compute_expected_counts(cfg)
             clean_dict = scrub_secrets(experiment_config_to_dict(cfg))
             resolved_yaml = yaml.safe_dump(clean_dict, sort_keys=False, allow_unicode=True)
+            rendered_prompts = [
+                {
+                    "id": cond.id,
+                    "name": cond.name,
+                    "system_prompt": cfg.system_prompt.render(cond),
+                }
+                for cond in cfg.conditions
+            ]
             return {
                 "valid": True,
                 "errors": [],
@@ -1539,6 +1547,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "evaluation_mode": cfg.evaluation_mode,
                 "group_by": cfg.group_by,
                 "expected_counts": expected,
+                "rendered_prompts": rendered_prompts,
                 "resolved_config": clean_dict,
                 "resolved_yaml": resolved_yaml,
                 "yaml": resolved_yaml,

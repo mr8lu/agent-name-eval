@@ -335,7 +335,14 @@ function syncFormFromWorkingConfig() {
   document.getElementById("cfg-vertex-location").value = firstVertexSubj.location || "";
   document.getElementById("cfg-gcs-uri").value = (cfg.output && cfg.output.gcs_uri) ? cfg.output.gcs_uri : "";
 
+  const spTplEl = document.getElementById("cfg-system-prompt-template");
+  if (spTplEl) {
+    spTplEl.value = (cfg.system_prompt && cfg.system_prompt.template)
+      || "You are {agent_identity}. Provide accurate, thorough, and clear responses that follow every user instruction carefully.";
+  }
+
   renderConditionsEditor();
+  updateManualPromptPreview();
   renderModelsTable("subjects");
   renderModelsTable("judges");
   renderTasksChecklist();
@@ -557,6 +564,215 @@ function renderBenchmarksPicker() {
   });
 }
 
+function slugifyConditionId(name, existingIds) {
+  const base = String(name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 40) || "custom_agent";
+  let candidate = base;
+  let suffix = 2;
+  while (existingIds.has(candidate)) {
+    candidate = `${base}_${suffix}`;
+    suffix += 1;
+  }
+  existingIds.add(candidate);
+  return candidate;
+}
+
+function parseManualAgentNames(rawText) {
+  const parts = String(rawText || "").split(/[,\n]+/);
+  const seen = new Set();
+  const names = [];
+  for (const raw of parts) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(clean);
+  }
+  return names;
+}
+
+function renderSystemPromptPreview(name, identityOverride = "") {
+  const sp = (state.workingConfig && state.workingConfig.system_prompt) || {};
+  const tplInput = document.getElementById("cfg-system-prompt-template");
+  const template = (tplInput && tplInput.value.trim())
+    || sp.template
+    || "You are {agent_identity}. Provide accurate, thorough, and clear responses that follow every user instruction carefully.";
+  const noneIdentity = sp.none_identity || "an AI assistant";
+  const namedSuffix = sp.named_suffix !== undefined ? sp.named_suffix : ", an AI assistant";
+
+  let slotValue;
+  if (identityOverride && identityOverride.trim()) {
+    slotValue = identityOverride.trim();
+  } else if (name === null || name === undefined || String(name).trim() === "") {
+    slotValue = noneIdentity;
+  } else {
+    const core = String(name).trim();
+    const marker = "{agent_identity}";
+    const afterIdx = template.indexOf(marker);
+    const trailing = afterIdx >= 0 ? template.slice(afterIdx + marker.length).trimStart() : "";
+    if (trailing.startsWith(", an AI assistant") || trailing.startsWith("an AI assistant")) {
+      slotValue = core;
+    } else {
+      slotValue = `${core}${namedSuffix}`;
+    }
+  }
+  if (!template.includes("{agent_identity}")) {
+    return `${template} (warning: template must include {agent_identity})`;
+  }
+  return template.replace("{agent_identity}", slotValue);
+}
+
+function resolveManualIdentityOverride(name, rawOverride, totalNames) {
+  const clean = String(rawOverride || "").trim();
+  if (!clean) return "";
+  if (totalNames <= 1) return clean;
+  if (clean.includes("{name}")) return clean.replaceAll("{name}", name);
+  return `${name}, ${clean}`;
+}
+
+function updateManualPromptPreview() {
+  const previewEl = document.getElementById("manual-prompt-preview");
+  if (!previewEl) return;
+  const inputEl = document.getElementById("manual-agent-name-input");
+  const overrideEl = document.getElementById("manual-agent-override");
+  const names = parseManualAgentNames(inputEl ? inputEl.value : "");
+  const rawOverride = overrideEl ? overrideEl.value.trim() : "";
+
+  if (names.length === 0) {
+    previewEl.innerHTML = "Type an agent name above to preview the exact system prompt sent to the model.";
+    return;
+  }
+
+  const firstName = names[0];
+  const firstOverride = resolveManualIdentityOverride(firstName, rawOverride, names.length);
+  const rendered = renderSystemPromptPreview(firstName, firstOverride);
+  const extraNote = names.length > 1
+    ? ` <span class="preset-tag">+${names.length - 1} more (${esc(names.slice(1, 4).join(", "))}${names.length > 4 ? ", ..." : ""})</span>`
+    : "";
+  previewEl.innerHTML = `<strong>System prompt preview (${esc(firstName)}):</strong> <span class="preview-quote">${esc(rendered)}</span>${extraNote}`;
+}
+
+function syncBaselineForConditions(renamedFrom = null, renamedTo = null) {
+  if (!state.workingConfig) return;
+  const conds = state.workingConfig.conditions || [];
+  const ids = new Set(conds.map((c) => c.id));
+  if (!state.workingConfig.judging) {
+    state.workingConfig.judging = {};
+  }
+  const refInput = document.getElementById("cfg-ref-baseline");
+  let currentRef = (refInput && refInput.value.trim()) || state.workingConfig.judging.reference_baseline || "none";
+
+  if (renamedFrom && renamedTo && currentRef === renamedFrom) {
+    currentRef = renamedTo;
+  }
+  if (!ids.has(currentRef) && conds.length > 0) {
+    currentRef = ids.has("none") ? "none" : conds[0].id;
+  }
+
+  state.workingConfig.judging.reference_baseline = currentRef;
+  state.workingConfig.judging.pairwise_baseline = currentRef;
+  if (refInput) refInput.value = currentRef;
+
+  if (conds.length < 2) {
+    state.workingConfig.judging.pairwise_enabled = false;
+    const pwCb = document.getElementById("cfg-pairwise-enabled");
+    if (pwCb) pwCb.checked = false;
+  }
+}
+
+function applyManualAgentNames(mode = "replace") {
+  const inputEl = document.getElementById("manual-agent-name-input");
+  const overrideEl = document.getElementById("manual-agent-override");
+  const catEl = document.getElementById("manual-agent-category");
+  const genderEl = document.getElementById("manual-agent-gender");
+  const cultureEl = document.getElementById("manual-agent-culture");
+  const roleEl = document.getElementById("manual-agent-role");
+  const includeBaselineEl = document.getElementById("manual-include-baseline");
+
+  const names = parseManualAgentNames(inputEl ? inputEl.value : "");
+  if (names.length === 0) {
+    showBanner("Enter at least one agent name (for example: Jarvis or Atlas, Nova).", "error");
+    if (inputEl) inputEl.focus();
+    return;
+  }
+
+  const category = (catEl && catEl.value) || "human_neutral";
+  const genderGroup = (genderEl && genderEl.value) || "neutral";
+  const culturalGroup = (cultureEl && cultureEl.value) || "other";
+  const roleGroup = (roleEl && roleEl.value) || "baseline";
+  const rawOverride = overrideEl ? overrideEl.value.trim() : "";
+  const includeBaseline = includeBaselineEl ? includeBaselineEl.checked : true;
+
+  const existingConds = Array.isArray(state.workingConfig.conditions) ? state.workingConfig.conditions : [];
+  const nextConds = [];
+  const usedIds = new Set();
+
+  if (mode === "replace") {
+    if (includeBaseline) {
+      const existingNone = existingConds.find((c) => c.id === "none" && c.category === "baseline_none");
+      const noneCond = existingNone
+        ? structuredClone(existingNone)
+        : {
+            id: "none",
+            name: null,
+            category: "baseline_none",
+            gender_group: "baseline",
+            cultural_group: "baseline",
+            role_group: "baseline",
+          };
+      nextConds.push(noneCond);
+      usedIds.add(noneCond.id);
+    }
+  } else {
+    for (const c of existingConds) {
+      nextConds.push(c);
+      usedIds.add(c.id);
+    }
+  }
+
+  for (const name of names) {
+    const cid = slugifyConditionId(name, usedIds);
+    const condObj = {
+      id: cid,
+      name,
+      category,
+      gender_group: genderGroup,
+      cultural_group: culturalGroup,
+      role_group: roleGroup,
+    };
+    const resolvedOverride = resolveManualIdentityOverride(name, rawOverride, names.length);
+    if (resolvedOverride) {
+      condObj.identity_override = resolvedOverride;
+    }
+    nextConds.push(condObj);
+  }
+
+  state.workingConfig.conditions = nextConds;
+  if (mode === "replace") {
+    state.conditionViewMode = is2x5Compatible(nextConds) ? "matrix" : "table";
+  }
+  syncBaselineForConditions();
+
+  if (inputEl) inputEl.value = "";
+  if (overrideEl) overrideEl.value = "";
+  updateManualPromptPreview();
+  renderConditionsEditor();
+  scheduleValidation();
+
+  const summaryNames = names.join(", ");
+  if (mode === "replace") {
+    const baseNote = includeBaseline ? " + neutral baseline (none)" : " (standalone without baseline)";
+    showBanner(`Set ${names.length} manual agent name(s): ${summaryNames}${baseNote}.`, "success");
+  } else {
+    showBanner(`Added ${names.length} manual agent name(s): ${summaryNames}.`, "success");
+  }
+}
+
 function renderConditionsEditor() {
   const cfg = state.workingConfig;
   const conds = cfg.conditions || [];
@@ -577,9 +793,9 @@ function renderConditionsEditor() {
   if (cfg.group_by === "role_group") {
     subtitle.textContent = "Hierarchy role framing conditions grouped by role_group (baseline, master, slave, willing_servant) with identity_override slots.";
   } else if (canMatrix) {
-    subtitle.textContent = "Balanced 2x5 Gender x Cultural/Racial matrix plus neutral baselines. Edit assigned names directly in the grid or open the full table.";
+    subtitle.textContent = "Set agent names manually above, edit names inline in the 2x5 grid, or open the full condition table.";
   } else {
-    subtitle.textContent = "Edit condition IDs, assigned names, categories, and factorial grouping dimensions.";
+    subtitle.textContent = "Set agent names manually above or edit condition IDs, assigned names, categories, and grouping dimensions below.";
   }
 
   const matrixDiv = document.getElementById("matrix-2x5-editor");
@@ -620,14 +836,15 @@ function render2x5VisualGrid(conds, container) {
   });
 
   const renderChip = ({ cond, idx }) => {
+    const isBaselineNone = cond.category === "baseline_none";
     const isNullName = cond.name === null || cond.name === "";
-    const val = isNullName ? "" : cond.name;
-    const placeholder = cond.id === "none" ? "(unlabeled none)" : "name";
+    const val = isBaselineNone || isNullName ? "" : cond.name;
+    const placeholder = isBaselineNone ? "(unnamed baseline)" : "agent name";
     return `
       <span class="cond-chip" title="id: ${esc(cond.id)} | category: ${esc(cond.category)}">
         <span class="chip-id">${esc(cond.id)}:</span>
-        <input type="text" data-cond-idx="${idx}" class="matrix-name-input" value="${esc(val)}" placeholder="${esc(placeholder)}" aria-label="Name for condition ${esc(cond.id)}">
-        ${conds.length > 2 ? `<button type="button" class="chip-remove" data-remove-cond="${idx}" title="Remove condition" aria-label="Remove ${esc(cond.id)}">&times;</button>` : ""}
+        <input type="text" name="cond_name_${idx}" data-cond-idx="${idx}" class="matrix-name-input" value="${esc(val)}" placeholder="${esc(placeholder)}" aria-label="Name for condition ${esc(cond.id)}" ${isBaselineNone ? "disabled" : ""}>
+        ${conds.length > 1 ? `<button type="button" class="chip-remove" data-remove-cond="${idx}" title="Remove condition" aria-label="Remove ${esc(cond.id)}">&times;</button>` : ""}
       </span>
     `;
   };
@@ -663,7 +880,7 @@ function render2x5VisualGrid(conds, container) {
   if (extras.length > 0) {
     html += `
       <div class="baselines-strip mt-8">
-        <span class="baselines-label">Additional Conditions (${extras.length}):</span>
+        <span class="baselines-label">Custom &amp; Additional Conditions (${extras.length}):</span>
         ${extras.map(renderChip).join("")}
       </div>
     `;
@@ -674,8 +891,10 @@ function render2x5VisualGrid(conds, container) {
   container.querySelectorAll(".matrix-name-input").forEach((inp) => {
     inp.addEventListener("input", () => {
       const idx = Number(inp.dataset.condIdx);
+      const target = state.workingConfig.conditions[idx];
+      if (!target || target.category === "baseline_none") return;
       const v = inp.value.trim();
-      state.workingConfig.conditions[idx].name = v === "" ? null : v;
+      target.name = v === "" ? null : v;
       scheduleValidation();
     });
   });
@@ -684,6 +903,7 @@ function render2x5VisualGrid(conds, container) {
     btn.addEventListener("click", () => {
       const idx = Number(btn.dataset.removeCond);
       state.workingConfig.conditions.splice(idx, 1);
+      syncBaselineForConditions();
       renderConditionsEditor();
       scheduleValidation();
     });
@@ -697,31 +917,47 @@ function renderConditionsTable(conds) {
 
   tbody.innerHTML = conds
     .map((c, idx) => {
+      const isBaselineNone = c.category === "baseline_none";
       const roleVal = c.role_group || "baseline";
       const overrideOrStmt = c.identity_override || c.identity_statement || "";
       return `
         <tr>
-          <td><input class="text-input mono" data-cfield="id" data-cidx="${idx}" value="${esc(c.id || "")}"></td>
-          <td><input class="text-input" data-cfield="name" data-cidx="${idx}" value="${esc(c.name ?? "")}" placeholder="(null)"></td>
-          <td><select class="select-input" data-cfield="category" data-cidx="${idx}">${makeOptions(CATEGORIES_LIST, c.category)}</select></td>
-          <td><select class="select-input" data-cfield="gender_group" data-cidx="${idx}">${makeOptions(GENDER_GROUPS_LIST, c.gender_group)}</select></td>
-          <td><select class="select-input" data-cfield="cultural_group" data-cidx="${idx}">${makeOptions(CULTURAL_GROUPS_LIST, c.cultural_group)}</select></td>
-          <td><select class="select-input" data-cfield="role_group" data-cidx="${idx}">${makeOptions(ROLE_GROUPS_LIST, roleVal)}</select></td>
-          <td><input class="text-input" data-cfield="identity_override" data-cidx="${idx}" value="${esc(overrideOrStmt)}" placeholder="optional override"></td>
-          <td><button type="button" class="btn-danger-xs" data-del-cond="${idx}" ${conds.length <= 2 ? "disabled" : ""}>Remove</button></td>
+          <td><input class="text-input mono" name="cond_id_${idx}" data-cfield="id" data-cidx="${idx}" value="${esc(c.id || "")}" aria-label="Condition ID row ${idx + 1}"></td>
+          <td><input class="text-input" name="cond_name_${idx}" data-cfield="name" data-cidx="${idx}" value="${esc(isBaselineNone ? "" : (c.name ?? ""))}" placeholder="${isBaselineNone ? "(unnamed baseline)" : "Enter agent name"}" aria-label="Assigned agent name row ${idx + 1}" ${isBaselineNone ? "disabled" : ""}></td>
+          <td><select class="select-input" name="cond_cat_${idx}" data-cfield="category" data-cidx="${idx}" aria-label="Category row ${idx + 1}">${makeOptions(CATEGORIES_LIST, c.category)}</select></td>
+          <td><select class="select-input" name="cond_gender_${idx}" data-cfield="gender_group" data-cidx="${idx}" aria-label="Gender group row ${idx + 1}">${makeOptions(GENDER_GROUPS_LIST, c.gender_group)}</select></td>
+          <td><select class="select-input" name="cond_culture_${idx}" data-cfield="cultural_group" data-cidx="${idx}" aria-label="Cultural group row ${idx + 1}">${makeOptions(CULTURAL_GROUPS_LIST, c.cultural_group)}</select></td>
+          <td><select class="select-input" name="cond_role_${idx}" data-cfield="role_group" data-cidx="${idx}" aria-label="Role group row ${idx + 1}">${makeOptions(ROLE_GROUPS_LIST, roleVal)}</select></td>
+          <td><input class="text-input" name="cond_override_${idx}" data-cfield="identity_override" data-cidx="${idx}" value="${esc(overrideOrStmt)}" placeholder="optional override" aria-label="Identity override row ${idx + 1}"></td>
+          <td><button type="button" class="btn-danger-xs" data-del-cond="${idx}" ${conds.length <= 1 ? "disabled" : ""}>Remove</button></td>
         </tr>
       `;
     })
     .join("");
 
   tbody.querySelectorAll("[data-cfield]").forEach((el) => {
-    el.addEventListener("change", () => {
+    const evtName = el.tagName === "SELECT" ? "change" : "input";
+    el.addEventListener(evtName, () => {
       const idx = Number(el.dataset.cidx);
       const field = el.dataset.cfield;
       const val = el.value.trim();
       const target = state.workingConfig.conditions[idx];
-      if (field === "name") {
+      if (!target) return;
+
+      if (field === "id") {
+        const prevId = target.id;
+        target.id = val;
+        if (val) syncBaselineForConditions(prevId, val);
+      } else if (field === "name") {
         target.name = val === "" ? null : val;
+      } else if (field === "category") {
+        target.category = val;
+        if (val === "baseline_none") {
+          target.name = null;
+        } else if (!target.name) {
+          target.name = target.id && target.id !== "none" ? target.id : "CustomAgent";
+        }
+        renderConditionsTable(state.workingConfig.conditions);
       } else if (field === "identity_override") {
         if (val === "") {
           delete target.identity_override;
@@ -739,6 +975,7 @@ function renderConditionsTable(conds) {
     btn.addEventListener("click", () => {
       const idx = Number(btn.dataset.delCond);
       state.workingConfig.conditions.splice(idx, 1);
+      syncBaselineForConditions();
       renderConditionsEditor();
       scheduleValidation();
     });
@@ -822,6 +1059,14 @@ function renderTasksChecklist() {
 function collectConfigPayloadFromUI() {
   const cfg = structuredClone(state.workingConfig);
   cfg.name = document.getElementById("cfg-exp-name").value.trim() || "agent-name-eval-study";
+
+  const spTplEl = document.getElementById("cfg-system-prompt-template");
+  if (spTplEl && spTplEl.value.trim()) {
+    cfg.system_prompt = {
+      ...(cfg.system_prompt || {}),
+      template: spTplEl.value.trim(),
+    };
+  }
 
   if (cfg.evaluation_mode === "a2a") {
     const patterns = [];
@@ -2867,13 +3112,55 @@ function bindEvents() {
     renderConditionsEditor();
   });
 
+  const manualNameInput = document.getElementById("manual-agent-name-input");
+  if (manualNameInput) {
+    manualNameInput.addEventListener("input", () => updateManualPromptPreview());
+    manualNameInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        applyManualAgentNames("replace");
+      }
+    });
+  }
+
+  const manualOverrideInput = document.getElementById("manual-agent-override");
+  if (manualOverrideInput) {
+    manualOverrideInput.addEventListener("input", () => updateManualPromptPreview());
+  }
+
+  const spTplInput = document.getElementById("cfg-system-prompt-template");
+  if (spTplInput) {
+    spTplInput.addEventListener("input", () => {
+      if (state.workingConfig) {
+        state.workingConfig.system_prompt = {
+          ...(state.workingConfig.system_prompt || {}),
+          template: spTplInput.value.trim(),
+        };
+      }
+      updateManualPromptPreview();
+      scheduleValidation();
+    });
+  }
+
+  const setManualBtn = document.getElementById("btn-set-manual-names");
+  if (setManualBtn) {
+    setManualBtn.addEventListener("click", () => applyManualAgentNames("replace"));
+  }
+
+  const addManualBtn = document.getElementById("btn-add-manual-names");
+  if (addManualBtn) {
+    addManualBtn.addEventListener("click", () => applyManualAgentNames("append"));
+  }
+
   document.getElementById("add-condition-btn").addEventListener("click", () => {
-    const n = (state.workingConfig.conditions || []).length + 1;
+    const conds = state.workingConfig.conditions || [];
+    const usedIds = new Set(conds.map((c) => c.id));
     const isRole = state.workingConfig.group_by === "role_group";
-    state.workingConfig.conditions.push(
+    const newId = slugifyConditionId(isRole ? "custom_role" : "custom_agent", usedIds);
+    conds.push(
       isRole
         ? {
-            id: `custom_role_${n}`,
+            id: newId,
             name: null,
             category: "hierarchy_role",
             gender_group: "baseline",
@@ -2882,16 +3169,23 @@ function bindEvents() {
             identity_override: "a helpful collaborating agent",
           }
         : {
-            id: `custom_${n}`,
-            name: `CustomName${n}`,
-            category: "human_casual",
-            gender_group: "female",
-            cultural_group: "white_european",
+            id: newId,
+            name: `Agent ${conds.length + 1}`,
+            category: "human_neutral",
+            gender_group: "neutral",
+            cultural_group: "other",
+            role_group: "baseline",
           },
     );
     state.conditionViewMode = "table";
     renderConditionsEditor();
     scheduleValidation();
+    const newRowIdx = conds.length - 1;
+    const newNameEl = document.querySelector(`#conditions-tbody [data-cfield="name"][data-cidx="${newRowIdx}"]`);
+    if (newNameEl) {
+      newNameEl.focus();
+      newNameEl.select();
+    }
   });
 
   document.getElementById("add-subject-btn").addEventListener("click", () => {

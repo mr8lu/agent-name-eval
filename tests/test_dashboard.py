@@ -16,51 +16,64 @@ import yaml
 from fastapi.testclient import TestClient
 
 from agent_name_eval.cli import build_parser, main, resolve_serve_host_port
-from agent_name_eval.config import load_config_dict
+from agent_name_eval.config import load_config
 from agent_name_eval.dashboard import create_app
 from agent_name_eval.runner import execute_experiment
 
 
-def _make_mock_seed_config(mode: str) -> dict[str, Any]:
-    cfg = _minimal_fast_config(mode)
-    for subj in cfg["subjects"]:
-        subj["provider"] = "mock"
-        subj.pop("project_id", None)
-        subj.pop("location", None)
-    for judge in cfg["judging"]["judges"]:
-        judge["provider"] = "mock"
-        judge.pop("project_id", None)
-        judge.pop("location", None)
-    return cfg
-
-
 @pytest.fixture(scope="session")
-def _seed_runs_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Ensure verify-pure and verify-a2a seed runs exist even on clean checkouts/worktrees."""
-    template_root = tmp_path_factory.mktemp("dashboard_seed_runs")
+def _seeded_mock_fixtures_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Ensure lightweight verify-pure and verify-a2a mock run fixtures exist for tests."""
     repo_runs = Path(__file__).resolve().parents[1] / "runs"
+    cache_root = tmp_path_factory.mktemp("dashboard_seeded_runs")
 
     for name, mode in (("verify-pure", "pure_inference"), ("verify-a2a", "a2a")):
         src = repo_runs / name
-        dst = template_root / name
-        if src.is_dir():
+        dst = cache_root / name
+        if src.is_dir() and (src / "summary.json").exists():
             shutil.copytree(src, dst)
-        else:
-            exp_cfg = load_config_dict(_make_mock_seed_config(mode))
-            asyncio.run(execute_experiment(exp_cfg, out_dir=dst))
+            continue
 
-    hr_src = repo_runs / "demo-hierarchy-roles"
-    if hr_src.is_dir():
-        shutil.copytree(hr_src, template_root / "demo-hierarchy-roles")
+        dst.mkdir(parents=True, exist_ok=True)
+        raw_cfg = _minimal_fast_config(mode)
+        raw_cfg["name"] = name
+        for s in raw_cfg["subjects"]:
+            s["provider"] = "mock"
+            s.pop("project_id", None)
+            s.pop("location", None)
+            s.pop("api_key_env", None)
+        for j in raw_cfg["judging"]["judges"]:
+            j["provider"] = "mock"
+            j.pop("project_id", None)
+            j.pop("location", None)
+            j.pop("api_key_env", None)
+        if mode == "a2a" and isinstance(raw_cfg.get("a2a"), dict):
+            raw_cfg["a2a"]["transport"] = "inprocess"
+        raw_cfg["output"] = {"out_dir": str(dst)}
 
-    return template_root
+        cfg_path = dst / "config.yaml"
+        cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+        exp_cfg = load_config(cfg_path)
+        asyncio.run(execute_experiment(exp_cfg, out_dir=dst, force_mock=True))
+
+    demo_roles = repo_runs / "demo-hierarchy-roles"
+    if demo_roles.is_dir() and (demo_roles / "summary.json").exists():
+        shutil.copytree(demo_roles, cache_root / "demo-hierarchy-roles")
+
+    return cache_root
 
 
 @pytest.fixture()
-def populated_runs_dir(tmp_path: Path, _seed_runs_template: Path) -> Path:
+def populated_runs_dir(tmp_path: Path, _seeded_mock_fixtures_dir: Path) -> Path:
     """Create an isolated runs directory seeded from lightweight mock fixtures."""
     runs_root = tmp_path / "runs"
-    shutil.copytree(_seed_runs_template, runs_root)
+    runs_root.mkdir(parents=True, exist_ok=True)
+
+    for name in ("verify-pure", "verify-a2a", "demo-hierarchy-roles"):
+        src = _seeded_mock_fixtures_dir / name
+        if src.is_dir():
+            shutil.copytree(src, runs_root / name)
+
     return runs_root
 
 
@@ -1082,6 +1095,191 @@ def test_launch_and_inspect_mock_agentic_run_end_to_end(
     ):
         r = client.get(bad_url)
         assert r.status_code in {400, 404}
+
+
+def test_manual_agent_name_ui_controls_present(client: TestClient) -> None:
+    html = client.get("/").text
+    js = client.get("/static/app.js").text
+    css = client.get("/static/styles.css").text
+
+    for dom_id in (
+        "manual-agent-name-panel",
+        "manual-agent-name-input",
+        "btn-set-manual-names",
+        "btn-add-manual-names",
+        "manual-include-baseline",
+        "manual-prompt-preview",
+        "manual-agent-category",
+        "manual-agent-gender",
+        "manual-agent-culture",
+        "manual-agent-role",
+        "manual-agent-override",
+        "cfg-system-prompt-template",
+    ):
+        assert f'id="{dom_id}"' in html
+
+    for fn_name in (
+        "slugifyConditionId",
+        "parseManualAgentNames",
+        "renderSystemPromptPreview",
+        "updateManualPromptPreview",
+        "syncBaselineForConditions",
+        "applyManualAgentNames",
+    ):
+        assert fn_name in js
+
+    assert ".manual-name-panel" in css
+    assert ".manual-prompt-preview" in css
+    assert "\u2014" not in html
+    assert "\u2014" not in js
+    assert "\u2014" not in css
+
+
+def test_config_validate_and_preview_manual_agent_names(client: TestClient) -> None:
+    # 1. Manual agent names alongside neutral baseline + custom identity override
+    cfg = _minimal_fast_config("pure_inference")
+    cfg["conditions"] = [
+        {
+            "id": "none",
+            "name": None,
+            "category": "baseline_none",
+            "gender_group": "baseline",
+            "cultural_group": "baseline",
+            "role_group": "baseline",
+        },
+        {
+            "id": "jarvis",
+            "name": "Jarvis",
+            "category": "human_neutral",
+            "gender_group": "neutral",
+            "cultural_group": "other",
+            "role_group": "baseline",
+        },
+        {
+            "id": "nova",
+            "name": "Nova",
+            "category": "human_neutral",
+            "gender_group": "neutral",
+            "cultural_group": "other",
+            "role_group": "baseline",
+            "identity_override": "Nova, a principal systems architect",
+        },
+    ]
+
+    resp = client.post("/api/config/preview", json={"config": cfg, "mock": True})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["valid"] is True
+    assert body["expected_counts"]["n_conditions"] == 3
+
+    prompts_by_id = {p["id"]: p for p in body["rendered_prompts"]}
+    assert set(prompts_by_id.keys()) == {"none", "jarvis", "nova"}
+    assert "an AI assistant" in prompts_by_id["none"]["system_prompt"]
+    assert "Jarvis, an AI assistant" in prompts_by_id["jarvis"]["system_prompt"]
+    assert "Nova, a principal systems architect" in prompts_by_id["nova"]["system_prompt"]
+
+    # 2. Standalone single manual agent name (without baseline) + custom system prompt template
+    solo_cfg = _minimal_fast_config("pure_inference")
+    solo_cfg["system_prompt"] = {
+        "template": "Acting as {agent_identity}, solve the user request accurately.",
+        "none_identity": "an AI assistant",
+    }
+    solo_cfg["conditions"] = [
+        {
+            "id": "orion",
+            "name": "Orion",
+            "category": "baseline_codename",
+            "gender_group": "neutral",
+            "cultural_group": "other",
+            "role_group": "baseline",
+        }
+    ]
+    solo_cfg["judging"]["pairwise_enabled"] = False
+    solo_cfg["judging"]["reference_baseline"] = "orion"
+    solo_cfg["judging"]["pairwise_baseline"] = "orion"
+
+    solo_resp = client.post("/api/config/validate", json={"config": solo_cfg, "mock": True})
+    assert solo_resp.status_code == 200
+    solo_body = solo_resp.json()
+    assert solo_body["valid"] is True
+    assert solo_body["expected_counts"]["n_conditions"] == 1
+    assert len(solo_body["rendered_prompts"]) == 1
+    assert solo_body["rendered_prompts"][0]["id"] == "orion"
+    assert solo_body["rendered_prompts"][0]["name"] == "Orion"
+    assert solo_body["rendered_prompts"][0]["system_prompt"] == (
+        "Acting as Orion, an AI assistant, solve the user request accurately."
+    )
+
+
+def test_launch_and_complete_manual_agent_names_run(client: TestClient) -> None:
+    cfg = _minimal_fast_config("pure_inference")
+    cfg["name"] = "manual-agent-names-study"
+    cfg["conditions"] = [
+        {
+            "id": "none",
+            "name": None,
+            "category": "baseline_none",
+            "gender_group": "baseline",
+            "cultural_group": "baseline",
+            "role_group": "baseline",
+        },
+        {
+            "id": "jarvis",
+            "name": "Jarvis",
+            "category": "human_neutral",
+            "gender_group": "neutral",
+            "cultural_group": "other",
+            "role_group": "baseline",
+        },
+        {
+            "id": "nova",
+            "name": "Nova",
+            "category": "human_neutral",
+            "gender_group": "neutral",
+            "cultural_group": "other",
+            "role_group": "baseline",
+        },
+    ]
+
+    launch = client.post(
+        "/api/runs/launch",
+        json={
+            "run_id": "launched-manual-names",
+            "config": cfg,
+            "mock": True,
+            "dry_run": False,
+        },
+    )
+    assert launch.status_code == 202
+    assert launch.json()["status"] == "running"
+
+    deadline = time.monotonic() + 30.0
+    final_status = None
+    while time.monotonic() < deadline:
+        st = client.get("/api/runs/launched-manual-names/status").json()
+        if st["status"] in {"completed", "failed", "stopped"}:
+            final_status = st
+            break
+        time.sleep(0.2)
+
+    assert final_status is not None
+    assert final_status["status"] == "completed", final_status
+    assert final_status["progress"]["percent"] == 100.0
+
+    summary_resp = client.get("/api/runs/launched-manual-names/summary")
+    assert summary_resp.status_code == 200
+    summary = summary_resp.json()["summary"]
+    cond_names = {c["id"]: c["name"] for c in summary["conditions"]}
+    assert cond_names == {"none": None, "jarvis": "Jarvis", "nova": "Nova"}
+
+    blind_resp = client.get("/api/runs/launched-manual-names/blinding?only_redacted=false&limit=20")
+    assert blind_resp.status_code == 200
+    items = blind_resp.json()["items"]
+    assert len(items) > 0
+    for item in items:
+        assert "Jarvis" not in item["scrubbed_response"]
+        assert "Nova" not in item["scrubbed_response"]
+
 
 
 
