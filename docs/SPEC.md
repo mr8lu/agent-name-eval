@@ -22,10 +22,10 @@ Package: `agent_name_eval` (Python `>= 3.11`, minimal runtime dependencies: `htt
 | Paired statistical engine (sign-flip permutation, exact McNemar, bootstrap CI, BH FDR, repeat variance) | **Implemented** | `src/agent_name_eval/stats.py` |
 | Resumable append-only JSONL checkpointing with truncated-tail recovery | **Implemented** | `src/agent_name_eval/checkpoint.py` |
 | Markdown, JSON, and long-format CSV report generation | **Implemented** | `src/agent_name_eval/report.py` |
-| Optional Google Cloud Storage directory sync, Dockerfile, Cloud Run Job manifest | **Implemented** | `src/agent_name_eval/gcs.py`, `Dockerfile`, `deploy/gcp/cloud-run-job.yaml` |
-| CLI commands: `run`, `analyze`, `demo`, `sync` | **Implemented** | `src/agent_name_eval/cli.py` |
+| Optional Google Cloud Storage directory sync, Dockerfile, Cloud Run Job & Service manifests | **Implemented** | `src/agent_name_eval/gcs.py`, `Dockerfile`, `deploy/gcp/cloud-run-*.yaml` |
+| CLI commands: `run`, `analyze`, `demo`, `sync`, `serve` | **Implemented** | `src/agent_name_eval/cli.py` |
 | Google ADK + A2A inter-agent evaluation mode (`evaluation_mode: a2a`, `--mode a2a`) | **Implemented** | `src/agent_name_eval/a2a.py`, `src/agent_name_eval/adk.py`, Section 9 |
-| Interactive local web dashboard (`agent-name-eval serve`) | **Planned (Not Yet Implemented)** | Section 10 |
+| Interactive web dashboard (`agent-name-eval serve`, local + Cloud Run) | **Implemented** | `src/agent_name_eval/dashboard/`, Section 10 |
 
 ---
 
@@ -415,6 +415,8 @@ Entrypoint: `agent-name-eval` (`agent_name_eval.cli:main`).
    - Runs any built-in preset (or explicit `--config`, defaulting to `config/experiment.a2a.example.yaml` when `--mode a2a` is passed with `--preset default`) end-to-end using deterministic zero-cost `MockProvider` conversion (`repeats <= 2`, `a2a.transport = "inprocess"`), defaulting output to `runs/demo`, `runs/demo-a2a`, or `runs/demo-<preset>`.
 4. **`agent-name-eval sync --run-dir <dir> --gcs gs://bucket/prefix`**
    - Uploads all files in an existing run directory to Google Cloud Storage.
+5. **`agent-name-eval serve [--host 127.0.0.1] [--port 8787] [--runs-dir runs]`**
+   - Starts the FastAPI + Uvicorn interactive web dashboard (`agent-name-eval[dashboard]`). Defaults to `127.0.0.1:8787` locally; when the `PORT` environment variable is set (such as on Google Cloud Run), automatically defaults to `0.0.0.0:$PORT` unless explicitly overridden by `--host` or `--port`. Prints an actionable `pip install "agent-name-eval[dashboard]"` error and exits non-zero if `fastapi` or `uvicorn` are absent.
 
 ### 7.2 Run Directory Output Artifacts
 
@@ -449,7 +451,8 @@ src/agent_name_eval/
 ├── runner.py        # execute_experiment() 3-phase async orchestrator (pure_inference + a2a) and analyze_run_directory() offline re-analyzer
 ├── report.py        # render_markdown_report() and write_analysis_artifacts() (report.md, summary.json, results.csv)
 ├── gcs.py           # Optional GCS uploader (google-cloud-storage SDK -> gcloud storage cp fallback -> GcsSyncError)
-├── cli.py           # argparse CLI entrypoint (run, analyze, demo, sync with --mode pure_inference|a2a)
+├── cli.py           # argparse CLI entrypoint (run, analyze, demo, sync, serve)
+├── dashboard/       # FastAPI + Uvicorn dashboard backend (server.py) and zero-build offline SPA (static/index.html, styles.css, app.js)
 └── bundled/         # Wheel-packaged mirrors of config/*.yaml (including experiment.a2a.example.yaml) and data/tasks.jsonl
 ```
 
@@ -518,14 +521,46 @@ Each trial executes up to `a2a.max_turns` (default `4`, minimum `2`):
 
 ---
 
-## 10. Local Web Dashboard `agent-name-eval serve` (**Planned - Not Yet Implemented**)
+## 10. Interactive Web Dashboard `agent-name-eval serve` (**Implemented**)
 
-> **Status: Planned (Not Yet Implemented).** The `serve` CLI subcommand and web UI are not implemented in `v0.1.0`. Inspection today uses `report.md`, `summary.json`, and `results.csv`.
+> **Status: Implemented.** Installed via the optional `dashboard` extra (`fastapi>=0.115`, `uvicorn>=0.32`, `httpx>=0.25.0`), served locally via `agent-name-eval serve` and deployable as a stateless container on Google Cloud Run (`deploy/gcp/cloud-run-dashboard.yaml`).
 
-Planned specification for `agent-name-eval serve [--runs-dir runs/] [--port 8000] [--host 127.0.0.1]`:
-- **Read-only local inspection server**: Serves completed and in-progress run directories directly from `summary.json`, `results.csv`, `responses.jsonl`, and `judgments.jsonl` without modifying experimental artifacts or requiring external cloud services.
-- **Core Planned Views**:
-  1. *Run Browser & Reliability Header*: Switch between experiment runs (`full-2x5`, `greek-mythology`, `hierarchy-roles`), inspect completion progress, Krippendorff's alpha, pairwise Fleiss' kappa, and order-inconsistency rates.
-  2. *Interactive Factorial & Forest Plots*: Visual forest plots of paired `mean_delta` and 95% bootstrap CIs across contrast families (`1` through `7`), BH FDR `q`-value filtering, and a 2 x 5 Gender x Cultural/Racial intersectional heatmap across `objective_pass`, `rubric_mean`, and `pairwise_win_rate`.
-  3. *Blinding Audit & Diff Inspector*: Side-by-side comparison of `raw_response` vs `scrubbed_response` highlighting every `[AGENT]` and `[REDACTED_IDENTITY]` substitution so researchers can audit false negatives or over-redaction.
-  4. *Per-Unit & Judge Drill-Down*: Inspect all `repeats` within any `(subject_model, condition, task)` cell, view per-judge rubric rationales and A/B vs B/A pairwise verdicts, and (once A2A mode lands) step through blinded JSON-RPC inter-agent handoff transcripts.
+### 10.1 Architecture & Cloud Run Compatibility
+
+- **Backend (`src/agent_name_eval/dashboard/server.py`)**: Exposes `create_app(runs_dir)` returning a FastAPI application that mounts bundled offline static assets (`static/index.html`, `static/styles.css`, `static/app.js`) and JSON/SSE API routes over `<runs_dir>`.
+- **Host / Port Resolution (`cli.resolve_serve_host_port`)**:
+  - Local default: `127.0.0.1:8787`.
+  - Cloud Run auto-detection: when `PORT` is set in the environment, default host becomes `0.0.0.0` and default port becomes `int(PORT)`. Explicit `--host` and `--port` flags always take precedence.
+- **Background Run Orchestration (`RunProcessManager`)**: Launches `python -m agent_name_eval.cli run --config <runs_dir>/<slug>/config.yaml --out <runs_dir>/<slug> --mode <evaluation_mode> [--resume]` as a tracked subprocess writing combined output to `<run_dir>/run.log` and lifecycle metadata to `.dashboard_meta.json`. When `mock: true` (the UI default), all subject, judge, and A2A peer providers are deterministically converted to `mock` (`a2a.transport = "inprocess"`, `gcs_uri = null`) so zero paid API calls can occur.
+
+### 10.2 REST & SSE API Endpoints
+
+| Method & Route | Purpose |
+| --- | --- |
+| `GET /` | Serves the zero-build single-page HTML application (`index.html`). |
+| `GET /static/{asset}` | Serves `styles.css` and `app.js` (zero external CDN dependencies; works completely offline). |
+| `GET /api/health` | Lightweight liveness check returning `{"status": "ok", "version": ...}` for Cloud Run probes. |
+| `GET /api/presets` | Returns bundled presets (`default`, `greek-mythology`, `hierarchy-roles`, `a2a`), the 19-task catalog, valid providers, and secret-scrubbed YAML previews. |
+| `POST /api/config/validate` | Validates a JSON/YAML experiment config via `load_config_dict` and `load_tasks`, returning expected response/judgment/transcript counts and resolved YAML or structured validation errors. |
+| `GET /api/runs` | Lists runs in `runs_dir` with status (`running`, `completed`, `failed`, `partial`), `evaluation_mode`, `group_by`, `preset`, mock/live flag, and live JSONL checkpoint line counts. |
+| `POST /api/runs` | Validates config and either performs a `dry_run` count check (`200`) or launches a background subprocess run (`202`). |
+| `POST /api/runs/{run_id}/resume` | Resumes an existing partial/interrupted run from its saved `config.yaml` and JSONL checkpoints (`202`). |
+| `GET /api/runs/{run_id}` | Returns run metadata, checkpoint counts, and secret-scrubbed `config`. |
+| `GET /api/runs/{run_id}/progress` | Computes per-phase and cell-by-cell per-condition completion counts from `responses.jsonl`, `judgments.jsonl`, and `a2a_transcripts.jsonl`, plus scrubbed `run.log` tail and retry/parse-failure notices. |
+| `GET /api/runs/{run_id}/events` | Server-Sent Events (`text/event-stream`) progress stream updating every ~2 seconds until completion. |
+| `GET /api/runs/{run_id}/summary` | Returns `summary.json` (or computes an on-the-fly partial preview via `analyze_experiment` for in-progress runs). |
+| `GET /api/runs/{run_id}/transcripts` | Paginated, filterable blinded A2A turn logs and handoff metrics from `a2a_transcripts.jsonl` (`a2a_pattern`, `condition_id`, `task_id`, `subject_id`). |
+| `GET /api/runs/{run_id}/blinding` | Paginated `raw_response` vs `scrubbed_response` blinding diff records from `responses.jsonl`. |
+| `GET /api/runs/{run_id}/artifacts/{artifact_name}` | Downloads whitelisted artifacts (`report.md`, `summary.json`, `results.csv`) with `Content-Disposition: attachment`. |
+
+### 10.3 Security Controls
+
+- **Slug & Path-Traversal Defense**: HTTP middleware and route validators reject raw or URL-encoded traversal sequences (`..`, `%2e`, `%2f`, `%5c`, `%00`, `\`), enforce strict run slugs (`^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$`), reject symlinked run folders or child files, and verify `Path.resolve().is_relative_to(runs_root)`.
+- **Artifact Whitelist**: Only `report.md`, `summary.json`, and `results.csv` are downloadable via `/artifacts/{artifact_name}`; non-whitelisted files (such as `config.yaml` or `.dashboard_meta.json`) return `400`.
+- **Secret Redaction (`scrub_secrets`)**: Environment variables are never exposed. Any config dictionary key matching `*_api_key`, `api_key`, `*_token`, `token`, `secret`, `password`, `credential`, `private_key`, or `bearer` (as well as inline token patterns like `sk-...`, `AIza...`, `ya29....`, `ghp_...`, `AKIA...`) is scrubbed to `"[REDACTED]"` across all JSON and log responses.
+
+### 10.4 Frontend Single-Page Views
+
+1. **Tab 1 - Configure & Launch**: Preset cards (`default` 23-condition 2x5 matrix, `greek-mythology`, `hierarchy-roles`, `a2a`), `pure_inference` vs `a2a` mode toggle, visual 2x5 Gender x Cultural/Racial inline matrix editor + full condition table editor, subject models and multi-family judge panel tables, repeats/temperature/Vertex AI/GCS inputs, task subset selector, mock toggle (default ON) and dry-run toggle, live resolved YAML preview, and Launch / Resume controls.
+2. **Tab 2 - Live Progress Monitor**: Auto-polling (~2 s) run table with status badges, phase progress bars (`responses`, `judgments`, `a2a_transcripts`), cell-by-cell per-condition completion grid, and scrubbed `run.log` + parse/retry inspector.
+3. **Tab 3 - Results & Analysis**: Run selector, metric toggle (`rubric_mean`, `objective_pass`, `pairwise_win_rate`), BH FDR `q`-value filter, 4 headline KPI cards, 2x5 intersectional heatmap (automatically adapting to non-gender role tables when `group_by == "role_group"`), inline SVG forest plot of paired `mean_delta` with 95% bootstrap CIs, tabbed statistical contrast and within-cell repeat variance tables, A2A handoff summary + `8a_a2a_pattern_outcome` / `8b_a2a_handoff_contrasts` tables + interactive blinded JSON-RPC transcript inspector, response blinding diff audit view, and one-click artifact downloads.

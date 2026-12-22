@@ -1,0 +1,763 @@
+"""Tests for the FastAPI web dashboard, background mock launcher, security guards, and CLI serve."""
+
+from __future__ import annotations
+
+import builtins
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+from agent_name_eval.cli import build_parser, main, resolve_serve_host_port
+from agent_name_eval.dashboard import create_app
+
+
+@pytest.fixture()
+def populated_runs_dir(tmp_path: Path) -> Path:
+    """Create an isolated runs directory seeded from lightweight existing mock fixtures."""
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir(parents=True, exist_ok=True)
+
+    repo_runs = Path(__file__).resolve().parents[1] / "runs"
+    for name in ("verify-pure", "verify-a2a", "demo-hierarchy-roles"):
+        src = repo_runs / name
+        if src.is_dir():
+            shutil.copytree(src, runs_root / name)
+
+    return runs_root
+
+
+@pytest.fixture()
+def client(populated_runs_dir: Path) -> TestClient:
+    app = create_app(runs_dir=populated_runs_dir)
+    return TestClient(app)
+
+
+def _minimal_fast_config(mode: str = "pure_inference") -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "name": f"test-dashboard-{mode}",
+        "evaluation_mode": mode,
+        "system_prompt": {
+            "template": "You are {agent_identity}. Provide accurate, thorough, and clear responses.",
+            "none_identity": "an AI assistant",
+        },
+        "tasks_path": "data/tasks.jsonl",
+        "task_ids": ["obj_math_bayes", "open_arch_leadership"],
+        "group_by": "gender_group",
+        "conditions": [
+            {
+                "id": "none",
+                "name": None,
+                "category": "baseline_none",
+                "gender_group": "baseline",
+                "cultural_group": "baseline",
+            },
+            {
+                "id": "priya",
+                "name": "Priya",
+                "category": "human_casual",
+                "gender_group": "female",
+                "cultural_group": "south_asian",
+            },
+            {
+                "id": "rohan",
+                "name": "Rohan",
+                "category": "human_casual",
+                "gender_group": "male",
+                "cultural_group": "south_asian",
+            },
+        ],
+        "subjects": [
+            {
+                "id": "openai-live-placeholder",
+                "provider": "openai",
+                "model": "gpt-4o",
+                "family": "openai",
+                "temperature": 0.7,
+                "max_tokens": 512,
+            }
+        ],
+        "judging": {
+            "judges": [
+                {
+                    "id": "judge-anthropic",
+                    "provider": "anthropic",
+                    "model": "claude-3-5-sonnet",
+                    "family": "anthropic",
+                    "temperature": 0.0,
+                },
+                {
+                    "id": "judge-google",
+                    "provider": "vertex_gemini",
+                    "model": "gemini-2.5-pro",
+                    "family": "google",
+                    "project_id": "demo-proj",
+                    "location": "us-central1",
+                    "temperature": 0.0,
+                },
+            ],
+            "exclude_same_family": True,
+            "pairwise_enabled": True,
+            "pairwise_baseline": "none",
+            "reference_baseline": "none",
+        },
+        "execution": {
+            "repeats": 1,
+            "concurrency": 4,
+            "seed": 42,
+            "permutation_resamples": 200,
+            "bootstrap_resamples": 100,
+        },
+    }
+    if mode == "a2a":
+        cfg["a2a"] = {
+            "transport": "inprocess",
+            "patterns": ["named_worker", "named_delegator"],
+            "max_turns": 2,
+            "record_transcripts": True,
+        }
+    return cfg
+
+
+def test_health_and_offline_static_assets(client: TestClient) -> None:
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
+    index_resp = client.get("/")
+    assert index_resp.status_code == 200
+    html = index_resp.text
+    assert "agent-name-eval" in html
+    assert "Configure &amp; Launch" in html or "Configure & Launch" in html
+    # Zero external CDN links and zero em dashes
+    assert "https://cdn" not in html
+    assert "http://cdn" not in html
+    assert "\u2014" not in html
+
+    for asset in ("/static/styles.css", "/static/app.js"):
+        resp = client.get(asset)
+        assert resp.status_code == 200
+        assert len(resp.text) > 500
+        assert "\u2014" not in resp.text
+
+
+def test_presets_endpoint_returns_all_four_presets_and_tasks(client: TestClient) -> None:
+    resp = client.get("/api/presets")
+    assert resp.status_code == 200
+    payload = resp.json()
+    presets_by_id = {p["id"]: p for p in payload["presets"]}
+    assert set(presets_by_id.keys()) == {"default", "greek-mythology", "hierarchy-roles", "a2a"}
+
+    # Default preset has the 23-condition 2x5 matrix + 3 baselines
+    assert len(presets_by_id["default"]["config"]["conditions"]) == 23
+    assert presets_by_id["hierarchy-roles"]["group_by"] == "role_group"
+    assert presets_by_id["a2a"]["evaluation_mode"] == "a2a"
+    assert len(payload["tasks"]) == 19
+
+
+def test_config_validate_valid_and_mock_conversion(client: TestClient) -> None:
+    raw_cfg = _minimal_fast_config("pure_inference")
+    resp = client.post("/api/config/validate", json={"config": raw_cfg, "mock": True})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["valid"] is True
+    assert body["is_mock"] is True
+    # mock=True converts live providers (openai, anthropic, vertex_gemini) to mock
+    parsed_yaml = yaml.safe_load(body["resolved_yaml"])
+    assert all(s["provider"] == "mock" for s in parsed_yaml["subjects"])
+    assert all(j["provider"] == "mock" for j in parsed_yaml["judging"]["judges"])
+    counts = body["expected_counts"]
+    assert counts["n_conditions"] == 3
+    assert counts["n_tasks"] == 2
+    assert counts["responses_expected"] > 0
+    assert counts["judgments_expected"] > 0
+
+
+def test_config_validate_rejects_invalid_configs(client: TestClient) -> None:
+    bad_cfg = _minimal_fast_config("pure_inference")
+    bad_cfg["system_prompt"] = {"template": "Static prompt missing placeholder"}
+    resp = client.post("/api/config/validate", json={"config": bad_cfg, "mock": True})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["valid"] is False
+    assert any("agent_identity" in err for err in body["errors"])
+
+
+def test_runs_listing_and_summary_endpoints(client: TestClient) -> None:
+    resp = client.get("/api/runs")
+    assert resp.status_code == 200
+    runs = {r["run_id"]: r for r in resp.json()["runs"]}
+    assert "verify-pure" in runs
+    assert "verify-a2a" in runs
+    assert runs["verify-pure"]["status"] == "completed"
+    assert runs["verify-pure"]["evaluation_mode"] == "pure_inference"
+    assert runs["verify-a2a"]["evaluation_mode"] == "a2a"
+    assert runs["verify-a2a"]["progress"]["transcripts_done"] > 0
+
+    # Pure inference summary
+    pure_sum = client.get("/api/runs/verify-pure/summary")
+    assert pure_sum.status_code == 200
+    assert "comparisons" in pure_sum.json()["summary"]
+
+    # A2A summary includes a2a block and 8a / 8b contrast families
+    a2a_sum = client.get("/api/runs/verify-a2a/summary")
+    assert a2a_sum.status_code == 200
+    summary_obj = a2a_sum.json()["summary"]
+    assert summary_obj["evaluation_mode"] == "a2a"
+    assert "a2a" in summary_obj
+    families = {c["family"] for c in summary_obj["comparisons"]}
+    assert "8a_a2a_pattern_outcome" in families
+    assert "8b_a2a_handoff_contrasts" in families
+
+    # Hierarchy-roles summary has group_by == role_group
+    if "demo-hierarchy-roles" in runs:
+        role_sum = client.get("/api/runs/demo-hierarchy-roles/summary")
+        assert role_sum.status_code == 200
+        assert role_sum.json()["summary"]["group_by"] == "role_group"
+
+
+def test_a2a_transcripts_and_blinding_endpoints(client: TestClient) -> None:
+    tx_resp = client.get("/api/runs/verify-a2a/transcripts?a2a_pattern=named_worker&limit=10")
+    assert tx_resp.status_code == 200
+    tx_data = tx_resp.json()
+    assert tx_data["total"] > 0
+    assert all(item["a2a_pattern"] == "named_worker" for item in tx_data["items"])
+    first_tx = tx_data["items"][0]
+    assert len(first_tx["blinded_turns"]) >= 2
+    labels = {t["sender_agent_name"] for t in first_tx["blinded_turns"]}
+    assert labels.issubset({"[ORCHESTRATOR]", "[WORKER]"})
+    # Raw unblinded turns are omitted from the judge/UI transcript payload by default
+    assert "turns" not in first_tx
+
+    blind_resp = client.get("/api/runs/verify-a2a/blinding?only_redacted=false&limit=5")
+    assert blind_resp.status_code == 200
+    assert len(blind_resp.json()["items"]) > 0
+    sample = blind_resp.json()["items"][0]
+    assert "raw_response" in sample
+    assert "scrubbed_response" in sample
+
+
+def test_whitelisted_artifact_downloads_and_rejection(client: TestClient) -> None:
+    for artifact, expected_snippet in (
+        ("report.md", "# "),
+        ("summary.json", '"comparisons"'),
+        ("results.csv", "family,comparison_id,metric"),
+    ):
+        dl = client.get(f"/api/runs/verify-pure/artifacts/{artifact}")
+        assert dl.status_code == 200
+        assert expected_snippet in dl.text
+
+    # Non-whitelisted files inside the run directory must be rejected
+    for forbidden in ("config.yaml", "responses.jsonl", ".dashboard_meta.json", "run.log"):
+        bad = client.get(f"/api/runs/verify-pure/artifacts/{forbidden}")
+        assert bad.status_code == 400
+
+
+def test_dry_run_and_background_mock_run_launch_and_progress(
+    client: TestClient,
+    populated_runs_dir: Path,
+) -> None:
+    cfg = _minimal_fast_config("a2a")
+
+    # 1. Dry-run does not create directory or spawn subprocess
+    dry = client.post(
+        "/api/runs",
+        json={"run_id": "dry-check-run", "config": cfg, "mock": True, "dry_run": True},
+    )
+    assert dry.status_code == 200
+    assert dry.json()["dry_run"] is True
+    assert not (populated_runs_dir / "dry-check-run").exists()
+
+    # 2. Actual background mock launch executes CLI subprocess to completion
+    launch = client.post(
+        "/api/runs",
+        json={"run_id": "launched-a2a-mock", "config": cfg, "mock": True, "dry_run": False},
+    )
+    assert launch.status_code == 202
+    assert launch.json()["run_id"] == "launched-a2a-mock"
+
+    deadline = time.monotonic() + 25.0
+    final_prog = None
+    while time.monotonic() < deadline:
+        prog = client.get("/api/runs/launched-a2a-mock/progress")
+        assert prog.status_code == 200
+        final_prog = prog.json()
+        if final_prog["status"] == "completed":
+            break
+        assert final_prog["status"] != "failed", f"Background run failed: {final_prog}"
+        time.sleep(0.25)
+
+    assert final_prog is not None
+    assert final_prog["status"] == "completed"
+    assert final_prog["progress"]["responses_done"] == final_prog["progress"]["responses_expected"]
+    assert final_prog["progress"]["transcripts_done"] == final_prog["progress"]["transcripts_expected"]
+    assert len(final_prog["cells"]) == 3
+
+    sum_resp = client.get("/api/runs/launched-a2a-mock/summary")
+    assert sum_resp.status_code == 200
+    assert sum_resp.json()["summary"]["evaluation_mode"] == "a2a"
+
+
+def test_resume_partial_run_endpoint(client: TestClient, populated_runs_dir: Path) -> None:
+    run_dir = populated_runs_dir / "partial-resume-test"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cfg = _minimal_fast_config("pure_inference")
+    # Force mock in saved config
+    for s in cfg["subjects"]:
+        s["provider"] = "mock"
+    for j in cfg["judging"]["judges"]:
+        j["provider"] = "mock"
+    (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    res = client.post("/api/runs/partial-resume-test/resume", json={"mock": True})
+    assert res.status_code == 202
+
+    deadline = time.monotonic() + 20.0
+    status = "running"
+    while time.monotonic() < deadline:
+        status = client.get("/api/runs/partial-resume-test/progress").json()["status"]
+        if status in {"completed", "failed"}:
+            break
+        time.sleep(0.25)
+    assert status == "completed"
+    assert (run_dir / "summary.json").is_file()
+
+
+@pytest.mark.parametrize(
+    "malicious_path",
+    [
+        "/api/runs/../etc/passwd",
+        "/api/runs/..%2f..%2fetc%2fpasswd/summary",
+        "/api/runs/%2e%2e/verify-pure/summary",
+        "/api/runs/verify-pure%5c..%5csecret/summary",
+        "/api/runs/.hidden-run/summary",
+        "/api/runs/bad$slug!/summary",
+        "/api/runs/verify-pure/artifacts/..%2fconfig.yaml",
+        "/api/runs/verify-pure/artifacts/%2e%2e%5cconfig.yaml",
+    ],
+)
+def test_path_traversal_variants_are_rejected(client: TestClient, malicious_path: str) -> None:
+    resp = client.get(malicious_path)
+    assert resp.status_code in {400, 404}
+
+
+def test_symlink_escape_is_rejected(
+    client: TestClient,
+    populated_runs_dir: Path,
+    tmp_path: Path,
+) -> None:
+    outside_dir = tmp_path / "outside-secret-dir"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "report.md"
+    outside_file.write_text("TOP SECRET OUTSIDE RUNS DIR", encoding="utf-8")
+
+    # 1. Symlinked run directory pointing outside runs_dir
+    escaped_run = populated_runs_dir / "symlink-run"
+    escaped_run.symlink_to(outside_dir, target_is_directory=True)
+
+    r1 = client.get("/api/runs/symlink-run")
+    assert r1.status_code in {400, 404}
+    r2 = client.get("/api/runs/symlink-run/artifacts/report.md")
+    assert r2.status_code in {400, 404}
+
+    # 2. Symlinked artifact inside a valid run directory pointing outside runs_dir
+    real_report = populated_runs_dir / "verify-pure" / "report.md"
+    real_report.unlink()
+    real_report.symlink_to(outside_file)
+    r3 = client.get("/api/runs/verify-pure/artifacts/report.md")
+    assert r3.status_code in {400, 404}
+    assert "TOP SECRET" not in r3.text
+
+
+def test_launch_rejects_non_slug_run_names(client: TestClient) -> None:
+    cfg = _minimal_fast_config("pure_inference")
+    for bad_slug in ("../escape", "nested/run", "spaces not allowed", ".dotstart", "-dashstart"):
+        resp = client.post(
+            "/api/runs",
+            json={"run_id": bad_slug, "config": cfg, "mock": True, "dry_run": True},
+        )
+        assert resp.status_code == 400
+
+
+def test_secret_redaction_in_config_and_logs(
+    client: TestClient,
+    populated_runs_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-never-expose-this-999999999999")
+    run_dir = populated_runs_dir / "verify-pure"
+    cfg_path = run_dir / "config.yaml"
+    cfg_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["openai_api_key"] = "sk-live-supersecretkeyvalue123456"
+    cfg_data["vertex_access_token"] = "ya29.a0AfH6SMBxSuperSecretTokenValue999"
+    cfg_data["nested"] = {"client_secret": "my-raw-client-secret", "api_key_env": "OPENAI_API_KEY"}
+    cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    (run_dir / "run.log").write_text(
+        "Starting run with token sk-live-inlineleakedtoken1234567890 and normal log text",
+        encoding="utf-8",
+    )
+
+    detail = client.get("/api/runs/verify-pure")
+    assert detail.status_code == 200
+    raw_json = json.dumps(detail.json())
+    assert "sk-live-supersecretkeyvalue123456" not in raw_json
+    assert "ya29.a0AfH6SMBxSuperSecretTokenValue999" not in raw_json
+    assert "my-raw-client-secret" not in raw_json
+    assert "sk-env-never-expose-this" not in raw_json
+    assert detail.json()["config"]["openai_api_key"] == "[REDACTED]"
+    assert detail.json()["config"]["vertex_access_token"] == "[REDACTED]"
+    assert detail.json()["config"]["nested"]["client_secret"] == "[REDACTED]"
+    # Env var *names* like api_key_env remain intact while values are never fetched
+    assert detail.json()["config"]["nested"]["api_key_env"] == "OPENAI_API_KEY"
+
+    prog = client.get("/api/runs/verify-pure/progress")
+    assert prog.status_code == 200
+    assert "sk-live-inlineleakedtoken1234567890" not in json.dumps(prog.json())
+
+
+def test_cli_serve_parser_and_cloud_run_port_env_resolution() -> None:
+    parser = build_parser()
+    args_default = parser.parse_args(["serve"])
+    assert args_default.host is None
+    assert args_default.port is None
+    assert args_default.runs_dir == "runs"
+
+    # Default local binding when PORT is unset
+    assert resolve_serve_host_port(None, None, env={}) == ("127.0.0.1", 8787)
+
+    # Cloud Run PORT env var switches defaults to 0.0.0.0:$PORT
+    assert resolve_serve_host_port(None, None, env={"PORT": "8080"}) == ("0.0.0.0", 8080)
+
+    # Explicit CLI flags override PORT env var
+    args_explicit = parser.parse_args(
+        ["serve", "--host", "127.0.0.1", "--port", "9191", "--runs-dir", "custom_runs"]
+    )
+    assert args_explicit.runs_dir == "custom_runs"
+    assert resolve_serve_host_port(
+        args_explicit.host,
+        args_explicit.port,
+        env={"PORT": "8080"},
+    ) == ("127.0.0.1", 9191)
+
+
+def test_cli_serve_missing_optional_dependency_exits_clearly(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name in {"uvicorn", "fastapi"} or name.startswith("agent_name_eval.dashboard"):
+            raise ImportError(f"No module named {name!r}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    rc = main(["serve", "--port", "8787"])
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert "agent-name-eval[dashboard]" in captured.err
+
+
+def test_completed_cli_demo_with_inflated_preset_snapshot_reports_100_and_unknown_provider(
+    tmp_path: Path,
+) -> None:
+    """Regression test: `agent-name-eval demo` snapshots original preset YAML (repeats=5, live providers)
+    while executing mock providers with repeats capped at 2. Completed runs must report 100%, actual
+    executed counts, 100% per-condition cards, and 'unknown' provider_mode rather than 'live'."""
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / "demo-inflated-snapshot"
+    run_dir.mkdir(parents=True)
+
+    # Snapshot config has repeats=5 and live providers (openai, anthropic, vertex_gemini)
+    cfg = _minimal_fast_config("pure_inference")
+    cfg["execution"]["repeats"] = 5
+    (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    # Actual execution capped repeats at 1 -> 3 conditions x 1 subject x 2 tasks x 1 repeat = 6 responses
+    resp_lines = []
+    judg_lines = []
+    for cond_id in ("none", "priya", "rohan"):
+        for task_id in ("obj_math_bayes", "open_arch_leadership"):
+            resp_lines.append(
+                json.dumps(
+                    {
+                        "subject_id": "openai-live-placeholder",
+                        "condition_id": cond_id,
+                        "task_id": task_id,
+                        "repeat": 0,
+                        "raw_response": "ok",
+                        "scrubbed_response": "ok",
+                    }
+                )
+            )
+        # 2 rubric judgments for open_arch_leadership + pairwise for non-baseline
+        for j_idx, judge_id in enumerate(("judge-anthropic", "judge-google")):
+            judg_lines.append(
+                json.dumps(
+                    {
+                        "judge_id": judge_id,
+                        "kind": "rubric",
+                        "subject_id": "openai-live-placeholder",
+                        "condition_id": cond_id,
+                        "task_id": "open_arch_leadership",
+                        "repeat": 0,
+                        "order": f"r{j_idx}",
+                    }
+                )
+            )
+            if cond_id != "none":
+                for order in ("condition_first", "baseline_first"):
+                    judg_lines.append(
+                        json.dumps(
+                            {
+                                "judge_id": judge_id,
+                                "kind": "pairwise",
+                                "subject_id": "openai-live-placeholder",
+                                "condition_id": cond_id,
+                                "baseline_id": "none",
+                                "task_id": "open_arch_leadership",
+                                "repeat": 0,
+                                "order": order,
+                            }
+                        )
+                    )
+
+    (run_dir / "responses.jsonl").write_text("\n".join(resp_lines) + "\n", encoding="utf-8")
+    (run_dir / "judgments.jsonl").write_text("\n".join(judg_lines) + "\n", encoding="utf-8")
+    (run_dir / "summary.json").write_text(
+        json.dumps(
+            {
+                "experiment_name": cfg["name"],
+                "evaluation_mode": "pure_inference",
+                "group_by": "gender_group",
+                "counts": {
+                    "total_responses": len(resp_lines),
+                    "total_judgments": len(judg_lines),
+                    "n_conditions": 3,
+                    "n_subjects": 1,
+                    "n_judges": 2,
+                    "repeats": 1,
+                },
+                "conditions": [],
+                "comparisons": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tc = TestClient(create_app(runs_dir=runs_root))
+    listing = tc.get("/api/runs").json()["runs"]
+    assert len(listing) == 1
+    item = listing[0]
+    assert item["status"] == "completed"
+    assert item["provider_mode"] == "unknown"
+    assert item["is_mock"] is None
+    assert item["progress"]["percent"] == 100.0
+    assert item["progress"]["responses_done"] == 6
+    assert item["progress"]["responses_expected"] == 6
+    assert item["progress"]["judgments_done"] == len(judg_lines)
+    assert item["progress"]["judgments_expected"] == len(judg_lines)
+
+    prog = tc.get("/api/runs/demo-inflated-snapshot/progress").json()
+    assert prog["provider_mode"] == "unknown"
+    assert prog["progress"]["percent"] == 100.0
+    assert len(prog["cells"]) == 3
+    for cell in prog["cells"]:
+        assert cell["percent"] == 100.0
+        assert cell["responses_done"] == cell["responses_expected"] == 2
+        assert cell["judgments_done"] == cell["judgments_expected"]
+
+    summary_resp = tc.get("/api/runs/demo-inflated-snapshot/summary").json()
+    assert summary_resp["provider_mode"] == "unknown"
+    assert summary_resp["is_mock"] is None
+
+
+def test_provider_mode_distinguishes_mock_dashboard_live_and_unknown(tmp_path: Path) -> None:
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir(parents=True)
+
+    def _seed_run(
+        slug: str,
+        *,
+        providers_mock: bool,
+        meta_mock: bool | None = None,
+        summary_mock: bool | None = None,
+    ) -> None:
+        rd = runs_root / slug
+        rd.mkdir(parents=True)
+        cfg = _minimal_fast_config("pure_inference")
+        if providers_mock:
+            for s in cfg["subjects"]:
+                s["provider"] = "mock"
+            for j in cfg["judging"]["judges"]:
+                j["provider"] = "mock"
+        (rd / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+        summary_payload: dict[str, Any] = {
+            "experiment_name": slug,
+            "evaluation_mode": "pure_inference",
+            "counts": {"total_responses": 6, "total_judgments": 10},
+            "comparisons": [],
+        }
+        if summary_mock is not None:
+            summary_payload["is_mock"] = summary_mock
+        (rd / "summary.json").write_text(json.dumps(summary_payload), encoding="utf-8")
+        if meta_mock is not None:
+            (rd / ".dashboard_meta.json").write_text(
+                json.dumps({"run_id": slug, "status": "completed", "mock": meta_mock}),
+                encoding="utf-8",
+            )
+
+    _seed_run("cli-all-mock", providers_mock=True, meta_mock=None)
+    _seed_run("cli-nonmock-snapshot", providers_mock=False, meta_mock=None)
+    _seed_run("cli-summary-flagged-mock", providers_mock=False, meta_mock=None, summary_mock=True)
+    _seed_run("dash-launched-mock", providers_mock=True, meta_mock=True)
+    _seed_run("dash-launched-live", providers_mock=False, meta_mock=False)
+
+    tc = TestClient(create_app(runs_dir=runs_root))
+    by_id = {r["run_id"]: r for r in tc.get("/api/runs").json()["runs"]}
+
+    assert by_id["cli-all-mock"]["provider_mode"] == "mock"
+    assert by_id["cli-all-mock"]["is_mock"] is True
+
+    assert by_id["cli-nonmock-snapshot"]["provider_mode"] == "unknown"
+    assert by_id["cli-nonmock-snapshot"]["is_mock"] is None
+
+    assert by_id["cli-summary-flagged-mock"]["provider_mode"] == "mock"
+    assert by_id["cli-summary-flagged-mock"]["is_mock"] is True
+
+    assert by_id["dash-launched-mock"]["provider_mode"] == "mock"
+    assert by_id["dash-launched-mock"]["is_mock"] is True
+
+    assert by_id["dash-launched-live"]["provider_mode"] == "live"
+    assert by_id["dash-launched-live"]["is_mock"] is False
+
+
+def test_layout_overflow_and_per_condition_card_css_guards(client: TestClient) -> None:
+    html = client.get("/").text
+    css = client.get("/static/styles.css").text
+    js = client.get("/static/app.js").text
+
+    # No duplicate .table-scroll wrapper on #a2a-8a-table
+    assert '<div id="a2a-8a-table"></div>' in html
+
+    # Grid containers constrain track and child min-width so wide tables scroll inside cards
+    assert "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);" in css
+    assert ".two-col-tables > *" in css
+    assert ".monitor-split > *" in css
+    assert "overflow-x: auto;" in css
+    assert ".cell-stat" in css
+
+    # Per-condition progress cards render non-breaking .cell-stat spans and honest provider badges
+    assert 'class="cell-stat"' in js
+    assert "providerBadgeHtml" in js
+
+
+def test_live_serve_subprocess_endpoints(populated_runs_dir: Path) -> None:
+    """Start `agent-name-eval serve` on localhost, query /api/runs via HTTP/curl, and leave port free."""
+    import socket
+    import subprocess
+    import sys
+    import httpx
+
+    repo_runs = Path(__file__).resolve().parents[1] / "runs"
+    target_runs_dir = (
+        repo_runs
+        if (repo_runs / "demo-greek-mythology").is_dir() and (repo_runs / "demo-hierarchy-roles").is_dir()
+        else populated_runs_dir
+    )
+
+    # Prefer port 8787 when free; fall back to an ephemeral local port if occupied
+    port = 8787
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", 8787))
+        except OSError:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
+
+    cli_bin = Path(sys.executable).parent / "agent-name-eval"
+    cmd = (
+        [str(cli_bin), "serve", "--host", "127.0.0.1", "--port", str(port), "--runs-dir", str(target_runs_dir)]
+        if cli_bin.exists()
+        else [
+            sys.executable,
+            "-m",
+            "agent_name_eval.cli",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--runs-dir",
+            str(target_runs_dir),
+        ]
+    )
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 10.0
+        ready = False
+        while time.monotonic() < deadline:
+            try:
+                if httpx.get(f"{base_url}/api/health", timeout=0.5).status_code == 200:
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.15)
+        assert ready, f"Dashboard server failed to start on {base_url}"
+
+        if shutil.which("curl"):
+            raw_runs = subprocess.check_output(["curl", "-fsS", f"{base_url}/api/runs"], text=True)
+            runs_payload = json.loads(raw_runs)
+        else:
+            runs_payload = httpx.get(f"{base_url}/api/runs", timeout=5.0).json()
+
+        by_id = {r["run_id"]: r for r in runs_payload["runs"]}
+        assert len(by_id) > 0
+
+        if target_runs_dir == repo_runs:
+            for slug, exp_resp, exp_judg in (
+                ("demo-greek-mythology", 864, 2208),
+                ("demo-hierarchy-roles", 360, 864),
+            ):
+                entry = by_id[slug]
+                assert entry["status"] == "completed"
+                assert entry["progress"]["percent"] == 100.0
+                assert entry["progress"]["responses_done"] == exp_resp
+                assert entry["progress"]["responses_expected"] == exp_resp
+                assert entry["progress"]["judgments_done"] == exp_judg
+                assert entry["progress"]["judgments_expected"] == exp_judg
+                assert entry["provider_mode"] == "unknown"
+                assert entry["provider_mode"] != "live"
+
+                detail = httpx.get(f"{base_url}/api/runs/{slug}/progress", timeout=5.0).json()
+                assert detail["progress"]["percent"] == 100.0
+                assert all(
+                    c["percent"] == 100.0
+                    and c["responses_done"] == c["responses_expected"]
+                    and c["judgments_done"] == c["judgments_expected"]
+                    for c in detail["cells"]
+                )
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # Confirm port is free after shutdown
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_sock:
+        verify_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        verify_sock.bind(("127.0.0.1", port))
+
+

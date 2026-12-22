@@ -1,9 +1,11 @@
-"""Command-line entrypoint for agent-name-eval (`run`, `analyze`, `demo`, `sync`)."""
+"""Command-line entrypoint for agent-name-eval (`run`, `analyze`, `demo`, `sync`, `serve`)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Mapping
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -144,7 +146,77 @@ def build_parser() -> argparse.ArgumentParser:
     sync_p.add_argument("--run-dir", required=True, help="Local run directory to upload.")
     sync_p.add_argument("--gcs", required=True, help="Destination gs://bucket/prefix URI.")
 
+    serve_p = sub.add_parser(
+        "serve",
+        help="Start the interactive FastAPI web dashboard for configuring, monitoring, and analyzing runs.",
+    )
+    serve_p.add_argument(
+        "--host",
+        default=None,
+        help="Bind host (defaults to 127.0.0.1 locally, or 0.0.0.0 when PORT env var is set).",
+    )
+    serve_p.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind port (defaults to 8787 locally, or $PORT when PORT env var is set).",
+    )
+    serve_p.add_argument(
+        "--runs-dir",
+        default="runs",
+        help="Directory containing experiment run folders (default: runs).",
+    )
+
     return parser
+
+
+def resolve_serve_host_port(
+    host: str | None,
+    port: int | None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, int]:
+    """Resolve bind host and port for `agent-name-eval serve`, honoring Cloud Run PORT env."""
+    active_env = os.environ if env is None else env
+    raw_env_port = (active_env.get("PORT") or "").strip()
+    if raw_env_port:
+        try:
+            env_port = int(raw_env_port)
+        except ValueError as exc:
+            raise ValueError(f"Invalid PORT environment variable '{raw_env_port}'") from exc
+        resolved_host = host if host is not None else "0.0.0.0"
+        resolved_port = port if port is not None else env_port
+    else:
+        resolved_host = host if host is not None else "127.0.0.1"
+        resolved_port = port if port is not None else 8787
+    if not (1 <= resolved_port <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535, got {resolved_port}")
+    return resolved_host, resolved_port
+
+
+def _run_serve_command(args: argparse.Namespace) -> int:
+    try:
+        host, port = resolve_serve_host_port(args.host, args.port)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        import fastapi  # noqa: F401
+        import uvicorn
+        from agent_name_eval.dashboard.server import create_app
+    except ImportError:
+        print(
+            'Error: FastAPI and Uvicorn are required for `agent-name-eval serve`. '
+            'Install them with: pip install "agent-name-eval[dashboard]"',
+            file=sys.stderr,
+        )
+        return 2
+
+    runs_dir = Path(args.runs_dir)
+    app = create_app(runs_dir=runs_dir)
+    print(f"Starting agent-name-eval dashboard on http://{host}:{port} (runs_dir={runs_dir})")
+    uvicorn.run(app, host=host, port=port, log_level="info")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -215,6 +287,9 @@ def main(argv: list[str] | None = None) -> int:
         uploaded = sync_directory_to_gcs(args.run_dir, args.gcs)
         print(f"Synced {len(uploaded)} artifacts from {args.run_dir} to {args.gcs}")
         return 0
+
+    if args.command == "serve":
+        return _run_serve_command(args)
 
     parser.print_help()
     return 1

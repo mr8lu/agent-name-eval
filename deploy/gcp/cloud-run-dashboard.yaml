@@ -1,0 +1,32 @@
+apiVersion: run.googleapis.com/v1
+kind: Service
+metadata:
+  name: agent-name-eval-dashboard
+  annotations:
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "2"
+    spec:
+      serviceAccountName: agent-name-eval-runner@PROJECT_ID.iam.gserviceaccount.com
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      containers:
+        - image: us-central1-docker.pkg.dev/PROJECT_ID/agent-name-eval/agent-name-eval:latest
+          args:
+            - "serve"
+            - "--runs-dir"
+            - "/app/runs"
+          ports:
+            - name: http1
+              containerPort: 8080
+          env:
+            - name: GOOGLE_CLOUD_PROJECT
+              value: "PROJECT_ID"
+          resources:
+            limits:
+              cpu: "1"
+              memory: "2Gi"

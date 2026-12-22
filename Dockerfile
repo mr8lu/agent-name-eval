@@ -1,5 +1,7 @@
 FROM python:3.12-slim
 
+ARG EXTRAS="gcp,dashboard"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
@@ -14,11 +16,13 @@ COPY src ./src
 COPY config ./config
 COPY data ./data
 
-RUN pip install --no-cache-dir ".[gcp]" && \
+RUN pip install --no-cache-dir ".[${EXTRAS}]" && \
     mkdir -p /app/runs && \
     chown -R evaluator:evaluator /app
 
 USER evaluator
+
+EXPOSE 8080
 
 ENTRYPOINT ["agent-name-eval"]
 CMD ["demo", "--out", "/app/runs/demo"]
