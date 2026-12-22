@@ -144,14 +144,10 @@ subjects:
     provider: mock
     model: mock-gemini-2.5
     family: google
-    temperature: 0.7
-    max_tokens: 1024
   - id: mock-claude-subject
     provider: mock
     model: mock-claude-4
     family: anthropic
-    temperature: 0.7
-    max_tokens: 1024
 
 judging:
   exclude_same_family: true
@@ -169,20 +165,14 @@ judging:
       provider: mock
       model: mock-gemini-judge
       family: google
-      temperature: 0.7
-      max_tokens: 256
     - id: mock-judge-anthropic
       provider: mock
       model: mock-claude-judge
       family: anthropic
-      temperature: 0.7
-      max_tokens: 256
     - id: mock-judge-openai
       provider: mock
       model: mock-gpt-judge
       family: openai
-      temperature: 0.7
-      max_tokens: 256
 
 execution:
   repeats: 2

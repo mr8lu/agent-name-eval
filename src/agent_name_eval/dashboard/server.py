@@ -57,6 +57,7 @@ from agent_name_eval.config import (
     resolve_preset_config_path,
     resolve_resource_path,
 )
+from agent_name_eval.providers import build_ssl_context
 from agent_name_eval.stats import analyze_experiment
 from agent_name_eval.tasks import Task, load_tasks
 
@@ -339,9 +340,9 @@ def _http_get_json_safe(
     headers: dict[str, str],
     timeout: float = 4.5,
 ) -> dict[str, Any] | None:
-    """Fetch JSON via httpx, falling back to system curl if local CA bundle lacks corporate root."""
+    """Fetch JSON via httpx with OS-trusted CAs, falling back to system curl if needed."""
     try:
-        resp = httpx.get(url, headers=headers, timeout=timeout)
+        resp = httpx.get(url, headers=headers, timeout=timeout, verify=build_ssl_context(True))
         if resp.status_code == 200:
             data = resp.json()
             return data if isinstance(data, dict) else None
@@ -715,9 +716,11 @@ def _model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
         "provider": spec.provider,
         "model": spec.model,
         "family": spec.family,
-        "temperature": spec.temperature,
-        "max_tokens": spec.max_tokens,
     }
+    if spec.temperature is not None:
+        out["temperature"] = spec.temperature
+    if spec.max_tokens is not None:
+        out["max_tokens"] = spec.max_tokens
     if spec.project_id:
         out["project_id"] = spec.project_id
     if spec.location:
@@ -1292,6 +1295,7 @@ class LaunchRunRequest(BaseModel):
 
 class ResumeRunRequest(BaseModel):
     mock: bool = False
+    insecure_skip_verify: bool | None = None
 
 
 class RunProcessManager:
@@ -1354,11 +1358,14 @@ class RunProcessManager:
             ]
             if resume:
                 cmd.append("--resume")
+            if cfg.execution.insecure_skip_verify:
+                cmd.append("--insecure-skip-verify")
 
             log_fh = log_path.open("ab")
             header = (
                 f"[{started_at}] Launching agent-name-eval ({'mock' if mock else 'live'}, "
-                f"mode={cfg.evaluation_mode}, resume={resume}){NL}"
+                f"mode={cfg.evaluation_mode}, resume={resume}, "
+                f"insecure_skip_verify={cfg.execution.insecure_skip_verify}){NL}"
             ).encode("utf-8")
             log_fh.write(header)
             log_fh.flush()
@@ -1992,6 +1999,8 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     if STATIC_DIR.exists():
@@ -2249,6 +2258,14 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 mock=use_mock,
                 out_dir_override=str(Path("runs") / run_id),
             )
+            if payload is not None and payload.insecure_skip_verify is not None:
+                cfg = replace(
+                    cfg,
+                    execution=replace(
+                        cfg.execution,
+                        insecure_skip_verify=bool(payload.insecure_skip_verify),
+                    ),
+                )
         except (ConfigError, ValueError) as exc:
             raise HTTPException(
                 status_code=422,

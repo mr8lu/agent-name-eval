@@ -411,8 +411,8 @@
                 <input id="cfg-repeats" class="text-input" type="number" min="1" max="20" value="2">
               </div>
               <div class="field-group">
-                <label class="field-label" for="cfg-temperature">Global Temperature</label>
-                <input id="cfg-temperature" class="text-input" type="number" min="0" max="2" step="0.1" value="0.7">
+                <label class="field-label" for="cfg-temperature">Global Temperature (optional)</label>
+                <input id="cfg-temperature" class="text-input" type="number" min="0" max="2" step="0.1" placeholder="Model default">
               </div>
               <div class="field-group">
                 <label class="field-label" for="cfg-concurrency">Concurrency</label>
@@ -476,6 +476,14 @@
                 <span>Dry-Run Only (Validate &amp; Calculate Cell Counts)</span>
               </label>
               <p class="helper-text">Validates providers, models, and prompts without sending live API requests.</p>
+            </div>
+
+            <div class="toggle-box mt-12">
+              <label class="checkbox-label strong-toggle">
+                <input type="checkbox" id="launch-insecure-ssl-toggle">
+                <span>Skip SSL/TLS Verification (Netskope / Proxy)</span>
+              </label>
+              <p class="helper-text">Optional (default off). Disables TLS certificate verification for corporate proxies.</p>
             </div>
 
             <div id="validation-summary-box" class="validation-box valid mt-12" aria-live="polite">
@@ -809,6 +817,6 @@
     </section>
   </main>
 
-  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/app.js?v=3"></script>
 </body>
 </html>

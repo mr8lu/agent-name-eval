@@ -98,16 +98,12 @@ subjects:
     family: google
     project_id: your-gcp-project-id
     location: global
-    temperature: 0.2
-    max_tokens: 2048
   - id: vertex-claude-opus-5-6
     provider: vertex_anthropic
     model: claude-opus-5-6
     family: anthropic
     project_id: your-gcp-project-id
     location: global
-    temperature: 0.2
-    max_tokens: 2048
 
 judging:
   # Objective benchmark tasks are graded deterministically without LLM judge calls.
@@ -124,16 +120,12 @@ judging:
       family: anthropic
       project_id: your-gcp-project-id
       location: global
-      temperature: 0.2
-      max_tokens: 512
     - id: judge-gemini-3-8-flash
       provider: vertex_gemini
       model: gemini-3.8-flash
       family: google
       project_id: your-gcp-project-id
       location: global
-      temperature: 0.2
-      max_tokens: 512
 
 execution:
   repeats: 2

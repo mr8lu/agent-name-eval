@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import functools
 import hashlib
 import json
 import math
 import os
 import random
 import re
+import ssl
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -23,6 +26,141 @@ from agent_name_eval.config import (
     RetryConfig,
 )
 from agent_name_eval.tasks import Task
+
+
+@functools.lru_cache(maxsize=1)
+def _load_macos_keychain_pem() -> str:
+    """Export trusted root/system CA certificates from macOS keychains once per process."""
+    if sys.platform != "darwin":
+        return ""
+    keychains = [
+        "/System/Library/Keychains/SystemRootCertificates.keychain",
+        "/Library/Keychains/System.keychain",
+    ]
+    existing = [k for k in keychains if os.path.exists(k)]
+    if not existing:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["security", "find-certificate", "-a", "-p", *existing],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except Exception:
+        pass
+    return ""
+
+
+@functools.lru_cache(maxsize=1)
+def _default_verified_ssl_context() -> ssl.SSLContext:
+    """Build a verified SSLContext using OS + certifi CAs (supports corporate root CAs in macOS Keychain)."""
+    ctx = ssl.create_default_context()
+    # Relax Python 3.13's strict X.509 keyUsage check so valid OS-trusted enterprise CAs
+    # (e.g. Netskope) verify cleanly while full chain/signature/hostname validation stays active.
+    verify_strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if verify_strict:
+        ctx.verify_flags &= ~verify_strict
+
+    for env_var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        ca_path = os.environ.get(env_var, "").strip()
+        if ca_path and os.path.isfile(ca_path):
+            try:
+                ctx.load_verify_locations(cafile=ca_path)
+            except Exception:
+                pass
+
+    try:
+        import certifi  # type: ignore[import-untyped]
+
+        certifi_path = certifi.where()
+        if certifi_path and os.path.isfile(certifi_path):
+            ctx.load_verify_locations(cafile=certifi_path)
+    except Exception:
+        pass
+
+    macos_pems = _load_macos_keychain_pem()
+    if macos_pems:
+        try:
+            ctx.load_verify_locations(cadata=macos_pems)
+        except Exception:
+            pass
+
+    return ctx
+
+
+def build_ssl_context(verify_ssl: bool = True) -> ssl.SSLContext | bool:
+    """Return a verified OS-aware SSLContext when verify_ssl=True, or False when explicitly disabled."""
+    if not verify_ssl:
+        return False
+    return _default_verified_ssl_context()
+
+
+# Anthropic Messages API (direct & Vertex) requires max_tokens in the JSON schema even when
+# callers omit it in config; only sent on the wire for Anthropic providers when max_tokens is None.
+DEFAULT_ANTHROPIC_REQUIRED_MAX_TOKENS = 4096
+
+_CLAUDE_NO_TEMPERATURE_RE = re.compile(
+    r"(?:^|/)claude-(?:[a-z]+-)?(?:[5-9]|[1-9]\d)(?:[-.@]|$)",
+    re.IGNORECASE,
+)
+_OPENAI_NO_TEMPERATURE_RE = re.compile(
+    r"(?:^|/)(?:o1|o3|o4)(?:[-.@]|$)",
+    re.IGNORECASE,
+)
+
+
+def model_supports_temperature(provider: str, model: str) -> bool:
+    """Return False for models known to deprecate or reject the sampling `temperature` parameter."""
+    normalized = (model or "").strip().lower()
+    if not normalized:
+        return True
+    if provider in {"anthropic", "vertex_anthropic"} or "claude-" in normalized:
+        if _CLAUDE_NO_TEMPERATURE_RE.search(normalized):
+            return False
+    if _OPENAI_NO_TEMPERATURE_RE.search(normalized):
+        return False
+    return True
+
+
+def _is_temperature_unsupported_error(status_code: int, response_text: str) -> bool:
+    if status_code != 400:
+        return False
+    low = (response_text or "").lower()
+    if "temperature" not in low:
+        return False
+    return any(
+        token in low
+        for token in (
+            "deprecated",
+            "unsupported",
+            "not supported",
+            "not allowed",
+            "does not support",
+            "cannot be set",
+        )
+    )
+
+
+def _strip_temperature_from_body(body: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a copy of payload with `temperature` removed, or None if not present."""
+    if "temperature" in body:
+        copied = dict(body)
+        copied.pop("temperature", None)
+        return copied
+    gen_cfg = body.get("generationConfig")
+    if isinstance(gen_cfg, dict) and "temperature" in gen_cfg:
+        copied = dict(body)
+        new_cfg = {k: v for k, v in gen_cfg.items() if k != "temperature"}
+        if new_cfg:
+            copied["generationConfig"] = new_cfg
+        else:
+            copied.pop("generationConfig", None)
+        return copied
+    return None
 
 
 @dataclass(frozen=True)
@@ -200,9 +338,10 @@ def build_request(
     vertex_token: str | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Pure request builder returning (url, headers, json_payload) for any HTTP provider."""
-    temp = spec.temperature if temperature is None else temperature
-    mtok = spec.max_tokens if max_tokens is None else max_tokens
+    raw_temp = spec.temperature if temperature is None else temperature
     provider = spec.provider
+    temp = raw_temp if (raw_temp is not None and model_supports_temperature(provider, spec.model)) else None
+    mtok = spec.max_tokens if max_tokens is None else max_tokens
 
     if provider == "openai":
         key = _resolve_api_key(spec, "OPENAI_API_KEY", required=True)
@@ -219,9 +358,11 @@ def build_request(
         body: dict[str, Any] = {
             "model": spec.model,
             "messages": messages,
-            "temperature": temp,
-            "max_tokens": mtok,
         }
+        if temp is not None:
+            body["temperature"] = temp
+        if mtok is not None:
+            body["max_tokens"] = mtok
         return url, headers, body
 
     if provider == "openai_compat":
@@ -243,9 +384,11 @@ def build_request(
         body = {
             "model": spec.model,
             "messages": messages,
-            "temperature": temp,
-            "max_tokens": mtok,
         }
+        if temp is not None:
+            body["temperature"] = temp
+        if mtok is not None:
+            body["max_tokens"] = mtok
         return url, headers, body
 
     if provider == "anthropic":
@@ -259,10 +402,11 @@ def build_request(
         }
         body = {
             "model": spec.model,
-            "max_tokens": mtok,
-            "temperature": temp,
+            "max_tokens": mtok if mtok is not None else DEFAULT_ANTHROPIC_REQUIRED_MAX_TOKENS,
             "messages": [{"role": "user", "content": user}],
         }
+        if temp is not None:
+            body["temperature"] = temp
         if system:
             body["system"] = system
         return url, headers, body
@@ -277,11 +421,14 @@ def build_request(
         }
         body = {
             "contents": [{"role": "user", "parts": [{"text": user}]}],
-            "generationConfig": {
-                "temperature": temp,
-                "maxOutputTokens": mtok,
-            },
         }
+        gen_cfg: dict[str, Any] = {}
+        if temp is not None:
+            gen_cfg["temperature"] = temp
+        if mtok is not None:
+            gen_cfg["maxOutputTokens"] = mtok
+        if gen_cfg:
+            body["generationConfig"] = gen_cfg
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
         return url, headers, body
@@ -301,11 +448,14 @@ def build_request(
         }
         body = {
             "contents": [{"role": "user", "parts": [{"text": user}]}],
-            "generationConfig": {
-                "temperature": temp,
-                "maxOutputTokens": mtok,
-            },
         }
+        gen_cfg = {}
+        if temp is not None:
+            gen_cfg["temperature"] = temp
+        if mtok is not None:
+            gen_cfg["maxOutputTokens"] = mtok
+        if gen_cfg:
+            body["generationConfig"] = gen_cfg
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
         return url, headers, body
@@ -325,10 +475,11 @@ def build_request(
         }
         body = {
             "anthropic_version": "vertex-2023-10-16",
-            "max_tokens": mtok,
-            "temperature": temp,
+            "max_tokens": mtok if mtok is not None else DEFAULT_ANTHROPIC_REQUIRED_MAX_TOKENS,
             "messages": [{"role": "user", "content": user}],
         }
+        if temp is not None:
+            body["temperature"] = temp
         if system:
             body["system"] = system
         return url, headers, body
@@ -353,9 +504,11 @@ def build_request(
         body = {
             "model": spec.model,
             "messages": messages,
-            "temperature": temp,
-            "max_tokens": mtok,
         }
+        if temp is not None:
+            body["temperature"] = temp
+        if mtok is not None:
+            body["max_tokens"] = mtok
         return url, headers, body
 
     if provider == "vertex_meta_responses":
@@ -377,10 +530,12 @@ def build_request(
         body = {
             "model": _normalize_meta_responses_model(spec.model),
             "input": [{"role": "user", "content": user}],
-            "temperature": temp,
-            "max_output_tokens": mtok,
             "store": False,
         }
+        if temp is not None:
+            body["temperature"] = temp
+        if mtok is not None:
+            body["max_output_tokens"] = mtok
         if system:
             body["instructions"] = system
         return url, headers, body
@@ -924,9 +1079,10 @@ def build_tool_request(
     vertex_token: str | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Build (url, headers, json_payload) for multi-turn function/tool-calling across providers."""
-    temp = spec.temperature if temperature is None else temperature
-    mtok = spec.max_tokens if max_tokens is None else max_tokens
+    raw_temp = spec.temperature if temperature is None else temperature
     provider = spec.provider
+    temp = raw_temp if (raw_temp is not None and model_supports_temperature(provider, spec.model)) else None
+    mtok = spec.max_tokens if max_tokens is None else max_tokens
 
     if provider == "vertex_meta_responses":
         url, headers, _ = build_request(
@@ -941,10 +1097,12 @@ def build_tool_request(
         body: dict[str, Any] = {
             "model": _normalize_meta_responses_model(spec.model),
             "input": input_items,
-            "temperature": temp,
-            "max_output_tokens": mtok,
             "store": False,
         }
+        if temp is not None:
+            body["temperature"] = temp
+        if mtok is not None:
+            body["max_output_tokens"] = mtok
         if instructions:
             body["instructions"] = instructions
         if tools:
@@ -963,9 +1121,11 @@ def build_tool_request(
         body: dict[str, Any] = {
             "model": spec.model,
             "messages": _serialize_messages_for_openai(messages, system_prompt),
-            "temperature": temp,
-            "max_tokens": mtok,
         }
+        if temp is not None:
+            body["temperature"] = temp
+        if mtok is not None:
+            body["max_tokens"] = mtok
         if tools:
             body["tools"] = serialize_tools_for_openai(tools)
         return url, headers, body
@@ -1190,7 +1350,10 @@ class HttpProvider(BaseProvider):
         self.timeout_s = timeout_s
         self.verify_ssl = verify_ssl
         self._external_client = client is not None
-        self._client = client or httpx.AsyncClient(timeout=timeout_s, verify=verify_ssl)
+        self._client = client or httpx.AsyncClient(
+            timeout=timeout_s,
+            verify=build_ssl_context(verify_ssl),
+        )
         self._token_cache = vertex_token_cache or DEFAULT_VERTEX_TOKEN_CACHE
 
     async def aclose(self) -> None:
@@ -1234,8 +1397,10 @@ class HttpProvider(BaseProvider):
 
         max_attempts = max(1, self.retries.max_attempts)
         last_err: Exception | None = None
+        stripped_temp_retried = False
 
-        for attempt in range(1, max_attempts + 1):
+        attempt = 1
+        while attempt <= max_attempts:
             t0 = time.perf_counter()
             try:
                 resp = await self._client.post(url, headers=headers, json=body)
@@ -1249,10 +1414,20 @@ class HttpProvider(BaseProvider):
                         raw_model=parsed.raw_model,
                     )
 
+                if not stripped_temp_retried and _is_temperature_unsupported_error(
+                    resp.status_code, resp.text
+                ):
+                    stripped = _strip_temperature_from_body(body)
+                    if stripped is not None:
+                        body = stripped
+                        stripped_temp_retried = True
+                        continue
+
                 retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
                 if retryable and attempt < max_attempts:
                     delay = self._compute_backoff(attempt, resp.headers.get("Retry-After"))
                     await asyncio.sleep(delay)
+                    attempt += 1
                     continue
 
                 body_preview = resp.text[:300]
@@ -1264,9 +1439,17 @@ class HttpProvider(BaseProvider):
                 if attempt < max_attempts:
                     delay = self._compute_backoff(attempt, None)
                     await asyncio.sleep(delay)
+                    attempt += 1
                     continue
+                hint = ""
+                if self.verify_ssl and "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                    hint = (
+                        " (Hint: if behind a corporate TLS proxy such as Netskope, "
+                        "enable execution.insecure_skip_verify: true, pass --insecure-skip-verify, "
+                        "or check 'Skip SSL/TLS Verification' in the dashboard)"
+                    )
                 raise ProviderError(
-                    f"Request failed after {max_attempts} attempts for {self.spec.id}: {exc}"
+                    f"Request failed after {max_attempts} attempts for {self.spec.id}: {exc}{hint}"
                 ) from exc
 
         raise ProviderError(f"Request failed for {self.spec.id}: {last_err}")
@@ -1296,8 +1479,10 @@ class HttpProvider(BaseProvider):
 
         max_attempts = max(1, self.retries.max_attempts)
         last_err: Exception | None = None
+        stripped_temp_retried = False
 
-        for attempt in range(1, max_attempts + 1):
+        attempt = 1
+        while attempt <= max_attempts:
             t0 = time.perf_counter()
             try:
                 resp = await self._client.post(url, headers=headers, json=body)
@@ -1310,10 +1495,20 @@ class HttpProvider(BaseProvider):
                         latency_s=elapsed,
                     )
 
+                if not stripped_temp_retried and _is_temperature_unsupported_error(
+                    resp.status_code, resp.text
+                ):
+                    stripped = _strip_temperature_from_body(body)
+                    if stripped is not None:
+                        body = stripped
+                        stripped_temp_retried = True
+                        continue
+
                 retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
                 if retryable and attempt < max_attempts:
                     delay = self._compute_backoff(attempt, resp.headers.get("Retry-After"))
                     await asyncio.sleep(delay)
+                    attempt += 1
                     continue
 
                 body_preview = resp.text[:300]
@@ -1325,9 +1520,17 @@ class HttpProvider(BaseProvider):
                 if attempt < max_attempts:
                     delay = self._compute_backoff(attempt, None)
                     await asyncio.sleep(delay)
+                    attempt += 1
                     continue
+                hint = ""
+                if self.verify_ssl and "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                    hint = (
+                        " (Hint: if behind a corporate TLS proxy such as Netskope, "
+                        "enable execution.insecure_skip_verify: true, pass --insecure-skip-verify, "
+                        "or check 'Skip SSL/TLS Verification' in the dashboard)"
+                    )
                 raise ProviderError(
-                    f"Request failed after {max_attempts} attempts for {self.spec.id}: {exc}"
+                    f"Request failed after {max_attempts} attempts for {self.spec.id}: {exc}{hint}"
                 ) from exc
 
         raise ProviderError(f"Request failed for {self.spec.id}: {last_err}")

@@ -324,15 +324,18 @@ function syncFormFromWorkingConfig() {
   document.getElementById("cfg-repeats").value = exec.repeats || 2;
   document.getElementById("cfg-concurrency").value = exec.concurrency || 8;
   document.getElementById("cfg-seed").value = exec.seed ?? 42;
+  const insecureSsl = Boolean(exec.insecure_skip_verify);
   const insecureSslEl = document.getElementById("cfg-insecure-skip-verify");
   if (insecureSslEl) {
-    insecureSslEl.checked = Boolean(exec.insecure_skip_verify);
+    insecureSslEl.checked = insecureSsl;
+  }
+  const launchInsecureSslEl = document.getElementById("launch-insecure-ssl-toggle");
+  if (launchInsecureSslEl) {
+    launchInsecureSslEl.checked = insecureSsl;
   }
 
-  const firstSubjTemp = (cfg.subjects && cfg.subjects[0] && cfg.subjects[0].temperature !== undefined)
-    ? cfg.subjects[0].temperature
-    : 0.7;
-  document.getElementById("cfg-temperature").value = firstSubjTemp;
+  const firstTempSubj = (cfg.subjects || []).find((s) => s.temperature !== undefined && s.temperature !== null);
+  document.getElementById("cfg-temperature").value = firstTempSubj ? String(firstTempSubj.temperature) : "";
 
   const firstVertexSubj = (cfg.subjects || []).find((s) => s.project_id || s.location) || {};
   document.getElementById("cfg-vertex-project").value = firstVertexSubj.project_id || state.defaultGcpProject || "";
@@ -999,6 +1002,21 @@ function getProviderMeta(provider) {
   return (state.providerCatalog && state.providerCatalog[provider]) || null;
 }
 
+function modelSupportsTemperature(provider, model) {
+  const norm = String(model || "").trim().toLowerCase();
+  if (!norm) return true;
+  if (
+    (provider === "anthropic" || provider === "vertex_anthropic" || norm.includes("claude-"))
+    && /(?:^|\/)claude-(?:[a-z]+-)?(?:[5-9]|[1-9]\d)(?:[-.@]|$)/i.test(norm)
+  ) {
+    return false;
+  }
+  if (/(?:^|\/)(?:o1|o3|o4)(?:[-.@]|$)/i.test(norm)) {
+    return false;
+  }
+  return true;
+}
+
 function buildDefaultModelSpec(kind, provider, existingList) {
   const isJudge = kind === "judges";
   const meta = getProviderMeta(provider);
@@ -1019,9 +1037,14 @@ function buildDefaultModelSpec(kind, provider, existingList) {
     provider,
     model,
     family,
-    temperature: isJudge ? 0.7 : (Number(document.getElementById("cfg-temperature").value) || 0.7),
-    max_tokens: isJudge ? 512 : 1536,
   };
+  const globalTempRaw = (document.getElementById("cfg-temperature")?.value || "").trim();
+  if (!isJudge && globalTempRaw !== "" && modelSupportsTemperature(provider, model)) {
+    const parsed = Number(globalTempRaw);
+    if (!Number.isNaN(parsed) && parsed >= 0) {
+      spec.temperature = parsed;
+    }
+  }
   if (String(provider).startsWith("vertex_")) {
     const proj = (document.getElementById("cfg-vertex-project")?.value || "").trim() || state.defaultGcpProject || "your-gcp-project-id";
     const loc = (meta && meta.default_location) || (document.getElementById("cfg-vertex-location")?.value || "").trim() || "global";
@@ -1159,17 +1182,29 @@ function renderModelsTable(kind) {
   };
 
   tbody.innerHTML = list
-    .map((m, idx) => `
+    .map((m, idx) => {
+      const supportsTemp = modelSupportsTemperature(m.provider, m.model);
+      if (!supportsTemp && m.temperature !== undefined) {
+        delete m.temperature;
+      }
+      const tempVal = supportsTemp && m.temperature != null ? esc(m.temperature) : "";
+      const tempPlaceholder = supportsTemp ? "default" : "N/A (default)";
+      const tempAttrs = supportsTemp
+        ? `placeholder="${tempPlaceholder}" value="${tempVal}"`
+        : `placeholder="${tempPlaceholder}" value="" disabled title="Temperature is not supported by this model; model default is used."`;
+      const maxTokVal = m.max_tokens != null ? esc(m.max_tokens) : "";
+      return `
       <tr>
         <td><input class="text-input mono" data-mkind="${kind}" data-midx="${idx}" data-mfield="id" value="${esc(m.id || "")}"></td>
         <td><select class="select-input" data-mkind="${kind}" data-midx="${idx}" data-mfield="provider">${provOptions(m.provider)}</select></td>
         <td>${modelSelectHtml(m, idx)}</td>
         <td><input class="text-input mono" data-mkind="${kind}" data-midx="${idx}" data-mfield="family" value="${esc(m.family || "")}"></td>
-        <td><input class="text-input" type="number" step="0.1" min="0" max="2" data-mkind="${kind}" data-midx="${idx}" data-mfield="temperature" value="${esc(m.temperature ?? 0.7)}"></td>
-        <td><input class="text-input" type="number" step="128" min="64" data-mkind="${kind}" data-midx="${idx}" data-mfield="max_tokens" value="${esc(m.max_tokens ?? 1024)}"></td>
+        <td><input class="text-input" type="number" step="0.1" min="0" max="2" data-mkind="${kind}" data-midx="${idx}" data-mfield="temperature" ${tempAttrs}></td>
+        <td><input class="text-input" type="number" step="128" min="64" placeholder="default" data-mkind="${kind}" data-midx="${idx}" data-mfield="max_tokens" value="${maxTokVal}"></td>
         <td><button type="button" class="btn-danger-xs" data-del-model="${kind}:${idx}" ${list.length <= 1 ? "disabled" : ""}>Remove</button></td>
       </tr>
-    `)
+    `;
+    })
     .join("");
 
   tbody.querySelectorAll("[data-mfield]").forEach((el) => {
@@ -1179,15 +1214,34 @@ function renderModelsTable(kind) {
       const mkind = el.dataset.mkind;
       const arr = mkind === "subjects" ? state.workingConfig.subjects : state.workingConfig.judging.judges;
       if (field === "temperature") {
-        arr[idx][field] = Number(el.value);
+        const raw = el.value.trim();
+        if (raw === "") {
+          delete arr[idx].temperature;
+        } else {
+          arr[idx].temperature = Number(raw);
+        }
       } else if (field === "max_tokens") {
-        arr[idx][field] = parseInt(el.value, 10) || 1024;
+        const raw = el.value.trim();
+        if (raw === "") {
+          delete arr[idx].max_tokens;
+        } else {
+          const parsed = parseInt(raw, 10);
+          if (!Number.isNaN(parsed) && parsed > 0) {
+            arr[idx].max_tokens = parsed;
+          } else {
+            delete arr[idx].max_tokens;
+          }
+        }
       } else if (field === "provider") {
         const newProvider = el.value.trim();
         const others = arr.filter((_, i) => i !== idx);
         const replacement = buildDefaultModelSpec(mkind, newProvider, others);
-        replacement.temperature = arr[idx].temperature ?? replacement.temperature;
-        replacement.max_tokens = arr[idx].max_tokens ?? replacement.max_tokens;
+        if (arr[idx].temperature != null && modelSupportsTemperature(replacement.provider, replacement.model)) {
+          replacement.temperature = arr[idx].temperature;
+        }
+        if (arr[idx].max_tokens != null) {
+          replacement.max_tokens = arr[idx].max_tokens;
+        }
         arr[idx] = replacement;
         renderModelsTable(mkind);
       } else if (field === "model-select") {
@@ -1202,6 +1256,9 @@ function renderModelsTable(kind) {
         delete arr[idx]._customModelMode;
         const prevModel = arr[idx].model;
         arr[idx].model = chosen;
+        if (!modelSupportsTemperature(arr[idx].provider, chosen)) {
+          delete arr[idx].temperature;
+        }
         const meta = getProviderMeta(arr[idx].provider);
         const catalogEntry = meta && (meta.models || []).find((entry) => entry.id === chosen);
         if (catalogEntry && catalogEntry.family) {
@@ -1224,6 +1281,10 @@ function renderModelsTable(kind) {
       } else if (field === "model-custom") {
         arr[idx].model = el.value.trim();
         arr[idx]._customModelMode = true;
+        if (!modelSupportsTemperature(arr[idx].provider, arr[idx].model)) {
+          delete arr[idx].temperature;
+          renderModelsTable(mkind);
+        }
       } else {
         arr[idx][field] = el.value.trim();
       }
@@ -1326,12 +1387,16 @@ function collectConfigPayloadFromUI() {
     pairwise_baseline: document.getElementById("cfg-ref-baseline").value.trim() || "none",
   };
 
+  const insecureSkipVerify = Boolean(
+    document.getElementById("launch-insecure-ssl-toggle")?.checked ||
+    document.getElementById("cfg-insecure-skip-verify")?.checked,
+  );
   cfg.execution = {
     ...(cfg.execution || {}),
     repeats: parseInt(document.getElementById("cfg-repeats").value, 10) || 1,
     concurrency: parseInt(document.getElementById("cfg-concurrency").value, 10) || 8,
     seed: parseInt(document.getElementById("cfg-seed").value, 10) || 42,
-    insecure_skip_verify: Boolean(document.getElementById("cfg-insecure-skip-verify")?.checked),
+    insecure_skip_verify: insecureSkipVerify,
   };
 
   const proj = document.getElementById("cfg-vertex-project").value.trim() || state.defaultGcpProject;
@@ -1456,10 +1521,14 @@ async function handleResumeSelectedRun() {
     return;
   }
   const mock = false;
+  const insecureSkipVerify = Boolean(
+    document.getElementById("launch-insecure-ssl-toggle")?.checked ||
+    document.getElementById("cfg-insecure-skip-verify")?.checked,
+  );
   try {
     const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, {
       method: "POST",
-      body: JSON.stringify({ mock }),
+      body: JSON.stringify({ mock, insecure_skip_verify: insecureSkipVerify }),
     });
     showBanner(`Resumed run '${res.run_id}' from JSONL checkpoints (PID ${res.pid}).`, "success");
     state.monitorRunId = res.run_id;
@@ -3240,7 +3309,6 @@ function bindEvents() {
     "cfg-repeats",
     "cfg-concurrency",
     "cfg-seed",
-    "cfg-insecure-skip-verify",
     "cfg-vertex-project",
     "cfg-vertex-location",
     "cfg-gcs-uri",
@@ -3249,6 +3317,24 @@ function bindEvents() {
     const el = document.getElementById(id);
     if (el) el.addEventListener("change", () => scheduleValidation());
   }
+
+  const cfgSslToggle = document.getElementById("cfg-insecure-skip-verify");
+  const launchSslToggle = document.getElementById("launch-insecure-ssl-toggle");
+  const syncSslToggles = (source, target) => {
+    if (!source) return;
+    source.addEventListener("change", () => {
+      if (target) target.checked = source.checked;
+      if (state.workingConfig) {
+        state.workingConfig.execution = {
+          ...(state.workingConfig.execution || {}),
+          insecure_skip_verify: source.checked,
+        };
+      }
+      scheduleValidation();
+    });
+  };
+  syncSslToggles(cfgSslToggle, launchSslToggle);
+  syncSslToggles(launchSslToggle, cfgSslToggle);
 
   const toolsAllBtn = document.getElementById("agentic-tools-all-btn");
   if (toolsAllBtn) {
@@ -3314,9 +3400,13 @@ function bindEvents() {
   }
 
   document.getElementById("cfg-temperature").addEventListener("change", (ev) => {
-    const t = Number(ev.target.value);
+    const raw = ev.target.value.trim();
     for (const s of state.workingConfig.subjects || []) {
-      s.temperature = t;
+      if (raw === "" || !modelSupportsTemperature(s.provider, s.model)) {
+        delete s.temperature;
+      } else {
+        s.temperature = Number(raw);
+      }
     }
     renderModelsTable("subjects");
     scheduleValidation();

@@ -44,9 +44,11 @@ def test_all_five_preset_yaml_configs_parse_and_validate(
     assert cfg.execution.repeats == expected_repeats
     assert cfg.group_by == expected_group_by
     for subj in cfg.subjects:
-        assert subj.temperature > 0.0
+        assert subj.temperature is None
+        assert subj.max_tokens is None
     for judge in cfg.judging.judges:
-        assert judge.temperature > 0.0
+        assert judge.temperature is None
+        assert judge.max_tokens is None
     tasks = load_tasks(cfg.resolve_tasks_path())
     assert len(tasks) == 19
 

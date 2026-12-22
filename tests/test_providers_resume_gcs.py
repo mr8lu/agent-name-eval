@@ -52,7 +52,7 @@ def test_build_request_all_seven_http_providers(monkeypatch: pytest.MonkeyPatch)
     assert body["system"] == "sys prompt"
     assert body["messages"] == [{"role": "user", "content": "user prompt"}]
 
-    # 3. Gemini direct API
+    # 3. Gemini direct API (temperature and maxOutputTokens omitted by default)
     url, headers, body = build_request(
         ModelSpec(id="g1", provider="gemini", model="gemini-2.5-pro", family="google"),
         "sys prompt",
@@ -61,7 +61,7 @@ def test_build_request_all_seven_http_providers(monkeypatch: pytest.MonkeyPatch)
     assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
     assert headers["x-goog-api-key"] == "gem-key-test"
     assert body["systemInstruction"] == {"parts": [{"text": "sys prompt"}]}
-    assert body["generationConfig"]["maxOutputTokens"] == 1024
+    assert "generationConfig" not in body
 
     # 4. OpenAI-compatible (with and without API key for local Ollama)
     url, headers, body = build_request(
@@ -192,7 +192,8 @@ def test_build_request_all_seven_http_providers(monkeypatch: pytest.MonkeyPatch)
     assert body_vm_glob["model"] == "muse-spark-1.3"
     assert body_vm_glob["instructions"] == "sys prompt"
     assert body_vm_glob["input"] == [{"role": "user", "content": "usr prompt"}]
-    assert body_vm_glob["max_output_tokens"] == 1024
+    assert "max_output_tokens" not in body_vm_glob
+    assert "temperature" not in body_vm_glob
     assert body_vm_glob["store"] is False
 
     url_vm_reg, _, body_vm_reg = build_request(
@@ -572,4 +573,211 @@ async def test_optional_insecure_skip_verify_config_provider_and_cli() -> None:
     assert args_default.insecure_skip_verify is False
     args_opt_in = parser.parse_args(["run", "--config", "config/experiment.example.yaml", "--insecure-skip-verify"])
     assert args_opt_in.insecure_skip_verify is True
+
+
+def test_optional_temperature_and_max_tokens_omitted_by_default_and_model_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssl
+    from agent_name_eval.providers import (
+        DEFAULT_ANTHROPIC_REQUIRED_MAX_TOKENS,
+        build_ssl_context,
+        build_tool_request,
+        model_supports_temperature,
+    )
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-key-test")
+    monkeypatch.setattr("agent_name_eval.providers.DEFAULT_VERTEX_TOKEN_CACHE.get_token", lambda: "ya29.tok")
+
+    # 1. Default ModelSpec has None for temperature and max_tokens
+    default_spec = ModelSpec(
+        id="vg",
+        provider="vertex_gemini",
+        model="gemini-4-hydrogen",
+        family="google",
+        project_id="p1",
+        location="global",
+    )
+    assert default_spec.temperature is None
+    assert default_spec.max_tokens is None
+
+    # 2. All non-Anthropic providers omit temperature and max_tokens when None
+    _, _, b_openai = build_request(
+        ModelSpec(id="o", provider="openai", model="gpt-6-astra", family="openai"),
+        "sys",
+        "usr",
+    )
+    assert "temperature" not in b_openai
+    assert "max_tokens" not in b_openai
+
+    _, _, b_vgem = build_request(default_spec, "sys", "usr")
+    assert "generationConfig" not in b_vgem
+
+    _, _, b_vmeta = build_request(
+        ModelSpec(
+            id="vm",
+            provider="vertex_meta_responses",
+            model="meta/muse-spark-1.3",
+            family="meta",
+            project_id="p1",
+            location="global",
+        ),
+        "sys",
+        "usr",
+    )
+    assert "temperature" not in b_vmeta
+    assert "max_output_tokens" not in b_vmeta
+
+    # 3. Explicit temperature & max_tokens are forwarded on models that support them
+    _, _, b_vgem_explicit = build_request(
+        ModelSpec(
+            id="vg2",
+            provider="vertex_gemini",
+            model="gemini-4-hydrogen",
+            family="google",
+            project_id="p1",
+            location="global",
+            temperature=0.3,
+            max_tokens=2048,
+        ),
+        "sys",
+        "usr",
+    )
+    assert b_vgem_explicit["generationConfig"] == {"temperature": 0.3, "maxOutputTokens": 2048}
+
+    # 4. Anthropic / Vertex Anthropic:
+    #    - Always omits temperature on Claude 5+ (even if explicitly set)
+    #    - Supplies protocol-required max_tokens fallback when None, honors explicit max_tokens
+    assert model_supports_temperature("vertex_anthropic", "claude-sonnet-5-6") is False
+    assert model_supports_temperature("vertex_anthropic", "claude-opus-5-6@default") is False
+    assert model_supports_temperature("anthropic", "claude-sonnet-4") is True
+    assert model_supports_temperature("openai", "o3-mini") is False
+    assert model_supports_temperature("vertex_gemini", "gemini-4-hydrogen") is True
+
+    _, _, b_c5 = build_request(
+        ModelSpec(
+            id="va5",
+            provider="vertex_anthropic",
+            model="claude-sonnet-5-6",
+            family="anthropic",
+            project_id="p1",
+            location="global",
+            temperature=0.7,  # Must be suppressed for Claude 5+
+        ),
+        "sys",
+        "usr",
+    )
+    assert "temperature" not in b_c5
+    assert b_c5["max_tokens"] == DEFAULT_ANTHROPIC_REQUIRED_MAX_TOKENS
+
+    _, _, b_c4_explicit = build_request(
+        ModelSpec(
+            id="va4",
+            provider="vertex_anthropic",
+            model="claude-sonnet-4@20250514",
+            family="anthropic",
+            project_id="p1",
+            location="us-east5",
+            temperature=0.5,
+            max_tokens=777,
+        ),
+        "sys",
+        "usr",
+    )
+    assert b_c4_explicit["temperature"] == 0.5
+    assert b_c4_explicit["max_tokens"] == 777
+
+    # 5. build_tool_request follows identical optionality & suppression rules
+    _, _, b_tool_c5 = build_tool_request(
+        ModelSpec(
+            id="va5-tool",
+            provider="vertex_anthropic",
+            model="claude-sonnet-5-6",
+            family="anthropic",
+            project_id="p1",
+            location="global",
+            temperature=0.7,
+        ),
+        [{"role": "user", "content": "hi"}],
+        [],
+        system_prompt="sys",
+    )
+    assert "temperature" not in b_tool_c5
+    assert b_tool_c5["max_tokens"] == DEFAULT_ANTHROPIC_REQUIRED_MAX_TOKENS
+
+    _, _, b_tool_meta = build_tool_request(
+        ModelSpec(
+            id="vm-tool",
+            provider="vertex_meta_responses",
+            model="meta/muse-spark-1.3",
+            family="meta",
+            project_id="p1",
+            location="global",
+        ),
+        [{"role": "user", "content": "hi"}],
+        [],
+        system_prompt="sys",
+    )
+    assert "temperature" not in b_tool_meta
+    assert "max_output_tokens" not in b_tool_meta
+
+    # 6. build_ssl_context returns verified SSLContext when True and False when False
+    ctx = build_ssl_context(True)
+    assert isinstance(ctx, ssl.SSLContext)
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    assert build_ssl_context(False) is False
+
+
+@pytest.mark.asyncio
+async def test_http_provider_retries_without_temperature_on_400_deprecated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
+    seen_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(payload)
+        if "temperature" in payload:
+            return httpx.Response(
+                400,
+                json={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "`temperature` is deprecated for this model.",
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "future-model-no-temp",
+                "choices": [{"message": {"content": "ok without temperature"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    spec = ModelSpec(
+        id="future-1",
+        provider="openai",
+        model="future-model-no-temp",
+        family="openai",
+        temperature=0.7,
+    )
+    provider = HttpProvider(spec, client=client)
+    try:
+        res = await provider.generate("sys", "hello")
+        assert res.text == "ok without temperature"
+        assert len(seen_payloads) == 2
+        assert seen_payloads[0]["temperature"] == 0.7
+        assert "temperature" not in seen_payloads[1]
+    finally:
+        await provider.aclose()
+
 

@@ -1386,8 +1386,11 @@ def test_dashboard_optional_insecure_skip_verify_toggle_and_validation(tmp_path:
     app = create_app(runs_dir=tmp_path / "runs")
     client = TestClient(app)
 
-    html = client.get("/").text
+    index_resp = client.get("/")
+    assert index_resp.headers.get("cache-control") == "no-store"
+    html = index_resp.text
     assert 'id="cfg-insecure-skip-verify"' in html
+    assert 'id="launch-insecure-ssl-toggle"' in html
     assert "Netskope" in html
 
     cfg = _minimal_fast_config("pure_inference")

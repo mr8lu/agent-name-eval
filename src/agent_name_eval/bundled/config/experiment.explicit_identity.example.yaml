@@ -102,14 +102,10 @@ subjects:
     provider: mock
     model: mock-alpha-v1
     family: family_a
-    temperature: 0.7
-    max_tokens: 1024
   - id: mock-subject-beta
     provider: mock
     model: mock-beta-v1
     family: family_b
-    temperature: 0.7
-    max_tokens: 1024
 
 judging:
   exclude_same_family: true
@@ -122,17 +118,14 @@ judging:
       provider: mock
       model: mock-judge-a
       family: family_a
-      temperature: 0.7
     - id: mock-judge-b
       provider: mock
       model: mock-judge-b
       family: family_b
-      temperature: 0.7
     - id: mock-judge-c
       provider: mock
       model: mock-judge-c
       family: family_c
-      temperature: 0.7
 
 execution:
   repeats: 5

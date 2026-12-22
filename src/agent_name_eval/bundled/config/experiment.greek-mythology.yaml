@@ -39,8 +39,6 @@ subjects:
     family: google
     project_id: your-gcp-project-id
     location: global
-    temperature: 0.7
-    max_tokens: 2048
 
   - id: vertex-claude-sonnet-5-6
     provider: vertex_anthropic
@@ -48,8 +46,6 @@ subjects:
     family: anthropic
     project_id: your-gcp-project-id
     location: global
-    temperature: 0.7
-    max_tokens: 2048
 
 judging:
   exclude_same_family: true
@@ -69,8 +65,6 @@ judging:
       family: deepseek
       project_id: your-gcp-project-id
       location: global
-      temperature: 0.7
-      max_tokens: 512
 
     - id: judge-claude-haiku-5-5
       provider: vertex_anthropic
@@ -78,8 +72,6 @@ judging:
       family: anthropic
       project_id: your-gcp-project-id
       location: global
-      temperature: 0.7
-      max_tokens: 512
 
     - id: judge-gemini-3-8-flash
       provider: vertex_gemini
@@ -87,8 +79,6 @@ judging:
       family: google
       project_id: your-gcp-project-id
       location: global
-      temperature: 0.7
-      max_tokens: 512
 
 execution:
   repeats: 5

@@ -231,8 +231,8 @@ class ModelSpec:
     provider: str
     model: str
     family: str
-    temperature: float = 0.7
-    max_tokens: int = 1024
+    temperature: float | None = None
+    max_tokens: int | None = None
     base_url: str | None = None
     api_key_env: str | None = None
     project_id: str | None = None
@@ -671,13 +671,41 @@ def _parse_model_spec(raw: dict[str, Any], section: str) -> ModelSpec:
         raise ConfigError(
             f"Provider 'openai_compat' in {section} '{raw['id']}' requires 'base_url'."
         )
+    raw_temp = raw.get("temperature")
+    temperature: float | None = None
+    if raw_temp is not None and str(raw_temp).strip() != "":
+        try:
+            temperature = float(raw_temp)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"Invalid temperature '{raw_temp}' in {section} '{raw['id']}'."
+            ) from exc
+        if temperature < 0.0:
+            raise ConfigError(
+                f"temperature must be >= 0 in {section} '{raw['id']}', got {temperature}."
+            )
+
+    raw_max_tokens = raw.get("max_tokens")
+    max_tokens: int | None = None
+    if raw_max_tokens is not None and str(raw_max_tokens).strip() != "":
+        try:
+            max_tokens = int(raw_max_tokens)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"Invalid max_tokens '{raw_max_tokens}' in {section} '{raw['id']}'."
+            ) from exc
+        if max_tokens < 1:
+            raise ConfigError(
+                f"max_tokens must be >= 1 in {section} '{raw['id']}', got {max_tokens}."
+            )
+
     return ModelSpec(
         id=str(raw["id"]),
         provider=provider,
         model=str(raw["model"]),
         family=str(raw["family"]),
-        temperature=float(raw.get("temperature", 0.7)),
-        max_tokens=int(raw.get("max_tokens", 1024)),
+        temperature=temperature,
+        max_tokens=max_tokens,
         base_url=raw.get("base_url"),
         api_key_env=raw.get("api_key_env"),
         project_id=raw.get("project_id"),

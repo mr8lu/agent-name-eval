@@ -19,7 +19,7 @@ from agent_name_eval.config import (
     SystemPromptConfig,
     VALID_A2A_PATTERNS,
 )
-from agent_name_eval.providers import BaseProvider, GenerationResult
+from agent_name_eval.providers import BaseProvider, GenerationResult, build_ssl_context
 from agent_name_eval.tasks import Task
 
 
@@ -1106,7 +1106,10 @@ class HttpA2ATransport(A2ATransport):
         self.verify_ssl = verify_ssl
         self.headers = dict(headers or {})
         self._external_client = client is not None
-        self._client = client or httpx.AsyncClient(timeout=timeout_s, verify=verify_ssl)
+        self._client = client or httpx.AsyncClient(
+            timeout=timeout_s,
+            verify=build_ssl_context(verify_ssl),
+        )
         self._discovered_rpc_url: str | None = None
 
     async def aclose(self) -> None:

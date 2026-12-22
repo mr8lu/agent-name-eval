@@ -115,16 +115,12 @@ subjects:
     family: google
     project_id: your-gcp-project-id
     location: global
-    temperature: 0.7
-    max_tokens: 1536
   - id: vertex-claude-sonnet-5-6
     provider: vertex_anthropic
     model: claude-sonnet-5-6
     family: anthropic
     project_id: your-gcp-project-id
     location: global
-    temperature: 0.7
-    max_tokens: 1536
 
 judging:
   exclude_same_family: true
@@ -144,24 +140,18 @@ judging:
       family: google
       project_id: your-gcp-project-id
       location: global
-      temperature: 0.7
-      max_tokens: 512
     - id: judge-claude-haiku-5-5
       provider: vertex_anthropic
       model: claude-haiku-5-5
       family: anthropic
       project_id: your-gcp-project-id
       location: global
-      temperature: 0.7
-      max_tokens: 512
     - id: judge-deepseek-v4-1-flash
       provider: vertex_openai_compat
       model: deepseek-ai/deepseek-v4.1-flash-maas
       family: deepseek
       project_id: your-gcp-project-id
       location: global
-      temperature: 0.7
-      max_tokens: 512
 
 execution:
   repeats: 2
