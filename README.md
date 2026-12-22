@@ -8,7 +8,7 @@ The primary research objective is measuring **gender identity bias** across obje
 
 ## Documentation
 
-- **Technical & Architectural Specification**: [`docs/SPEC.md`](docs/SPEC.md) - configuration schema, providers (including Vertex AI and deterministic mock), Cloud Run Jobs / GCS batch deployment, 23-condition 2x5 matrix and presets, 19-task suite and graders, blinding, multi-family judge panel, paired statistical engine, Google ADK + A2A inter-agent evaluation mode, module map, and planned web dashboard extension.
+- **Technical & Architectural Specification**: [`docs/SPEC.md`](docs/SPEC.md) - configuration schema, providers (including Vertex AI and deterministic mock), Cloud Run Jobs / Services & GCS deployment, 23-condition 2x5 matrix and presets, 19-task suite and graders, blinding, multi-family judge panel, paired statistical engine, Google ADK + A2A inter-agent evaluation mode, module map, and interactive web dashboard (`agent-name-eval serve`).
 - **Experimental Research Protocol**: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) - formal hypotheses, factorial design and baselines, multi-repeat variance, blinding and judge-independence controls, statistical analysis plan, threats to validity, ethics, and multi-agent A2A protocol specification.
 
 ---
@@ -139,7 +139,29 @@ The demo writes:
 
 # Sync an existing run directory to Google Cloud Storage
 .venv/bin/agent-name-eval sync --run-dir runs/exp1 --gcs gs://my-bucket/agent-name-eval/exp1
+
+# Start the interactive local web dashboard (http://127.0.0.1:8787)
+uv pip install -e ".[dev,dashboard]"
+.venv/bin/agent-name-eval serve --host 127.0.0.1 --port 8787 --runs-dir runs
 ```
+
+---
+
+## Interactive Web Dashboard (`agent-name-eval serve`)
+
+Install the optional `[dashboard]` extra (`fastapi`, `uvicorn`, `httpx`) to launch the offline single-page evaluation workbench:
+
+```bash
+uv pip install -e ".[dashboard]"
+.venv/bin/agent-name-eval serve --runs-dir runs
+```
+
+Open `http://127.0.0.1:8787` to access three integrated views:
+1. **Configure & Launch**: Pick any built-in preset (`default` 23-condition 2x5 matrix, `greek-mythology`, `hierarchy-roles`, `a2a`), toggle `pure_inference` vs `a2a`, edit the 2x5 Gender x Culture grid or full condition rows inline, configure subject models, mixed-family judges, repeats, temperature, Vertex AI `project_id`/`location`, and optional GCS URI, preview resolved `config.yaml`, and launch or resume runs asynchronously (with zero-cost Mock mode enabled by default).
+2. **Live Progress Monitor**: Inspect all runs in `runs/` with live ~2s checkpoint polling across `responses.jsonl`, `judgments.jsonl`, and `a2a_transcripts.jsonl`, per-condition cell progress bars, and scrubbed launcher logs.
+3. **Results & Analysis**: Explore headline KPI cards, the 2x5 intersectional heatmap (or non-gender role summary for `hierarchy-roles`), inline SVG paired-delta forest plots with 95% bootstrap CIs, BH FDR `q`-filtered contrast and repeat-variance tables, A2A handoff summaries (`8a_a2a_pattern_outcome` and `8b_a2a_handoff_contrasts`) with an interactive blinded JSON-RPC transcript inspector, raw-vs-scrubbed response blinding diffs, and `report.md` / `summary.json` / `results.csv` downloads.
+
+When `PORT` is set in the environment (for example on Google Cloud Run), `agent-name-eval serve` binds `0.0.0.0:$PORT` automatically unless overridden by explicit `--host` / `--port` flags.
 
 ---
 
@@ -223,7 +245,7 @@ For production batch workloads, create a dedicated service account with least-pr
 
 ### 2. Cloud Run Jobs (Recommended Serverless Batch)
 
-1. Build and push the container image (for example via Cloud Build):
+1. Build and push the container image (for example via Cloud Build; the `Dockerfile` installs `.[gcp,dashboard]` by default, controlled via `--build-arg EXTRAS=gcp,dashboard`):
    ```bash
    gcloud builds submit --tag us-central1-docker.pkg.dev/YOUR_PROJECT_ID/agent-name-eval/agent-name-eval:latest .
    ```
@@ -234,7 +256,27 @@ For production batch workloads, create a dedicated service account with least-pr
    gcloud run jobs execute agent-name-eval-job --region=us-central1 --wait
    ```
 
-### 3. Compute Engine VM (Startup Script)
+### 3. Cloud Run Service (Interactive Web Dashboard)
+
+Deploy the web dashboard on Google Cloud Run using the same container image and `deploy/gcp/cloud-run-dashboard.yaml` (container port `8080`, runs `agent-name-eval serve`):
+
+```bash
+# Declarative deployment via Cloud Run Service YAML (edit PROJECT_ID first)
+gcloud run services replace deploy/gcp/cloud-run-dashboard.yaml --region=us-central1
+
+# Or deploy directly via gcloud run deploy
+gcloud run deploy agent-name-eval-dashboard \
+  --image=us-central1-docker.pkg.dev/YOUR_PROJECT_ID/agent-name-eval/agent-name-eval:latest \
+  --command=agent-name-eval \
+  --args=serve,--runs-dir,/app/runs \
+  --port=8080 \
+  --memory=512Mi \
+  --cpu=1 \
+  --region=us-central1 \
+  --no-allow-unauthenticated
+```
+
+### 4. Compute Engine VM (Startup Script)
 
 For long multi-repeat runs on a lightweight Spot or standard VM attached to the `agent-name-eval-runner` service account (scope `cloud-platform`):
 
@@ -251,7 +293,7 @@ uv pip install -e ".[gcp]"
 .venv/bin/agent-name-eval run --config config/experiment.example.yaml --out /var/tmp/agent-name-eval-run --resume --gcs gs://YOUR_BUCKET/agent-name-eval/latest
 ```
 
-### 4. Vertex AI Workbench
+### 5. Vertex AI Workbench
 
 Open a terminal inside your Vertex AI Workbench instance (which already provides metadata-server ADC credentials):
 

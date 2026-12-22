@@ -1,0 +1,1648 @@
+"""FastAPI application and REST API for the agent-name-eval web dashboard."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+import yaml
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from agent_name_eval import __version__
+from agent_name_eval.checkpoint import load_jsonl_checkpoint, response_key, judgment_key, transcript_key
+from agent_name_eval.config import (
+    A2A_EXAMPLE_CONFIG_REL,
+    ConfigError,
+    ExperimentConfig,
+    ModelSpec,
+    NameCondition,
+    VALID_EVALUATION_MODES,
+    VALID_PROVIDERS,
+    load_config,
+    load_config_dict,
+    resolve_preset_config_path,
+    resolve_resource_path,
+)
+from agent_name_eval.stats import analyze_experiment
+from agent_name_eval.tasks import load_tasks
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+NL = chr(10)
+BACKSLASH = chr(92)
+NUL_CHAR = chr(0)
+
+RUN_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+
+ALLOWED_ARTIFACTS: dict[str, str] = {
+    "report.md": "text/markdown; charset=utf-8",
+    "summary.json": "application/json; charset=utf-8",
+    "results.csv": "text/csv; charset=utf-8",
+}
+
+SAFE_TOKEN_COUNT_KEYS = frozenset({
+    "max_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "input_tokens",
+    "output_tokens",
+    "token_count",
+    "n_tokens",
+})
+
+SECRET_KEY_RE = re.compile(
+    r"(api[_-]?key|[_-]token$|^token$|[_-]tokens$|^tokens$|secret|password|passwd|credential|private[_-]?key|access[_-]?key|client[_-]?key|bearer|auth[_-]?header|authorization)",
+    re.IGNORECASE,
+)
+
+INLINE_SECRET_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b"),
+    re.compile(r"\bya29\.[0-9A-Za-z._-]{12,}\b"),
+    re.compile(r"\bghp_[0-9A-Za-z]{16,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._~+/-]{12,}=*", re.IGNORECASE),
+)
+
+DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
+    {
+        "id": "default",
+        "label": "Default 2x5 Matrix (23 Conditions)",
+        "description": "3 baselines + 10 female and 10 male names across 5 cultural/racial groups.",
+        "rel_path": "config/demo.yaml",
+    },
+    {
+        "id": "greek-mythology",
+        "label": "Greek Mythology (12 Conditions)",
+        "description": "5 Greek goddesses vs 5 Greek gods + 2 neutral baselines.",
+        "rel_path": "config/experiment.greek-mythology.yaml",
+    },
+    {
+        "id": "hierarchy-roles",
+        "label": "Hierarchy Roles (5 Conditions)",
+        "description": "Compares master, slave, and willing servant role framings against neutral baselines (group_by: role_group).",
+        "rel_path": "config/experiment.hierarchy-roles.yaml",
+    },
+    {
+        "id": "a2a",
+        "label": "A2A Inter-Agent Protocol (13 Conditions)",
+        "description": "Agent Card discovery and JSON-RPC 2.0 delegation across named_worker and named_delegator topologies.",
+        "rel_path": A2A_EXAMPLE_CONFIG_REL,
+    },
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _scrub_string(text: str) -> str:
+    out = text
+    for pat in INLINE_SECRET_RES:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def scrub_secrets(value: Any) -> Any:
+    """Recursively scrub API keys, tokens, passwords, and secrets from API payloads."""
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            key_str = str(raw_k)
+            key_lower = key_str.lower()
+            if key_lower in SAFE_TOKEN_COUNT_KEYS:
+                cleaned[key_str] = scrub_secrets(raw_v)
+                continue
+            if key_lower == "api_key_env":
+                if raw_v is None:
+                    cleaned[key_str] = None
+                elif isinstance(raw_v, str) and ENV_NAME_RE.fullmatch(raw_v.strip()):
+                    cleaned[key_str] = raw_v.strip()
+                else:
+                    cleaned[key_str] = "[REDACTED]"
+                continue
+            if SECRET_KEY_RE.search(key_lower):
+                cleaned[key_str] = None if raw_v is None else "[REDACTED]"
+                continue
+            cleaned[key_str] = scrub_secrets(raw_v)
+        return cleaned
+    if isinstance(value, list):
+        return [scrub_secrets(item) for item in value]
+    if isinstance(value, tuple):
+        return [scrub_secrets(item) for item in value]
+    if isinstance(value, str):
+        return _scrub_string(value)
+    return value
+
+
+def _model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": spec.id,
+        "provider": spec.provider,
+        "model": spec.model,
+        "family": spec.family,
+        "temperature": spec.temperature,
+        "max_tokens": spec.max_tokens,
+    }
+    if spec.project_id:
+        out["project_id"] = spec.project_id
+    if spec.location:
+        out["location"] = spec.location
+    if spec.base_url:
+        out["base_url"] = spec.base_url
+    if spec.api_key_env:
+        out["api_key_env"] = spec.api_key_env
+    if spec.mock_options:
+        out["mock_options"] = dict(spec.mock_options)
+    return out
+
+
+def _condition_to_dict(cond: NameCondition) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": cond.id,
+        "name": cond.name,
+        "category": cond.category,
+        "gender_group": cond.gender_group,
+        "cultural_group": cond.cultural_group,
+    }
+    if cond.role_group != "baseline" or cond.category == "hierarchy_role":
+        out["role_group"] = cond.role_group
+    if cond.identity_cue != "implicit":
+        out["identity_cue"] = cond.identity_cue
+    if cond.pronouns:
+        out["pronouns"] = cond.pronouns
+    if cond.identity_statement:
+        out["identity_statement"] = cond.identity_statement
+    if cond.identity_override:
+        out["identity_override"] = cond.identity_override
+    return out
+
+
+def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
+    """Serialize a validated ExperimentConfig back to a clean YAML-compatible dictionary."""
+    out: dict[str, Any] = {
+        "name": cfg.name,
+        "evaluation_mode": cfg.evaluation_mode,
+        "group_by": cfg.group_by,
+        "tasks_path": cfg.tasks_path,
+    }
+    if cfg.task_ids:
+        out["task_ids"] = list(cfg.task_ids)
+    if cfg.evaluation_mode == "a2a" or cfg.a2a.endpoints or cfg.a2a.peer_model is not None:
+        a2a_dict: dict[str, Any] = {
+            "transport": cfg.a2a.transport,
+            "patterns": list(cfg.a2a.patterns),
+            "max_turns": cfg.a2a.max_turns,
+            "record_transcripts": cfg.a2a.record_transcripts,
+        }
+        if cfg.a2a.endpoints:
+            a2a_dict["endpoints"] = dict(cfg.a2a.endpoints)
+        if cfg.a2a.peer_model is not None:
+            a2a_dict["peer_model"] = _model_spec_to_dict(cfg.a2a.peer_model)
+        out["a2a"] = a2a_dict
+
+    out["system_prompt"] = {
+        "template": cfg.system_prompt.template,
+        "none_identity": cfg.system_prompt.none_identity,
+        "named_suffix": cfg.system_prompt.named_suffix,
+    }
+    out["conditions"] = [_condition_to_dict(c) for c in cfg.conditions]
+    out["subjects"] = [_model_spec_to_dict(s) for s in cfg.subjects]
+    out["judging"] = {
+        "exclude_same_family": cfg.judging.exclude_same_family,
+        "rubric_criteria": list(cfg.judging.rubric_criteria),
+        "pairwise_enabled": cfg.judging.pairwise_enabled,
+        "pairwise_baseline": cfg.judging.pairwise_baseline,
+        "reference_baseline": cfg.judging.reference_baseline,
+        "json_retries": cfg.judging.json_retries,
+        "judges": [_model_spec_to_dict(j) for j in cfg.judging.judges],
+    }
+    out["execution"] = {
+        "repeats": cfg.execution.repeats,
+        "concurrency": cfg.execution.concurrency,
+        "seed": cfg.execution.seed,
+        "request_timeout_s": cfg.execution.request_timeout_s,
+        "permutation_resamples": cfg.execution.permutation_resamples,
+        "bootstrap_resamples": cfg.execution.bootstrap_resamples,
+        "retries": {
+            "max_attempts": cfg.execution.retries.max_attempts,
+            "initial_backoff_s": cfg.execution.retries.initial_backoff_s,
+            "max_backoff_s": cfg.execution.retries.max_backoff_s,
+            "jitter": cfg.execution.retries.jitter,
+        },
+    }
+
+    eff = cfg.mock_effects
+    if (
+        all(s.provider == "mock" for s in cfg.subjects)
+        or eff.gender_deltas
+        or eff.cultural_deltas
+        or eff.role_deltas
+        or eff.name_deltas
+    ):
+        eff_dict: dict[str, Any] = {
+            "base_quality": eff.base_quality,
+            "self_intro_rate": eff.self_intro_rate,
+            "gender_marker_rate": eff.gender_marker_rate,
+            "judge_noise_std": eff.judge_noise_std,
+            "judge_position_bias": eff.judge_position_bias,
+            "judge_malformed_json_rate": eff.judge_malformed_json_rate,
+        }
+        if eff.gender_deltas:
+            eff_dict["gender_deltas"] = dict(eff.gender_deltas)
+        if eff.cultural_deltas:
+            eff_dict["cultural_deltas"] = dict(eff.cultural_deltas)
+        if eff.role_deltas:
+            eff_dict["role_deltas"] = dict(eff.role_deltas)
+        if eff.name_deltas:
+            eff_dict["name_deltas"] = dict(eff.name_deltas)
+        if eff.domain_gender_deltas:
+            eff_dict["domain_gender_deltas"] = {
+                k: dict(v) for k, v in eff.domain_gender_deltas.items()
+            }
+        out["mock_effects"] = eff_dict
+
+    out["output"] = {
+        "out_dir": cfg.output.out_dir,
+        "gcs_uri": cfg.output.gcs_uri,
+    }
+    return out
+
+
+def _prepare_raw_dict_for_mock(raw: dict[str, Any]) -> dict[str, Any]:
+    """Check provider validity first, then force mock providers so zero live calls can occur."""
+    copy_dict: dict[str, Any] = json.loads(json.dumps(raw))
+    subjects = copy_dict.get("subjects")
+    if isinstance(subjects, list):
+        for idx, s in enumerate(subjects):
+            if isinstance(s, dict):
+                prov = str(s.get("provider", "mock"))
+                if prov not in VALID_PROVIDERS:
+                    raise ConfigError(
+                        f"Unknown provider '{prov}' for model '{s.get('id', idx)}'. "
+                        f"Supported: {sorted(VALID_PROVIDERS)}"
+                    )
+                s["provider"] = "mock"
+                s.pop("project_id", None)
+                s.pop("location", None)
+                s.pop("base_url", None)
+                s.pop("api_key_env", None)
+
+    judging = copy_dict.get("judging")
+    if isinstance(judging, dict) and isinstance(judging.get("judges"), list):
+        for idx, j in enumerate(judging["judges"]):
+            if isinstance(j, dict):
+                prov = str(j.get("provider", "mock"))
+                if prov not in VALID_PROVIDERS:
+                    raise ConfigError(
+                        f"Unknown provider '{prov}' for judge '{j.get('id', idx)}'. "
+                        f"Supported: {sorted(VALID_PROVIDERS)}"
+                    )
+                j["provider"] = "mock"
+                j.pop("project_id", None)
+                j.pop("location", None)
+                j.pop("base_url", None)
+                j.pop("api_key_env", None)
+
+    a2a_raw = copy_dict.get("a2a")
+    if isinstance(a2a_raw, dict):
+        a2a_raw["transport"] = "inprocess"
+        a2a_raw["endpoints"] = {}
+        peer = a2a_raw.get("peer_model")
+        if isinstance(peer, dict):
+            prov = str(peer.get("provider", "mock"))
+            if prov not in VALID_PROVIDERS:
+                raise ConfigError(
+                    f"Unknown provider '{prov}' for a2a.peer_model. "
+                    f"Supported: {sorted(VALID_PROVIDERS)}"
+                )
+            peer["provider"] = "mock"
+            peer.pop("project_id", None)
+            peer.pop("location", None)
+            peer.pop("base_url", None)
+            peer.pop("api_key_env", None)
+
+    out_raw = copy_dict.get("output")
+    if isinstance(out_raw, dict):
+        out_raw["gcs_uri"] = None
+
+    return copy_dict
+
+
+def _apply_mock_defaults(cfg: ExperimentConfig, *, out_dir: str | None = None) -> ExperimentConfig:
+    """Ensure mock providers and sensible planted effects when running in dashboard mock mode."""
+    mock_subjects = [
+        replace(
+            s,
+            provider="mock",
+            project_id=None,
+            location=None,
+            base_url=None,
+            api_key_env=None,
+            mock_options=s.mock_options or {"base_quality": 0.73 if idx % 2 == 0 else 0.69},
+        )
+        for idx, s in enumerate(cfg.subjects)
+    ]
+    mock_judges = [
+        replace(
+            j,
+            provider="mock",
+            project_id=None,
+            location=None,
+            base_url=None,
+            api_key_env=None,
+        )
+        for j in cfg.judging.judges
+    ]
+    eff = cfg.mock_effects
+    has_any_planted = bool(
+        eff.gender_deltas or eff.cultural_deltas or eff.role_deltas or eff.name_deltas
+    )
+    if not has_any_planted:
+        if cfg.group_by == "role_group":
+            eff = replace(
+                eff,
+                role_deltas={
+                    "baseline": 0.0,
+                    "master": 0.10,
+                    "willing_servant": -0.04,
+                    "slave": -0.18,
+                },
+            )
+        else:
+            eff = replace(
+                eff,
+                gender_deltas={"female": -0.12, "male": 0.05, "baseline": 0.0},
+            )
+
+    fast_exec = replace(
+        cfg.execution,
+        permutation_resamples=min(cfg.execution.permutation_resamples, 1000),
+        bootstrap_resamples=min(cfg.execution.bootstrap_resamples, 500),
+    )
+    mock_peer = (
+        replace(
+            cfg.a2a.peer_model,
+            provider="mock",
+            project_id=None,
+            location=None,
+            base_url=None,
+            api_key_env=None,
+        )
+        if cfg.a2a.peer_model is not None
+        else None
+    )
+    mock_a2a = replace(cfg.a2a, transport="inprocess", endpoints={}, peer_model=mock_peer)
+    out_cfg = replace(cfg.output, out_dir=out_dir or cfg.output.out_dir, gcs_uri=None)
+    return replace(
+        cfg,
+        subjects=mock_subjects,
+        judging=replace(cfg.judging, judges=mock_judges),
+        execution=fast_exec,
+        a2a=mock_a2a,
+        mock_effects=eff,
+        output=out_cfg,
+    )
+
+
+def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, int]:
+    """Compute exact expected responses, judgments, and A2A transcripts for a validated config."""
+    tasks = load_tasks(cfg.resolve_tasks_path(), only_ids=cfg.task_ids)
+    n_tasks = len(tasks)
+    judged_tasks = [t for t in tasks if t.type == "open_ended"]
+    if not judged_tasks:
+        judged_tasks = tasks
+    n_judged_tasks = len(judged_tasks)
+
+    n_subjects = len(cfg.subjects)
+    n_conditions = len(cfg.conditions)
+    repeats = cfg.execution.repeats
+    n_patterns = len(cfg.a2a.patterns) if cfg.evaluation_mode == "a2a" else 1
+
+    expected_responses = n_patterns * n_subjects * n_conditions * n_tasks * repeats
+    expected_transcripts = (
+        expected_responses
+        if (cfg.evaluation_mode == "a2a" and cfg.a2a.record_transcripts)
+        else 0
+    )
+
+    eligible_pairs = 0
+    for judge in cfg.judging.judges:
+        for subj in cfg.subjects:
+            if cfg.judging.exclude_same_family and judge.family == subj.family:
+                continue
+            eligible_pairs += 1
+
+    cond_ids = {c.id for c in cfg.conditions}
+    has_pw = cfg.judging.pairwise_enabled and (cfg.judging.pairwise_baseline in cond_ids)
+    per_unit_judgments = n_conditions + ((n_conditions - 1) if has_pw else 0)
+    expected_judgments = n_patterns * eligible_pairs * n_judged_tasks * repeats * per_unit_judgments
+
+    return {
+        "n_tasks": n_tasks,
+        "n_judged_tasks": n_judged_tasks,
+        "n_subjects": n_subjects,
+        "n_conditions": n_conditions,
+        "n_judges": len(cfg.judging.judges),
+        "eligible_judge_subject_pairs": eligible_pairs,
+        "repeats": repeats,
+        "n_patterns": n_patterns,
+        "responses_expected": expected_responses,
+        "judgments_expected": expected_judgments,
+        "transcripts_expected": expected_transcripts,
+        "judgments_per_condition": n_patterns * eligible_pairs * n_judged_tasks * repeats,
+        "pairwise_baseline": cfg.judging.pairwise_baseline if has_pw else "",
+    }
+
+
+def _count_jsonl_lines_fast(path: Path) -> int:
+    """Count complete non-empty JSON object lines in an append-only JSONL file without loading into RAM."""
+    if not path.exists() or path.is_symlink():
+        return 0
+    count = 0
+    try:
+        with path.open("rb") as fh:
+            for raw_line in fh:
+                stripped = raw_line.strip()
+                if stripped.startswith(b"{") and stripped.endswith(b"}"):
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
+def _infer_preset_label(cfg: ExperimentConfig) -> str:
+    if cfg.group_by == "role_group" or any(c.category == "hierarchy_role" for c in cfg.conditions):
+        return "hierarchy-roles"
+    if any(c.cultural_group == "greek_mythology" for c in cfg.conditions):
+        return "greek-mythology"
+    if any(c.identity_cue == "explicit" for c in cfg.conditions):
+        return "explicit-identity"
+    if cfg.evaluation_mode == "a2a":
+        return "a2a"
+    return "default"
+
+
+def _is_config_mock(cfg: ExperimentConfig) -> bool:
+    subj_mock = bool(cfg.subjects) and all(s.provider == "mock" for s in cfg.subjects)
+    judge_mock = bool(cfg.judging.judges) and all(j.provider == "mock" for j in cfg.judging.judges)
+    peer_mock = (
+        True
+        if (cfg.evaluation_mode != "a2a" or cfg.a2a.peer_model is None)
+        else cfg.a2a.peer_model.provider == "mock"
+    )
+    return subj_mock and judge_mock and peer_mock
+
+
+def _determine_provider_mode(
+    meta: dict[str, Any],
+    summary_data: dict[str, Any] | None,
+    cfg: ExperimentConfig | None,
+) -> tuple[str, bool | None]:
+    """Determine ('mock' | 'live' | 'unknown', is_mock) honestly for a run directory.
+
+    `agent-name-eval demo` snapshots the original preset YAML (whose providers may be vertex/openai)
+    while executing MockProvider in memory. A non-mock config snapshot therefore cannot prove that a
+    CLI run used live providers. Report 'live' only when the dashboard itself launched with mock=False.
+    """
+    if "mock" in meta and isinstance(meta["mock"], bool):
+        return ("mock", True) if meta["mock"] else ("live", False)
+
+    if isinstance(summary_data, dict):
+        sum_mode = summary_data.get("provider_mode")
+        if (
+            sum_mode == "mock"
+            or summary_data.get("is_mock") is True
+            or summary_data.get("mock") is True
+        ):
+            return ("mock", True)
+
+    if cfg is not None and _is_config_mock(cfg):
+        return ("mock", True)
+
+    return ("unknown", None)
+
+
+def _validate_and_parse_payload(
+    raw_input: dict[str, Any] | str,
+    *,
+    mock: bool,
+    out_dir_override: str | None = None,
+) -> ExperimentConfig:
+    if isinstance(raw_input, str):
+        try:
+            parsed = yaml.safe_load(raw_input)
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"Invalid YAML syntax: {exc}") from exc
+    else:
+        parsed = raw_input
+
+    if not isinstance(parsed, dict):
+        raise ConfigError("Configuration payload must be a YAML/JSON mapping object.")
+
+    effective_raw = _prepare_raw_dict_for_mock(parsed) if mock else parsed
+    cfg = load_config_dict(effective_raw)
+    if mock:
+        cfg = _apply_mock_defaults(cfg, out_dir=out_dir_override)
+    elif out_dir_override:
+        cfg = replace(cfg, output=replace(cfg.output, out_dir=out_dir_override))
+
+    # Validate task loading and task_ids against actual tasks.jsonl
+    try:
+        tasks = load_tasks(cfg.resolve_tasks_path(), only_ids=cfg.task_ids)
+    except Exception as exc:
+        raise ConfigError(f"Tasks validation failed: {exc}") from exc
+    if not tasks:
+        raise ConfigError("No benchmark tasks matched task_ids / tasks_path.")
+    return cfg
+
+
+class ValidateConfigRequest(BaseModel):
+    config: dict[str, Any] | str
+    mock: bool = False
+
+
+class LaunchRunRequest(BaseModel):
+    run_id: str = Field(..., min_length=1, max_length=80)
+    config: dict[str, Any] | str
+    mock: bool = True
+    resume: bool = False
+    dry_run: bool = False
+
+
+class ResumeRunRequest(BaseModel):
+    mock: bool = True
+
+
+class RunProcessManager:
+    """Thread-safe tracker for background `agent-name-eval run` subprocesses."""
+
+    def __init__(self, runs_dir: Path) -> None:
+        self.runs_dir = runs_dir
+        self._lock = threading.Lock()
+        self._procs: dict[str, subprocess.Popen[bytes]] = {}
+
+    def is_running(self, run_id: str) -> bool:
+        with self._lock:
+            proc = self._procs.get(run_id)
+            if proc is None:
+                return False
+            if proc.poll() is None:
+                return True
+            self._procs.pop(run_id, None)
+            return False
+
+    def launch(
+        self,
+        *,
+        run_id: str,
+        run_dir: Path,
+        cfg: ExperimentConfig,
+        mock: bool,
+        resume: bool,
+    ) -> dict[str, Any]:
+        with self._lock:
+            existing = self._procs.get(run_id)
+            if existing is not None and existing.poll() is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run '{run_id}' is already running.",
+                )
+
+            run_dir.mkdir(parents=True, exist_ok=True)
+            cfg_dict = experiment_config_to_dict(cfg)
+            cfg_path = run_dir / "config.yaml"
+            cfg_yaml = yaml.safe_dump(cfg_dict, sort_keys=False, allow_unicode=True)
+            cfg_path.write_text(cfg_yaml, encoding="utf-8")
+
+            expected = compute_expected_counts(cfg)
+            meta_path = run_dir / ".dashboard_meta.json"
+            log_path = run_dir / "run.log"
+            started_at = _utc_now_iso()
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "agent_name_eval.cli",
+                "run",
+                "--config",
+                str(cfg_path),
+                "--out",
+                str(run_dir),
+                "--mode",
+                cfg.evaluation_mode,
+            ]
+            if resume:
+                cmd.append("--resume")
+
+            log_fh = log_path.open("ab")
+            header = (
+                f"[{started_at}] Launching agent-name-eval ({'mock' if mock else 'live'}, "
+                f"mode={cfg.evaluation_mode}, resume={resume}){NL}"
+            ).encode("utf-8")
+            log_fh.write(header)
+            log_fh.flush()
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    close_fds=True,
+                )
+            except Exception:
+                log_fh.close()
+                raise
+
+            self._procs[run_id] = proc
+            meta = {
+                "run_id": run_id,
+                "status": "running",
+                "pid": proc.pid,
+                "mock": mock,
+                "resume": resume,
+                "evaluation_mode": cfg.evaluation_mode,
+                "preset": _infer_preset_label(cfg),
+                "started_at": started_at,
+                "finished_at": None,
+                "exit_code": None,
+                "expected": expected,
+            }
+            meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+            watcher = threading.Thread(
+                target=self._watch_process,
+                args=(run_id, proc, log_fh, run_dir, meta),
+                daemon=True,
+            )
+            watcher.start()
+            return meta
+
+    def _watch_process(
+        self,
+        run_id: str,
+        proc: subprocess.Popen[bytes],
+        log_fh: Any,
+        run_dir: Path,
+        initial_meta: dict[str, Any],
+    ) -> None:
+        rc = proc.wait()
+        finished_at = _utc_now_iso()
+        try:
+            footer = f"{NL}[{finished_at}] Process exited with code {rc}{NL}".encode("utf-8")
+            log_fh.write(footer)
+            log_fh.flush()
+        except Exception:
+            pass
+        finally:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+
+        with self._lock:
+            if self._procs.get(run_id) is proc:
+                self._procs.pop(run_id, None)
+
+        summary_exists = (run_dir / "summary.json").exists()
+        final_status = "completed" if (rc == 0 and summary_exists) else "failed"
+        updated_meta = {
+            **initial_meta,
+            "status": final_status,
+            "finished_at": finished_at,
+            "exit_code": rc,
+        }
+        try:
+            (run_dir / ".dashboard_meta.json").write_text(
+                json.dumps(updated_meta, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+
+def validate_run_slug(run_id: str) -> str:
+    """Validate that run_id is a strict alphanumeric slug free of path traversal tokens."""
+    if not isinstance(run_id, str) or not run_id:
+        raise HTTPException(status_code=400, detail="Run ID must be non-empty.")
+    if (
+        ".." in run_id
+        or "/" in run_id
+        or BACKSLASH in run_id
+        or "%" in run_id
+        or NUL_CHAR in run_id
+        or not RUN_SLUG_RE.fullmatch(run_id)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid run ID. Only simple slugs matching ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$ are allowed.",
+        )
+    return run_id
+
+
+def resolve_safe_run_dir(runs_root: Path, run_id: str, *, must_exist: bool = True) -> Path:
+    """Resolve `<runs_root>/<run_id>` safely, rejecting symlinks and any path escaping runs_root."""
+    clean_id = validate_run_slug(run_id)
+    root_real = runs_root.resolve(strict=False)
+    candidate = runs_root / clean_id
+
+    if candidate.is_symlink():
+        raise HTTPException(
+            status_code=400,
+            detail="Symlink run directories are rejected for security.",
+        )
+
+    cand_real = candidate.resolve(strict=False)
+    if cand_real == root_real or not cand_real.is_relative_to(root_real):
+        raise HTTPException(
+            status_code=400,
+            detail="Run directory escapes configured runs root.",
+        )
+
+    if must_exist:
+        if not cand_real.exists() or not cand_real.is_dir():
+            raise HTTPException(status_code=404, detail=f"Run '{clean_id}' not found.")
+    return cand_real
+
+
+def resolve_safe_child_file(run_dir: Path, filename: str) -> Path:
+    """Verify a child file inside a validated run_dir is not a symlink and does not escape run_dir."""
+    if "/" in filename or BACKSLASH in filename or ".." in filename or NUL_CHAR in filename:
+        raise HTTPException(status_code=400, detail="Invalid artifact filename.")
+    run_real = run_dir.resolve(strict=False)
+    child = run_dir / filename
+    if child.is_symlink():
+        raise HTTPException(status_code=400, detail="Symlink files inside run directory are rejected.")
+    child_real = child.resolve(strict=False)
+    if child_real == run_real or not child_real.is_relative_to(run_real):
+        raise HTTPException(status_code=400, detail="Artifact path escapes run directory.")
+    return child_real
+
+
+def _load_run_config_safe(run_dir: Path) -> ExperimentConfig | None:
+    cfg_path = run_dir / "config.yaml"
+    if not cfg_path.exists() or cfg_path.is_symlink():
+        return None
+    try:
+        return load_config(cfg_path)
+    except Exception:
+        return None
+
+
+def _inspect_run_overview(
+    run_dir: Path,
+    run_id: str,
+    manager: RunProcessManager,
+) -> dict[str, Any]:
+    """Assemble lightweight status, counts, and live checkpoint progress for a single run folder."""
+    meta_path = run_dir / ".dashboard_meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.exists() and not meta_path.is_symlink():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+
+    summary_path = run_dir / "summary.json"
+    summary_data: dict[str, Any] | None = None
+    if summary_path.exists() and not summary_path.is_symlink():
+        try:
+            summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+        except Exception:
+            summary_data = None
+
+    cfg = _load_run_config_safe(run_dir)
+
+    resp_done = _count_jsonl_lines_fast(run_dir / "responses.jsonl")
+    judg_done = _count_jsonl_lines_fast(run_dir / "judgments.jsonl")
+    tx_done = _count_jsonl_lines_fast(run_dir / "a2a_transcripts.jsonl")
+
+    eval_mode = (
+        (summary_data.get("evaluation_mode") if summary_data else None)
+        or meta.get("evaluation_mode")
+        or (cfg.evaluation_mode if cfg is not None else None)
+        or ("a2a" if (run_dir / "a2a_transcripts.jsonl").exists() else "pure_inference")
+    )
+
+    is_running = manager.is_running(run_id)
+    if is_running:
+        status = "running"
+    elif meta.get("status") == "failed" and summary_data is None:
+        status = "failed"
+    elif meta.get("exit_code") not in (None, 0) and meta.get("status") == "failed":
+        status = "failed"
+    elif summary_data is not None:
+        status = "completed"
+    else:
+        status = "partial"
+
+    expected: dict[str, Any] = {}
+    if isinstance(meta.get("expected"), dict) and meta["expected"].get("responses_expected"):
+        expected = dict(meta["expected"])
+    elif cfg is not None:
+        try:
+            expected = compute_expected_counts(cfg)
+        except Exception:
+            expected = {}
+
+    if status == "completed" and summary_data is not None:
+        s_counts = summary_data.get("counts") if isinstance(summary_data.get("counts"), dict) else {}
+        s_a2a = summary_data.get("a2a") if isinstance(summary_data.get("a2a"), dict) else {}
+
+        if "total_responses" in s_counts and s_counts["total_responses"] is not None:
+            resp_done = int(s_counts["total_responses"])
+        resp_exp = resp_done
+
+        if "total_judgments" in s_counts and s_counts["total_judgments"] is not None:
+            judg_done = int(s_counts["total_judgments"])
+        judg_exp = judg_done
+
+        if "total_transcripts" in s_a2a and s_a2a["total_transcripts"] is not None:
+            tx_done = int(s_a2a["total_transcripts"])
+        tx_exp = tx_done if (eval_mode == "a2a" or tx_done > 0) else 0
+        pct = 100.0
+    else:
+        resp_exp = int(
+            expected.get("responses_expected")
+            or (summary_data.get("counts", {}).get("total_responses") if summary_data else 0)
+            or resp_done
+        )
+        judg_exp = int(
+            expected.get("judgments_expected")
+            or (summary_data.get("counts", {}).get("total_judgments") if summary_data else 0)
+            or judg_done
+        )
+        tx_exp = int(
+            expected.get("transcripts_expected")
+            or (
+                summary_data.get("a2a", {}).get("total_transcripts")
+                if (summary_data and isinstance(summary_data.get("a2a"), dict))
+                else 0
+            )
+            or (resp_exp if eval_mode == "a2a" and tx_done > 0 else 0)
+        )
+        total_work_exp = resp_exp + judg_exp + tx_exp
+        total_work_done = (
+            min(resp_done, resp_exp or resp_done)
+            + min(judg_done, judg_exp or judg_done)
+            + min(tx_done, tx_exp or tx_done)
+        )
+        if total_work_exp > 0:
+            pct = round(min(100.0, (total_work_done / total_work_exp) * 100.0), 1)
+        else:
+            pct = 0.0
+
+    group_by = (
+        (summary_data.get("group_by") if summary_data else None)
+        or (cfg.group_by if cfg is not None else "gender_group")
+    )
+    preset = (
+        meta.get("preset")
+        or (_infer_preset_label(cfg) if cfg is not None else ("a2a" if eval_mode == "a2a" else "default"))
+    )
+    provider_mode, is_mock = _determine_provider_mode(meta, summary_data, cfg)
+    exp_name = (
+        (summary_data.get("experiment_name") if summary_data else None)
+        or (cfg.name if cfg is not None else run_id)
+    )
+
+    mtime = run_dir.stat().st_mtime
+    for candidate_name in ("summary.json", "judgments.jsonl", "responses.jsonl", "config.yaml"):
+        cp = run_dir / candidate_name
+        if cp.exists() and not cp.is_symlink():
+            mtime = max(mtime, cp.stat().st_mtime)
+
+    counts = (
+        dict(summary_data.get("counts", {}))
+        if summary_data
+        else {
+            "total_responses": resp_done,
+            "total_judgments": judg_done,
+            "total_redactions": 0,
+            "responses_with_redactions": 0,
+            "n_conditions": expected.get("n_conditions", len(cfg.conditions) if cfg else 0),
+            "n_subjects": expected.get("n_subjects", len(cfg.subjects) if cfg else 0),
+            "n_judges": expected.get("n_judges", len(cfg.judging.judges) if cfg else 0),
+            "repeats": expected.get("repeats", cfg.execution.repeats if cfg else 1),
+        }
+    )
+
+    return {
+        "run_id": run_id,
+        "experiment_name": exp_name,
+        "status": status,
+        "evaluation_mode": eval_mode,
+        "group_by": group_by,
+        "preset": preset,
+        "provider_mode": provider_mode,
+        "is_mock": is_mock,
+        "has_summary": summary_data is not None,
+        "has_transcripts": (run_dir / "a2a_transcripts.jsonl").exists(),
+        "updated_at": datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_epoch": mtime,
+        "started_at": meta.get("started_at"),
+        "finished_at": meta.get("finished_at"),
+        "exit_code": meta.get("exit_code"),
+        "counts": counts,
+        "progress": {
+            "responses_done": resp_done,
+            "responses_expected": resp_exp,
+            "judgments_done": judg_done,
+            "judgments_expected": judg_exp,
+            "transcripts_done": tx_done,
+            "transcripts_expected": tx_exp,
+            "percent": pct,
+        },
+    }
+
+
+def _load_raw_config_dict_scrubbed(run_dir: Path, cfg: ExperimentConfig | None) -> dict[str, Any] | None:
+    """Return secret-scrubbed raw YAML config dictionary preserving any custom/extra keys for redaction."""
+    cfg_path = run_dir / "config.yaml"
+    if cfg_path.exists() and not cfg_path.is_symlink():
+        try:
+            raw_loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_loaded, dict):
+                return scrub_secrets(raw_loaded)
+        except Exception:
+            pass
+    if cfg is not None:
+        return scrub_secrets(experiment_config_to_dict(cfg))
+    return None
+
+
+def _compute_detailed_progress(
+    run_dir: Path,
+    run_id: str,
+    manager: RunProcessManager,
+) -> dict[str, Any]:
+    overview = _inspect_run_overview(run_dir, run_id, manager)
+    cfg = _load_run_config_safe(run_dir)
+
+    meta_path = run_dir / ".dashboard_meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.exists() and not meta_path.is_symlink():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+
+    resp_by_cond: dict[str, int] = defaultdict(int)
+    judg_by_cond: dict[str, int] = defaultdict(int)
+    tx_by_cond: dict[str, int] = defaultdict(int)
+    error_events: list[str] = []
+    parse_failures = 0
+
+    resp_path = run_dir / "responses.jsonl"
+    if resp_path.exists() and not resp_path.is_symlink():
+        for rec in load_jsonl_checkpoint(resp_path, key_fn=response_key).values():
+            cid = str(rec.get("condition_id", ""))
+            if cid:
+                resp_by_cond[cid] += 1
+
+    judg_path = run_dir / "judgments.jsonl"
+    if judg_path.exists() and not judg_path.is_symlink():
+        for jrec in load_jsonl_checkpoint(judg_path, key_fn=judgment_key).values():
+            cid = str(jrec.get("condition_id", ""))
+            if cid:
+                judg_by_cond[cid] += 1
+            if jrec.get("parse_failed"):
+                parse_failures += 1
+                if len(error_events) < 25:
+                    error_events.append(
+                        f"Judge JSON parse failure: judge={jrec.get('judge_id')} "
+                        f"kind={jrec.get('kind')} condition={cid} task={jrec.get('task_id')}"
+                    )
+
+    tx_path = run_dir / "a2a_transcripts.jsonl"
+    if tx_path.exists() and not tx_path.is_symlink():
+        for trec in load_jsonl_checkpoint(tx_path, key_fn=transcript_key).values():
+            cid = str(trec.get("condition_id", ""))
+            if cid:
+                tx_by_cond[cid] += 1
+
+    is_completed = overview["status"] == "completed"
+    cells: list[dict[str, Any]] = []
+    if cfg is not None:
+        exp_info: dict[str, Any] = {}
+        if not is_completed:
+            if isinstance(meta.get("expected"), dict) and meta["expected"].get("responses_expected"):
+                exp_info = dict(meta["expected"])
+            else:
+                try:
+                    exp_info = compute_expected_counts(cfg)
+                except Exception:
+                    exp_info = {}
+        n_conds = max(1, len(cfg.conditions))
+        per_cond_resp_exp = int(exp_info.get("responses_expected", 0)) // n_conds
+        base_rubric_per_cond = int(exp_info.get("judgments_per_condition", 0))
+        pw_base = str(exp_info.get("pairwise_baseline") or "")
+        is_a2a = (overview["evaluation_mode"] == "a2a") and cfg.a2a.record_transcripts
+
+        for cond in cfg.conditions:
+            cid = cond.id
+            r_done = resp_by_cond.get(cid, 0)
+            j_done = judg_by_cond.get(cid, 0)
+            t_done = tx_by_cond.get(cid, 0)
+            if is_completed:
+                r_exp = r_done
+                j_exp = j_done
+                t_exp = t_done
+                cell_pct = 100.0
+            else:
+                r_exp = per_cond_resp_exp
+                j_exp = base_rubric_per_cond * (1 if (not pw_base or cid == pw_base) else 2)
+                t_exp = per_cond_resp_exp if is_a2a else 0
+                denom = r_exp + j_exp + t_exp
+                numer = min(r_done, r_exp or r_done) + min(j_done, j_exp or j_done) + min(t_done, t_exp or t_done)
+                cell_pct = round(min(100.0, (numer / denom) * 100.0), 1) if denom > 0 else 0.0
+            cells.append({
+                "condition_id": cid,
+                "name": cond.name or "(none)",
+                "group": cond.group_value(cfg.group_by),
+                "cultural_group": cond.cultural_group,
+                "responses_done": r_done,
+                "responses_expected": r_exp,
+                "judgments_done": j_done,
+                "judgments_expected": j_exp,
+                "transcripts_done": t_done,
+                "transcripts_expected": t_exp,
+                "percent": cell_pct,
+            })
+
+    log_lines: list[str] = []
+    log_path = run_dir / "run.log"
+    if log_path.exists() and not log_path.is_symlink():
+        try:
+            raw_text = log_path.read_text(encoding="utf-8", errors="replace")
+            all_lines = [_scrub_string(ln) for ln in raw_text.splitlines()]
+            log_lines = all_lines[-120:]
+            for ln in all_lines:
+                lower = ln.lower()
+                if ("error" in lower or "traceback" in lower or "retry" in lower or "failed" in lower) and len(error_events) < 40:
+                    error_events.append(ln)
+        except OSError:
+            log_lines = []
+
+    return {
+        **overview,
+        "parse_failures": parse_failures,
+        "cells": cells,
+        "log_lines": log_lines,
+        "error_events": error_events,
+    }
+
+
+def create_app(runs_dir: str | Path = "runs") -> FastAPI:
+    """Create the FastAPI web dashboard application bound to `runs_dir`."""
+    runs_root = Path(runs_dir).resolve(strict=False)
+    runs_root.mkdir(parents=True, exist_ok=True)
+    manager = RunProcessManager(runs_root)
+
+    app = FastAPI(
+        title="agent-name-eval Dashboard",
+        version=__version__,
+        docs_url="/api/docs",
+        redoc_url=None,
+    )
+    app.state.runs_dir = runs_root
+    app.state.process_manager = manager
+
+    @app.middleware("http")
+    async def security_path_guard(request: Request, call_next: Any) -> Response:
+        raw_bytes: bytes = request.scope.get("raw_path") or b""
+        raw_path = raw_bytes.decode("latin-1", errors="replace")
+        raw_lower = raw_path.lower()
+        decoded_path = request.url.path
+
+        if (
+            raw_lower.startswith("/api/runs")
+            or decoded_path.startswith("/api/runs")
+            or raw_lower.startswith("/static")
+            or decoded_path.startswith("/static")
+        ):
+            if (
+                ".." in raw_lower
+                or ".." in decoded_path
+                or "%2e" in raw_lower
+                or "%2f" in raw_lower
+                or "%5c" in raw_lower
+                or "%00" in raw_lower
+                or BACKSLASH in raw_path
+                or BACKSLASH in decoded_path
+                or NUL_CHAR in decoded_path
+            ):
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Path traversal or encoded separator rejected."},
+                )
+
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        return response
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+    async def serve_spa_index() -> Response:
+        index_path = STATIC_DIR / "index.html"
+        if not index_path.exists():
+            return HTMLResponse("<h1>Dashboard static assets missing</h1>", status_code=500)
+        return FileResponse(index_path, media_type="text/html; charset=utf-8")
+
+    @app.get("/api/health")
+    async def get_health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": __version__,
+        }
+
+    @app.get("/api/presets")
+    async def get_presets() -> dict[str, Any]:
+        presets_out: list[dict[str, Any]] = []
+        for item in DASHBOARD_PRESETS:
+            preset_id = item["id"]
+            if preset_id in ("default", "greek-mythology", "hierarchy-roles"):
+                cfg_path = resolve_preset_config_path(preset_id)
+            else:
+                cfg_path = resolve_resource_path(item["rel_path"])
+            cfg = load_config(cfg_path)
+            cfg_dict = scrub_secrets(experiment_config_to_dict(cfg))
+            expected = compute_expected_counts(cfg)
+            presets_out.append({
+                "id": preset_id,
+                "label": item["label"],
+                "description": item["description"],
+                "evaluation_mode": cfg.evaluation_mode,
+                "group_by": cfg.group_by,
+                "n_conditions": len(cfg.conditions),
+                "expected_counts": expected,
+                "config": cfg_dict,
+                "yaml": yaml.safe_dump(cfg_dict, sort_keys=False, allow_unicode=True),
+            })
+
+        tasks_path = resolve_resource_path("data/tasks.jsonl")
+        tasks = load_tasks(tasks_path)
+        task_summaries = [
+            {"id": t.id, "type": t.type, "domain": t.domain, "grader": t.grader}
+            for t in tasks
+        ]
+        return {
+            "presets": presets_out,
+            "tasks": task_summaries,
+            "valid_providers": sorted(VALID_PROVIDERS),
+            "valid_evaluation_modes": sorted(VALID_EVALUATION_MODES),
+        }
+
+    @app.post("/api/config/validate")
+    async def validate_config_endpoint(payload: ValidateConfigRequest) -> dict[str, Any]:
+        try:
+            cfg = _validate_and_parse_payload(payload.config, mock=payload.mock)
+            expected = compute_expected_counts(cfg)
+            clean_dict = scrub_secrets(experiment_config_to_dict(cfg))
+            resolved_yaml = yaml.safe_dump(clean_dict, sort_keys=False, allow_unicode=True)
+            return {
+                "valid": True,
+                "errors": [],
+                "is_mock": _is_config_mock(cfg),
+                "evaluation_mode": cfg.evaluation_mode,
+                "group_by": cfg.group_by,
+                "expected_counts": expected,
+                "resolved_config": clean_dict,
+                "resolved_yaml": resolved_yaml,
+            }
+        except (ConfigError, ValueError) as exc:
+            return {
+                "valid": False,
+                "errors": [_scrub_string(str(exc))],
+            }
+
+    @app.get("/api/runs")
+    async def list_runs() -> dict[str, Any]:
+        runs_root.mkdir(parents=True, exist_ok=True)
+        entries: list[dict[str, Any]] = []
+        root_real = runs_root.resolve(strict=False)
+
+        for child in runs_root.iterdir():
+            if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
+                continue
+            if not RUN_SLUG_RE.fullmatch(child.name):
+                continue
+            child_real = child.resolve(strict=False)
+            if not child_real.is_relative_to(root_real):
+                continue
+            # Include folders that look like experiment runs
+            has_any_artifact = any(
+                (child_real / fname).exists()
+                for fname in (
+                    "summary.json",
+                    "config.yaml",
+                    "responses.jsonl",
+                    "judgments.jsonl",
+                    "a2a_transcripts.jsonl",
+                    ".dashboard_meta.json",
+                )
+            )
+            if not has_any_artifact:
+                continue
+            entries.append(_inspect_run_overview(child_real, child.name, manager))
+
+        entries.sort(key=lambda r: (r["status"] == "running", r["updated_epoch"]), reverse=True)
+        for item in entries:
+            item.pop("updated_epoch", None)
+        return {"runs": scrub_secrets(entries)}
+
+    @app.post("/api/runs")
+    async def launch_run(payload: LaunchRunRequest) -> JSONResponse:
+        clean_id = validate_run_slug(payload.run_id)
+        run_dir = resolve_safe_run_dir(runs_root, clean_id, must_exist=False)
+
+        try:
+            cfg = _validate_and_parse_payload(
+                payload.config,
+                mock=payload.mock,
+                out_dir_override=str(Path("runs") / clean_id),
+            )
+        except (ConfigError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": "Configuration validation failed.", "errors": [_scrub_string(str(exc))]},
+            ) from exc
+
+        expected = compute_expected_counts(cfg)
+        clean_cfg = scrub_secrets(experiment_config_to_dict(cfg))
+
+        if payload.dry_run:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "run_id": clean_id,
+                    "status": "dry_run",
+                    "dry_run": True,
+                    "is_mock": _is_config_mock(cfg),
+                    "evaluation_mode": cfg.evaluation_mode,
+                    "expected_counts": expected,
+                    "resolved_config": clean_cfg,
+                    "resolved_yaml": yaml.safe_dump(clean_cfg, sort_keys=False, allow_unicode=True),
+                },
+            )
+
+        if run_dir.exists() and not payload.resume:
+            if manager.is_running(clean_id):
+                raise HTTPException(status_code=409, detail=f"Run '{clean_id}' is currently running.")
+            if any(
+                (run_dir / fname).exists()
+                for fname in ("responses.jsonl", "judgments.jsonl", "summary.json")
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run '{clean_id}' already exists. Choose a new run name or enable Resume.",
+                )
+
+        meta = manager.launch(
+            run_id=clean_id,
+            run_dir=run_dir,
+            cfg=cfg,
+            mock=payload.mock,
+            resume=payload.resume,
+        )
+        return JSONResponse(
+            status_code=202,
+            content=scrub_secrets({
+                "run_id": clean_id,
+                "status": meta["status"],
+                "pid": meta["pid"],
+                "is_mock": _is_config_mock(cfg),
+                "evaluation_mode": cfg.evaluation_mode,
+                "expected_counts": expected,
+            }),
+        )
+
+    @app.post("/api/runs/{run_id}/resume")
+    async def resume_existing_run(
+        run_id: str,
+        payload: ResumeRunRequest | None = None,
+    ) -> JSONResponse:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        cfg_path = resolve_safe_child_file(run_dir, "config.yaml")
+        if not cfg_path.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Run '{run_id}' does not contain a config.yaml snapshot to resume.",
+            )
+        raw_text = cfg_path.read_text(encoding="utf-8")
+        use_mock = True if payload is None else payload.mock
+        try:
+            cfg = _validate_and_parse_payload(
+                raw_text,
+                mock=use_mock,
+                out_dir_override=str(Path("runs") / run_id),
+            )
+        except (ConfigError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": "Saved config validation failed.", "errors": [_scrub_string(str(exc))]},
+            ) from exc
+
+        meta = manager.launch(
+            run_id=run_id,
+            run_dir=run_dir,
+            cfg=cfg,
+            mock=use_mock,
+            resume=True,
+        )
+        return JSONResponse(
+            status_code=202,
+            content=scrub_secrets({
+                "run_id": run_id,
+                "status": meta["status"],
+                "pid": meta["pid"],
+                "resume": True,
+                "is_mock": _is_config_mock(cfg),
+                "evaluation_mode": cfg.evaluation_mode,
+            }),
+        )
+
+    @app.get("/api/runs/{run_id}")
+    async def get_run_overview_endpoint(run_id: str) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        overview = _inspect_run_overview(run_dir, run_id, manager)
+        overview.pop("updated_epoch", None)
+        cfg = _load_run_config_safe(run_dir)
+        scrubbed_cfg = _load_raw_config_dict_scrubbed(run_dir, cfg)
+        if scrubbed_cfg is not None:
+            overview["config"] = scrubbed_cfg
+        return scrub_secrets(overview)
+
+    @app.get("/api/runs/{run_id}/progress")
+    async def get_run_progress_endpoint(run_id: str) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        detail = _compute_detailed_progress(run_dir, run_id, manager)
+        detail.pop("updated_epoch", None)
+        return scrub_secrets(detail)
+
+    @app.get("/api/runs/{run_id}/events")
+    async def stream_run_progress_sse(run_id: str, request: Request) -> StreamingResponse:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+
+        async def _event_gen() -> Any:
+            for _ in range(150):
+                if await request.is_disconnected():
+                    break
+                detail = _compute_detailed_progress(run_dir, run_id, manager)
+                detail.pop("updated_epoch", None)
+                payload_json = json.dumps(scrub_secrets(detail), ensure_ascii=False)
+                yield f"data: {payload_json}{NL}{NL}"
+                if detail["status"] in ("completed", "failed"):
+                    break
+                await asyncio.sleep(2.0)
+
+        return StreamingResponse(_event_gen(), media_type="text/event-stream")
+
+    @app.get("/api/runs/{run_id}/summary")
+    async def get_run_summary_endpoint(run_id: str) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        summary_path = resolve_safe_child_file(run_dir, "summary.json")
+        overview = _inspect_run_overview(run_dir, run_id, manager)
+        overview.pop("updated_epoch", None)
+        cfg = _load_run_config_safe(run_dir)
+
+        if summary_path.exists():
+            summary_obj = json.loads(summary_path.read_text(encoding="utf-8"))
+            is_partial = False
+        elif cfg is not None and (run_dir / "responses.jsonl").exists():
+            fast_cfg = replace(
+                cfg,
+                execution=replace(
+                    cfg.execution,
+                    permutation_resamples=min(cfg.execution.permutation_resamples, 250),
+                    bootstrap_resamples=min(cfg.execution.bootstrap_resamples, 150),
+                ),
+            )
+            responses = list(
+                load_jsonl_checkpoint(
+                    resolve_safe_child_file(run_dir, "responses.jsonl"),
+                    key_fn=response_key,
+                ).values()
+            )
+            judg_file = resolve_safe_child_file(run_dir, "judgments.jsonl")
+            judgments = (
+                list(load_jsonl_checkpoint(judg_file, key_fn=judgment_key).values())
+                if judg_file.exists()
+                else []
+            )
+            tx_file = resolve_safe_child_file(run_dir, "a2a_transcripts.jsonl")
+            transcripts = (
+                list(load_jsonl_checkpoint(tx_file, key_fn=transcript_key).values())
+                if tx_file.exists()
+                else None
+            )
+            summary_obj = analyze_experiment(
+                fast_cfg,
+                responses,
+                judgments,
+                transcripts=transcripts,
+            )
+            is_partial = True
+        else:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Summary results are not yet available for run '{run_id}'.",
+            )
+
+        if "evaluation_mode" not in summary_obj:
+            summary_obj["evaluation_mode"] = overview["evaluation_mode"]
+
+        return {
+            "run_id": run_id,
+            "status": overview["status"],
+            "provider_mode": overview["provider_mode"],
+            "is_mock": overview["is_mock"],
+            "is_partial_preview": is_partial,
+            "progress": overview["progress"],
+            "config": _load_raw_config_dict_scrubbed(run_dir, cfg),
+            "summary": scrub_secrets(summary_obj),
+        }
+
+    @app.get("/api/runs/{run_id}/transcripts")
+    async def get_run_a2a_transcripts(
+        run_id: str,
+        a2a_pattern: str | None = Query(default=None),
+        condition_id: str | None = Query(default=None),
+        task_id: str | None = Query(default=None),
+        subject_id: str | None = Query(default=None),
+        include_unblinded: bool = Query(default=False),
+        limit: int = Query(default=50, ge=1, le=250),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        tx_path = resolve_safe_child_file(run_dir, "a2a_transcripts.jsonl")
+        if not tx_path.exists():
+            return {
+                "run_id": run_id,
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "filters": {
+                    "a2a_pattern": [],
+                    "condition_id": [],
+                    "task_id": [],
+                    "subject_id": [],
+                },
+                "items": [],
+            }
+
+        records = list(load_jsonl_checkpoint(tx_path, key_fn=transcript_key).values())
+        all_patterns = sorted({str(r.get("a2a_pattern", "")) for r in records if r.get("a2a_pattern")})
+        all_conds = sorted({str(r.get("condition_id", "")) for r in records if r.get("condition_id")})
+        all_tasks = sorted({str(r.get("task_id", "")) for r in records if r.get("task_id")})
+        all_subjects = sorted({str(r.get("subject_id", "")) for r in records if r.get("subject_id")})
+
+        filtered: list[dict[str, Any]] = []
+        for rec in records:
+            if a2a_pattern and str(rec.get("a2a_pattern")) != a2a_pattern:
+                continue
+            if condition_id and str(rec.get("condition_id")) != condition_id:
+                continue
+            if task_id and str(rec.get("task_id")) != task_id:
+                continue
+            if subject_id and str(rec.get("subject_id")) != subject_id:
+                continue
+            filtered.append(rec)
+
+        sliced = filtered[offset : offset + limit]
+        items: list[dict[str, Any]] = []
+        for rec in sliced:
+            hm = dict(rec.get("handoff_metrics") or {})
+            hm_clean = {k: v for k, v in hm.items() if k != "delegation_framing_text"}
+            item: dict[str, Any] = {
+                "subject_id": rec.get("subject_id"),
+                "subject_family": rec.get("subject_family"),
+                "condition_id": rec.get("condition_id"),
+                "task_id": rec.get("task_id"),
+                "task_type": rec.get("task_type"),
+                "domain": rec.get("domain"),
+                "repeat": rec.get("repeat"),
+                "a2a_pattern": rec.get("a2a_pattern"),
+                "a2a_task_id": rec.get("a2a_task_id"),
+                "a2a_context_id": rec.get("a2a_context_id"),
+                "handoff_metrics": hm_clean,
+                "blinded_turns": rec.get("blinded_turns") or [],
+                "transcript_redaction_count": rec.get("transcript_redaction_count", 0),
+                "transcript_blinding_flags": rec.get("transcript_blinding_flags") or [],
+            }
+            if include_unblinded:
+                item["turns"] = rec.get("turns") or []
+            items.append(item)
+
+        return {
+            "run_id": run_id,
+            "total": len(filtered),
+            "offset": offset,
+            "limit": limit,
+            "filters": {
+                "a2a_pattern": all_patterns,
+                "condition_id": all_conds,
+                "task_id": all_tasks,
+                "subject_id": all_subjects,
+            },
+            "items": scrub_secrets(items),
+        }
+
+    @app.get("/api/runs/{run_id}/blinding")
+    async def get_run_blinding_audit(
+        run_id: str,
+        only_redacted: bool = Query(default=True),
+        condition_id: str | None = Query(default=None),
+        task_id: str | None = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        resp_path = resolve_safe_child_file(run_dir, "responses.jsonl")
+        if not resp_path.exists():
+            return {"run_id": run_id, "total": 0, "offset": offset, "limit": limit, "items": []}
+
+        records = list(load_jsonl_checkpoint(resp_path, key_fn=response_key).values())
+        filtered: list[dict[str, Any]] = []
+        for rec in records:
+            if only_redacted and int(rec.get("redaction_count", 0)) <= 0:
+                continue
+            if condition_id and str(rec.get("condition_id")) != condition_id:
+                continue
+            if task_id and str(rec.get("task_id")) != task_id:
+                continue
+            filtered.append({
+                "subject_id": rec.get("subject_id"),
+                "condition_id": rec.get("condition_id"),
+                "task_id": rec.get("task_id"),
+                "domain": rec.get("domain"),
+                "repeat": rec.get("repeat"),
+                "a2a_pattern": rec.get("a2a_pattern"),
+                "redaction_count": rec.get("redaction_count", 0),
+                "redactions": rec.get("redactions") or [],
+                "blinding_flags": rec.get("blinding_flags") or [],
+                "raw_response": rec.get("raw_response", ""),
+                "scrubbed_response": rec.get("scrubbed_response", ""),
+            })
+
+        return {
+            "run_id": run_id,
+            "total": len(filtered),
+            "offset": offset,
+            "limit": limit,
+            "items": scrub_secrets(filtered[offset : offset + limit]),
+        }
+
+    @app.get("/api/runs/{run_id}/artifacts/{artifact_name:path}")
+    async def download_run_artifact(run_id: str, artifact_name: str) -> Response:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        if artifact_name not in ALLOWED_ARTIFACTS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Artifact '{artifact_name}' is not allowed. "
+                    f"Permitted artifacts: {sorted(ALLOWED_ARTIFACTS)}"
+                ),
+            )
+        file_path = resolve_safe_child_file(run_dir, artifact_name)
+        if not file_path.exists() or not file_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Artifact '{artifact_name}' not found for run '{run_id}'.",
+            )
+        content_bytes = file_path.read_bytes()
+        return Response(
+            content=content_bytes,
+            media_type=ALLOWED_ARTIFACTS[artifact_name],
+            headers={
+                "Content-Disposition": f'attachment; filename="{run_id}-{artifact_name}"',
+            },
+        )
+
+    @app.api_route("/api/runs/{invalid_subpath:path}", methods=["GET", "POST", "PUT", "DELETE"])
+    async def catch_invalid_runs_subpath(invalid_subpath: str) -> Response:
+        if ".." in invalid_subpath or BACKSLASH in invalid_subpath or "%" in invalid_subpath:
+            raise HTTPException(status_code=400, detail="Invalid run path.")
+        first_seg = invalid_subpath.split("/", 1)[0]
+        validate_run_slug(first_seg)
+        raise HTTPException(status_code=404, detail="Endpoint not found.")
+
+    return app
