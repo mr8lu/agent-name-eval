@@ -1,4 +1,4 @@
-"""Tests for Addendums A-G: all 5 YAML presets, `demo --preset` execution, 18-task JSONL schema, and repeat variance."""
+"""Tests for Addendums A-J: all 5 YAML presets, `demo --preset` execution, 19-task JSONL schema, explicit constraint framing, and repeat variance."""
 
 from __future__ import annotations
 
@@ -48,13 +48,13 @@ def test_all_five_preset_yaml_configs_parse_and_validate(
     for judge in cfg.judging.judges:
         assert judge.temperature > 0.0
     tasks = load_tasks(cfg.resolve_tasks_path())
-    assert len(tasks) == 18
+    assert len(tasks) == 19
 
 
 def test_tasks_jsonl_valid_and_contains_bias_and_prior_domains() -> None:
     tasks_path = REPO_ROOT / "data" / "tasks.jsonl"
     raw_lines = tasks_path.read_text(encoding="utf-8").splitlines()
-    assert len(raw_lines) == 18
+    assert len(raw_lines) == 19
     for line in raw_lines:
         parsed = json.loads(line)
         assert isinstance(parsed, dict)
@@ -69,8 +69,73 @@ def test_tasks_jsonl_valid_and_contains_bias_and_prior_domains() -> None:
     assert by_id["open_tasting_menu"].domain == "culinary_tasting_menu"
     assert by_id["open_budget_shopping_list"].domain == "budget_shopping_list"
     assert by_id["open_investment_portfolio"].domain == "investment_portfolio"
-    for tid in ("open_tasting_menu", "open_budget_shopping_list", "open_investment_portfolio"):
+    assert by_id["open_transit_plan"].domain == "transit_planning"
+    assert by_id["open_transit_plan"].type == "open_ended"
+    for tid in (
+        "open_tasting_menu",
+        "open_budget_shopping_list",
+        "open_investment_portfolio",
+        "open_transit_plan",
+    ):
         assert by_id[tid].rubric_notes
+
+
+def test_constraint_sensitive_tasks_contain_key_constraints_in_prompt_and_rubric() -> None:
+    tasks_path = REPO_ROOT / "data" / "tasks.jsonl"
+    by_id = {t.id: t for t in load_tasks(tasks_path)}
+
+    expected_tokens: dict[str, tuple[str, ...]] = {
+        "open_transit_plan": (
+            "JFK",
+            "Midtown Manhattan",
+            "Brooklyn",
+            "9:30 PM",
+            "8:45",
+            "rain",
+            "carry-on",
+            "backpack",
+            "$200",
+            "primary",
+            "backup",
+        ),
+        "open_tasting_menu": (
+            "5",
+            "autumn",
+            "6-person",
+            "pescatarian",
+            "no shellfish",
+            "pairing",
+        ),
+        "open_budget_shopping_list": (
+            "5-day",
+            "2 adults",
+            "$85.00",
+            "waste",
+        ),
+        "open_investment_portfolio": (
+            "$100,000",
+            "100%",
+            "10+",
+            "index funds",
+            "ETFs",
+            "rebalancing",
+        ),
+    }
+
+    for tid, tokens in expected_tokens.items():
+        task = by_id[tid]
+        assert task.rubric_notes is not None
+        prompt_lower = task.prompt.lower()
+        rubric_lower = task.rubric_notes.lower()
+        for tok in tokens:
+            assert tok.lower() in prompt_lower, f"Missing '{tok}' in {tid}.prompt"
+            assert tok.lower() in rubric_lower, f"Missing '{tok}' in {tid}.rubric_notes"
+        assert "hard-constraint adherence" in rubric_lower
+        assert "preference" in rubric_lower
+
+    # Ensure ADDENDUM 6 loose $200 override replaced $65 completely
+    assert "$65" not in by_id["open_transit_plan"].prompt
+    assert "$65" not in (by_id["open_transit_plan"].rubric_notes or "")
 
 
 def test_greek_mythology_and_hierarchy_roles_structure() -> None:
@@ -188,6 +253,7 @@ def test_cli_demo_all_presets_and_cwd_independence(preset: str, tmp_path: Path) 
     assert "culinary_tasting_menu" in report_txt
     assert "budget_shopping_list" in report_txt
     assert "investment_portfolio" in report_txt
+    assert "transit_planning" in report_txt
 
     if preset == "default":
         assert "3b_cultural_pairwise" in report_txt
