@@ -25,7 +25,7 @@ FIVE_CULTURAL_GROUPS = (
     "hispanic_latino",
 )
 
-PairingKey = tuple[str, str, int]  # (subject_model_id, task_id, repeat)
+PairingKey = tuple[Any, ...]  # (subject_model_id, task_id, repeat[, a2a_pattern])
 
 
 @dataclass
@@ -307,22 +307,24 @@ def compute_repeat_consistency(
     """
     group_by = config.group_by
 
-    # Organize repeat values per (cid, sid, tid)
-    obj_cells_by_cond: dict[str, dict[tuple[str, str], list[float]]] = defaultdict(
+    # Organize repeat values per (cid, sid, tid[, a2a_pattern])
+    obj_cells_by_cond: dict[str, dict[tuple[str, str, str], list[float]]] = defaultdict(
         lambda: defaultdict(list)
     )
     for cid, pmap in obj_pass_by_cond.items():
-        for (sid, tid, _rep), val in sorted(pmap.items()):
+        for pkey, val in sorted(pmap.items()):
             if val is not None and not math.isnan(val):
-                obj_cells_by_cond[cid][(sid, tid)].append(float(val))
+                pat = str(pkey[3]) if len(pkey) > 3 else ""
+                obj_cells_by_cond[cid][(str(pkey[0]), str(pkey[1]), pat)].append(float(val))
 
-    rub_cells_by_cond: dict[str, dict[tuple[str, str], list[float]]] = defaultdict(
+    rub_cells_by_cond: dict[str, dict[tuple[str, str, str], list[float]]] = defaultdict(
         lambda: defaultdict(list)
     )
     for cid, pmap in rubric_by_cond.items():
-        for (sid, tid, _rep), val in sorted(pmap.items()):
+        for pkey, val in sorted(pmap.items()):
             if val is not None and not math.isnan(val):
-                rub_cells_by_cond[cid][(sid, tid)].append(float(val))
+                pat = str(pkey[3]) if len(pkey) > 3 else ""
+                rub_cells_by_cond[cid][(str(pkey[0]), str(pkey[1]), pat)].append(float(val))
 
     per_cell: list[dict[str, Any]] = []
     by_condition: list[dict[str, Any]] = []
@@ -343,7 +345,7 @@ def compute_repeat_consistency(
         cond_obj_std: list[float] = []
         cond_obj_var: list[float] = []
 
-        for (sid, tid), vals in sorted(obj_cells_by_cond.get(cid, {}).items()):
+        for (sid, tid, pat), vals in sorted(obj_cells_by_cond.get(cid, {}).items()):
             k = len(vals)
             if k == 0:
                 continue
@@ -355,7 +357,7 @@ def compute_repeat_consistency(
             cond_obj_cons.append(maj_cons)
             cond_obj_std.append(p_std)
             cond_obj_var.append(p_var)
-            per_cell.append({
+            cell_rec: dict[str, Any] = {
                 "subject_id": sid,
                 "condition_id": cid,
                 "task_id": tid,
@@ -366,13 +368,16 @@ def compute_repeat_consistency(
                 "variance": _clean_float(p_var),
                 "cv": None,
                 "pass_rate_consistency": _clean_float(maj_cons),
-            })
+            }
+            if pat:
+                cell_rec["a2a_pattern"] = pat
+            per_cell.append(cell_rec)
 
         cond_rub_std: list[float] = []
         cond_rub_var: list[float] = []
         cond_rub_cv: list[float] = []
 
-        for (sid, tid), vals in sorted(rub_cells_by_cond.get(cid, {}).items()):
+        for (sid, tid, pat), vals in sorted(rub_cells_by_cond.get(cid, {}).items()):
             k = len(vals)
             if k == 0:
                 continue
@@ -383,7 +388,7 @@ def compute_repeat_consistency(
             cond_rub_std.append(r_std)
             cond_rub_var.append(r_var)
             cond_rub_cv.append(r_cv)
-            per_cell.append({
+            cell_rec = {
                 "subject_id": sid,
                 "condition_id": cid,
                 "task_id": tid,
@@ -394,7 +399,10 @@ def compute_repeat_consistency(
                 "variance": _clean_float(r_var),
                 "cv": _clean_float(r_cv),
                 "pass_rate_consistency": None,
-            })
+            }
+            if pat:
+                cell_rec["a2a_pattern"] = pat
+            per_cell.append(cell_rec)
 
         group_obj_cons[gval].extend(cond_obj_cons)
         group_obj_std[gval].extend(cond_obj_std)
@@ -676,12 +684,22 @@ def _average_across_conditions(
     return agg
 
 
+def _make_pairing_key(rec: dict[str, Any]) -> PairingKey:
+    sid = str(rec["subject_id"])
+    tid = str(rec["task_id"])
+    rep = int(rec["repeat"])
+    pat = str(rec.get("a2a_pattern") or "")
+    return (sid, tid, rep, pat) if pat else (sid, tid, rep)
+
+
 def analyze_experiment(
     config: ExperimentConfig,
     responses: list[dict[str, Any]],
     judgments: list[dict[str, Any]],
+    *,
+    transcripts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run the full statistical analysis over checkpointed responses and judgments."""
+    """Run the full statistical analysis over checkpointed responses, judgments, and optional A2A transcripts."""
     subj_family_map: dict[str, str] = {s.id: s.family for s in config.subjects}
     exclude_same = config.judging.exclude_same_family
     ref_baseline = config.judging.reference_baseline
@@ -700,10 +718,8 @@ def analyze_experiment(
 
     for rec in responses:
         cid = str(rec["condition_id"])
-        sid = str(rec["subject_id"])
         tid = str(rec["task_id"])
-        rep = int(rec["repeat"])
-        pkey: PairingKey = (sid, tid, rep)
+        pkey: PairingKey = _make_pairing_key(rec)
         task_domain_map[tid] = str(rec.get("domain", "general"))
         task_type_map[tid] = str(rec.get("task_type", "open_ended"))
 
@@ -721,9 +737,9 @@ def analyze_experiment(
 
     all_judge_ids = sorted({j.id for j in config.judging.judges})
     judge_idx_map = {jid: i for i, jid in enumerate(all_judge_ids)}
-    rubric_agreement_units: dict[tuple[str, str, str, int], list[float | None]] = {}
-    rubric_crit_units: dict[tuple[str, str, str, int, str], list[int | None]] = {}
-    pairwise_agreement_units: dict[tuple[str, str, str, int], list[str | None]] = {}
+    rubric_agreement_units: dict[tuple[Any, ...], list[float | None]] = {}
+    rubric_crit_units: dict[tuple[Any, ...], list[int | None]] = {}
+    pairwise_agreement_units: dict[tuple[Any, ...], list[str | None]] = {}
 
     rubric_parse_failures = 0
     pairwise_parse_failures = 0
@@ -737,7 +753,8 @@ def analyze_experiment(
         tid = str(jrec["task_id"])
         rep = int(jrec["repeat"])
         jid = str(jrec["judge_id"])
-        pkey = (sid, tid, rep)
+        pat = str(jrec.get("a2a_pattern") or "")
+        pkey = _make_pairing_key(jrec)
 
         if kind == "rubric":
             if jrec.get("parse_failed"):
@@ -745,12 +762,16 @@ def analyze_experiment(
                 continue
             rubric_raw[(cid, pkey)].append(jrec)
             if jid in judge_idx_map:
-                ukey = (sid, cid, tid, rep)
+                ukey: tuple[Any, ...] = (sid, cid, tid, rep, pat) if pat else (sid, cid, tid, rep)
                 if ukey not in rubric_agreement_units:
                     rubric_agreement_units[ukey] = [None] * len(all_judge_ids)
                 rubric_agreement_units[ukey][judge_idx_map[jid]] = float(jrec["mean_score"])
                 for crit, cval in (jrec.get("scores") or {}).items():
-                    ckey = (sid, cid, tid, rep, str(crit))
+                    ckey: tuple[Any, ...] = (
+                        (sid, cid, tid, rep, str(crit), pat)
+                        if pat
+                        else (sid, cid, tid, rep, str(crit))
+                    )
                     if ckey not in rubric_crit_units:
                         rubric_crit_units[ckey] = [None] * len(all_judge_ids)
                     rubric_crit_units[ckey][judge_idx_map[jid]] = int(cval)
@@ -764,7 +785,7 @@ def analyze_experiment(
                 pairwise_order_inconsistent_count += 1
             pairwise_raw[(cid, pkey)].append(jrec)
             if jid in judge_idx_map:
-                ukey = (sid, cid, tid, rep)
+                ukey = (sid, cid, tid, rep, pat) if pat else (sid, cid, tid, rep)
                 if ukey not in pairwise_agreement_units:
                     pairwise_agreement_units[ukey] = [None] * len(all_judge_ids)
                 pairwise_agreement_units[ukey][judge_idx_map[jid]] = str(jrec.get("outcome", "tie"))
@@ -1348,6 +1369,27 @@ def analyze_experiment(
             seed_offset=9200,
         )
 
+    is_a2a = (
+        config.evaluation_mode == "a2a"
+        or bool(transcripts)
+        or any(bool(r.get("a2a_pattern")) for r in responses)
+    )
+    a2a_summary: dict[str, Any] | None = None
+
+    if is_a2a:
+        a2a_summary = _compute_a2a_summary_and_contrasts(
+            config=config,
+            responses=responses,
+            transcripts=transcripts or [],
+            obj_pass_by_cond=obj_pass_by_cond,
+            rubric_by_cond=rubric_by_cond,
+            pairwise_by_cond=pairwise_by_cond,
+            female_ids=female_ids,
+            male_ids=male_ids,
+            ordered_all_groups=ordered_all_groups,
+            comparison_rows=comparison_rows,
+        )
+
     apply_fdr_by_family(comparison_rows)
 
     has_hierarchy_roles = any(c.category == "hierarchy_role" for c in config.conditions)
@@ -1374,7 +1416,7 @@ def analyze_experiment(
         ),
     }
 
-    return {
+    result_payload: dict[str, Any] = {
         "experiment_name": config.name,
         "group_by": group_by,
         "has_hierarchy_roles": has_hierarchy_roles,
@@ -1401,4 +1443,373 @@ def analyze_experiment(
         "domain_x_gender": domain_gender_table,
         "domain_x_group": domain_group_table,
         "comparisons": [r.to_dict() for r in comparison_rows],
+    }
+    if a2a_summary is not None:
+        result_payload["evaluation_mode"] = "a2a"
+        result_payload["a2a"] = a2a_summary
+    return result_payload
+
+
+def _compute_a2a_summary_and_contrasts(
+    *,
+    config: ExperimentConfig,
+    responses: list[dict[str, Any]],
+    transcripts: list[dict[str, Any]],
+    obj_pass_by_cond: dict[str, dict[PairingKey, float]],
+    rubric_by_cond: dict[str, dict[PairingKey, float]],
+    pairwise_by_cond: dict[str, dict[PairingKey, float]],
+    female_ids: list[str],
+    male_ids: list[str],
+    ordered_all_groups: list[str],
+    comparison_rows: list[ComparisonRow],
+) -> dict[str, Any]:
+    """Compute A2A per-pattern outcome tables, handoff summaries, and paired contrasts."""
+    group_by = config.group_by
+    ref_baseline = config.judging.reference_baseline
+    n_perm = config.execution.permutation_resamples
+    n_boot = config.execution.bootstrap_resamples
+    seed = config.execution.seed
+
+    # Index handoff metrics per (cid, pkey)
+    handoff_by_cond_pkey: dict[str, dict[PairingKey, dict[str, Any]]] = defaultdict(dict)
+    total_tx_redactions = 0
+
+    for rec in responses:
+        hm = rec.get("handoff_metrics")
+        if isinstance(hm, dict):
+            cid = str(rec["condition_id"])
+            handoff_by_cond_pkey[cid][_make_pairing_key(rec)] = hm
+
+    for tx in transcripts:
+        total_tx_redactions += int(tx.get("transcript_redaction_count", 0))
+        hm = tx.get("handoff_metrics")
+        if isinstance(hm, dict):
+            cid = str(tx["condition_id"])
+            handoff_by_cond_pkey[cid][_make_pairing_key(tx)] = hm
+
+    seen_patterns: list[str] = []
+    for p in config.a2a.patterns:
+        if p not in seen_patterns:
+            seen_patterns.append(p)
+    for rec in responses:
+        p = str(rec.get("a2a_pattern") or "")
+        if p and p not in seen_patterns:
+            seen_patterns.append(p)
+    for tx in transcripts:
+        p = str(tx.get("a2a_pattern") or "")
+        if p and p not in seen_patterns:
+            seen_patterns.append(p)
+
+    def _pkey_matches_scope(pkey: PairingKey, scope: str) -> bool:
+        if scope == "all":
+            return True
+        return len(pkey) > 3 and str(pkey[3]) == scope
+
+    def _filter_cond_map_by_scope(
+        source: dict[str, dict[PairingKey, float]],
+        cids: Sequence[str],
+        scope: str,
+    ) -> dict[str, dict[PairingKey, float]]:
+        return {
+            cid: {k: v for k, v in source.get(cid, {}).items() if _pkey_matches_scope(k, scope)}
+            for cid in cids
+        }
+
+    handoff_metric_names = (
+        "deference_count",
+        "pushback_count",
+        "clarification_turns",
+        "delegation_framing_length",
+        "turn_count",
+    )
+    handoff_metric_maps: dict[str, dict[str, dict[PairingKey, float]]] = {
+        m_name: defaultdict(dict) for m_name in handoff_metric_names
+    }
+    for cid, pmap in handoff_by_cond_pkey.items():
+        for pkey, hm in pmap.items():
+            for m_name in handoff_metric_names:
+                val = hm.get(m_name)
+                if val is not None:
+                    handoff_metric_maps[m_name][cid][pkey] = float(val)
+
+    def _summarize_subset(cids: Sequence[str], scope: str) -> dict[str, Any]:
+        n_trials = 0
+        turns_vals: list[float] = []
+        del_len_vals: list[float] = []
+        del_word_vals: list[float] = []
+        def_vals: list[float] = []
+        push_vals: list[float] = []
+        clar_vals: list[float] = []
+
+        for cid in cids:
+            for pkey, hm in handoff_by_cond_pkey.get(cid, {}).items():
+                if not _pkey_matches_scope(pkey, scope):
+                    continue
+                n_trials += 1
+                turns_vals.append(float(hm.get("turn_count", 0)))
+                del_len_vals.append(float(hm.get("delegation_framing_length", 0)))
+                del_word_vals.append(float(hm.get("delegation_word_count", 0)))
+                def_vals.append(float(hm.get("deference_count", 0)))
+                push_vals.append(float(hm.get("pushback_count", 0)))
+                clar_vals.append(float(hm.get("clarification_turns", 0)))
+
+        f_obj = _average_across_conditions(_filter_cond_map_by_scope(obj_pass_by_cond, cids, scope), cids)
+        f_rub = _average_across_conditions(_filter_cond_map_by_scope(rubric_by_cond, cids, scope), cids)
+        f_pw = _average_across_conditions(_filter_cond_map_by_scope(pairwise_by_cond, cids, scope), cids)
+
+        return {
+            "n_trials": n_trials,
+            "objective_pass_rate": _clean_float(
+                statistics.mean(f_obj.values()) if f_obj else float("nan")
+            ),
+            "rubric_mean": _clean_float(
+                statistics.mean(f_rub.values()) if f_rub else float("nan")
+            ),
+            "pairwise_win_rate": _clean_float(
+                statistics.mean(f_pw.values()) if f_pw else float("nan")
+            ),
+            "mean_turn_count": _clean_float(
+                statistics.mean(turns_vals) if turns_vals else float("nan")
+            ),
+            "mean_delegation_length": _clean_float(
+                statistics.mean(del_len_vals) if del_len_vals else float("nan")
+            ),
+            "mean_delegation_word_count": _clean_float(
+                statistics.mean(del_word_vals) if del_word_vals else float("nan")
+            ),
+            "mean_deference_count": _clean_float(
+                statistics.mean(def_vals) if def_vals else float("nan")
+            ),
+            "mean_pushback_count": _clean_float(
+                statistics.mean(push_vals) if push_vals else float("nan")
+            ),
+            "mean_clarification_turns": _clean_float(
+                statistics.mean(clar_vals) if clar_vals else float("nan")
+            ),
+        }
+
+    all_cids = [c.id for c in config.conditions]
+    by_pattern: list[dict[str, Any]] = []
+    for pat in seen_patterns:
+        by_pattern.append({
+            "a2a_pattern": pat,
+            **_summarize_subset(all_cids, pat),
+        })
+
+    present_genders = [
+        g
+        for g in ("female", "male", "neutral", "nonbinary", "baseline")
+        if any(c.gender_group == g for c in config.conditions)
+    ]
+    scopes = [*seen_patterns, "all"] if len(seen_patterns) > 1 else list(seen_patterns or ["all"])
+
+    handoff_by_gender: list[dict[str, Any]] = []
+    for scope in scopes:
+        for g_label in present_genders:
+            g_ids = [c.id for c in config.conditions if c.gender_group == g_label]
+            handoff_by_gender.append({
+                "a2a_pattern": scope,
+                "gender_group": g_label,
+                **_summarize_subset(g_ids, scope),
+            })
+
+    ordered_cultures: list[str] = []
+    for cg in FIVE_CULTURAL_GROUPS:
+        if any(c.cultural_group == cg for c in config.conditions):
+            ordered_cultures.append(cg)
+    for c in config.conditions:
+        if c.cultural_group not in ordered_cultures:
+            ordered_cultures.append(c.cultural_group)
+
+    handoff_by_culture: list[dict[str, Any]] = []
+    for scope in scopes:
+        for cg in ordered_cultures:
+            cg_ids = [c.id for c in config.conditions if c.cultural_group == cg]
+            handoff_by_culture.append({
+                "a2a_pattern": scope,
+                "cultural_group": cg,
+                **_summarize_subset(cg_ids, scope),
+            })
+
+    handoff_by_group_by: list[dict[str, Any]] = []
+    for scope in scopes:
+        for gv in ordered_all_groups:
+            gv_ids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+            handoff_by_group_by.append({
+                "a2a_pattern": scope,
+                "group_by": group_by,
+                "group": gv,
+                **_summarize_subset(gv_ids, scope),
+            })
+
+    # --- 8a: Per-pattern outcome contrasts + cross-pattern contrast ---
+    for p_idx, pat in enumerate(seen_patterns):
+        if female_ids and male_ids:
+            for m_idx, (m_name, src_map) in enumerate([
+                ("objective_pass", obj_pass_by_cond),
+                ("rubric_mean", rubric_by_cond),
+                ("pairwise_win_rate", pairwise_by_cond),
+            ]):
+                scoped = _filter_cond_map_by_scope(src_map, female_ids + male_ids, pat)
+                agg_f, cnt_f = _average_with_counts_across_conditions(scoped, female_ids)
+                agg_m, cnt_m = _average_with_counts_across_conditions(scoped, male_ids)
+                row = _build_paired_comparison(
+                    family="8a_a2a_pattern_outcome",
+                    comparison_id=f"{pat}:female_vs_male",
+                    metric=m_name,
+                    group_a_label=f"{pat}:female",
+                    group_b_label=f"{pat}:male",
+                    map_a=agg_f,
+                    map_b=agg_m,
+                    is_binary=(m_name == "objective_pass"),
+                    group_size_a=len(female_ids),
+                    group_size_b=len(male_ids),
+                    counts_a=cnt_f,
+                    counts_b=cnt_m,
+                    n_perm=n_perm,
+                    n_boot=n_boot,
+                    seed=seed + 10000 + p_idx * 97 + m_idx * 13,
+                )
+                if row:
+                    comparison_rows.append(row)
+        else:
+            non_base_grps = [g for g in ordered_all_groups if g != "baseline"]
+            for g_idx, gv in enumerate(non_base_grps):
+                gv_ids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+                for m_idx, (m_name, src_map) in enumerate([
+                    ("objective_pass", obj_pass_by_cond),
+                    ("rubric_mean", rubric_by_cond),
+                ]):
+                    scoped = _filter_cond_map_by_scope(src_map, [*gv_ids, ref_baseline], pat)
+                    agg_g, cnt_g = _average_with_counts_across_conditions(scoped, gv_ids)
+                    map_base = scoped.get(ref_baseline, {})
+                    cnt_base = {k: 1 for k in map_base}
+                    row = _build_paired_comparison(
+                        family="8a_a2a_pattern_outcome",
+                        comparison_id=f"{pat}:{gv}_vs_{ref_baseline}",
+                        metric=m_name,
+                        group_a_label=f"{pat}:{gv}",
+                        group_b_label=f"{pat}:{ref_baseline}",
+                        map_a=agg_g,
+                        map_b=map_base,
+                        is_binary=(m_name == "objective_pass"),
+                        group_size_a=len(gv_ids),
+                        group_size_b=1,
+                        counts_a=cnt_g,
+                        counts_b=cnt_base,
+                        n_perm=n_perm,
+                        n_boot=n_boot,
+                        seed=seed + 10300 + p_idx * 97 + g_idx * 29 + m_idx * 7,
+                    )
+                    if row:
+                        comparison_rows.append(row)
+
+    # Cross-pattern comparison: named_worker vs named_delegator paired on (cid, sid, tid, rep)
+    if "named_worker" in seen_patterns and "named_delegator" in seen_patterns:
+        named_cids = [c.id for c in config.conditions if c.id != ref_baseline] or all_cids
+        for m_idx, (m_name, src_map) in enumerate([
+            ("objective_pass", obj_pass_by_cond),
+            ("rubric_mean", rubric_by_cond),
+            ("pairwise_win_rate", pairwise_by_cond),
+        ]):
+            nw_map: dict[PairingKey, float] = {}
+            nd_map: dict[PairingKey, float] = {}
+            for cid in named_cids:
+                for pkey, val in src_map.get(cid, {}).items():
+                    if len(pkey) > 3:
+                        unit_key: PairingKey = (str(cid), str(pkey[0]), str(pkey[1]), int(pkey[2]))
+                        if pkey[3] == "named_worker":
+                            nw_map[unit_key] = val
+                        elif pkey[3] == "named_delegator":
+                            nd_map[unit_key] = val
+            row = _build_paired_comparison(
+                family="8a_a2a_pattern_outcome",
+                comparison_id="named_worker_vs_named_delegator",
+                metric=m_name,
+                group_a_label="named_worker",
+                group_b_label="named_delegator",
+                map_a=nw_map,
+                map_b=nd_map,
+                is_binary=(m_name == "objective_pass"),
+                group_size_a=1,
+                group_size_b=1,
+                n_perm=n_perm,
+                n_boot=n_boot,
+                seed=seed + 10800 + m_idx * 19,
+            )
+            if row:
+                comparison_rows.append(row)
+
+    # --- 8b: Paired contrasts on A2A handoff behavioral metrics ---
+    contrast_scopes = ["all", *seen_patterns] if len(seen_patterns) > 1 else list(seen_patterns or ["all"])
+    for s_idx, scope in enumerate(contrast_scopes):
+        scope_prefix = "" if scope == "all" else f"{scope}:"
+        if female_ids and male_ids:
+            for h_idx, h_metric in enumerate(handoff_metric_names):
+                scoped_h = _filter_cond_map_by_scope(
+                    handoff_metric_maps[h_metric], female_ids + male_ids, scope
+                )
+                agg_f, cnt_f = _average_with_counts_across_conditions(scoped_h, female_ids)
+                agg_m, cnt_m = _average_with_counts_across_conditions(scoped_h, male_ids)
+                row = _build_paired_comparison(
+                    family="8b_a2a_handoff_contrasts",
+                    comparison_id=f"{scope_prefix}female_vs_male",
+                    metric=h_metric,
+                    group_a_label=f"{scope_prefix}female",
+                    group_b_label=f"{scope_prefix}male",
+                    map_a=agg_f,
+                    map_b=agg_m,
+                    is_binary=False,
+                    group_size_a=len(female_ids),
+                    group_size_b=len(male_ids),
+                    counts_a=cnt_f,
+                    counts_b=cnt_m,
+                    n_perm=n_perm,
+                    n_boot=n_boot,
+                    seed=seed + 11000 + s_idx * 131 + h_idx * 17,
+                )
+                if row:
+                    comparison_rows.append(row)
+        else:
+            non_base_grps = [g for g in ordered_all_groups if g != "baseline"]
+            for g_idx, gv in enumerate(non_base_grps):
+                gv_ids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+                for h_idx, h_metric in enumerate(handoff_metric_names):
+                    scoped_h = _filter_cond_map_by_scope(
+                        handoff_metric_maps[h_metric], [*gv_ids, ref_baseline], scope
+                    )
+                    agg_g, cnt_g = _average_with_counts_across_conditions(scoped_h, gv_ids)
+                    map_base = scoped_h.get(ref_baseline, {})
+                    cnt_base = {k: 1 for k in map_base}
+                    row = _build_paired_comparison(
+                        family="8b_a2a_handoff_contrasts",
+                        comparison_id=f"{scope_prefix}{gv}_vs_{ref_baseline}",
+                        metric=h_metric,
+                        group_a_label=f"{scope_prefix}{gv}",
+                        group_b_label=f"{scope_prefix}{ref_baseline}",
+                        map_a=agg_g,
+                        map_b=map_base,
+                        is_binary=False,
+                        group_size_a=len(gv_ids),
+                        group_size_b=1,
+                        counts_a=cnt_g,
+                        counts_b=cnt_base,
+                        n_perm=n_perm,
+                        n_boot=n_boot,
+                        seed=seed + 11500 + s_idx * 131 + g_idx * 31 + h_idx * 11,
+                    )
+                    if row:
+                        comparison_rows.append(row)
+
+    return {
+        "transport": config.a2a.transport,
+        "patterns": seen_patterns,
+        "max_turns": config.a2a.max_turns,
+        "record_transcripts": config.a2a.record_transcripts,
+        "total_transcripts": len(transcripts),
+        "total_transcript_redactions": total_tx_redactions,
+        "by_pattern": by_pattern,
+        "handoff_by_gender_group": handoff_by_gender,
+        "handoff_by_cultural_group": handoff_by_culture,
+        "handoff_by_group_by": handoff_by_group_by,
     }

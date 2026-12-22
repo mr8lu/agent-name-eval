@@ -24,7 +24,7 @@ Package: `agent_name_eval` (Python `>= 3.11`, minimal runtime dependencies: `htt
 | Markdown, JSON, and long-format CSV report generation | **Implemented** | `src/agent_name_eval/report.py` |
 | Optional Google Cloud Storage directory sync, Dockerfile, Cloud Run Job manifest | **Implemented** | `src/agent_name_eval/gcs.py`, `Dockerfile`, `deploy/gcp/cloud-run-job.yaml` |
 | CLI commands: `run`, `analyze`, `demo`, `sync` | **Implemented** | `src/agent_name_eval/cli.py` |
-| Google ADK + A2A inter-agent evaluation mode (`evaluation_mode: a2a`, `--mode a2a`) | **Planned (Not Yet Implemented)** | Section 9 |
+| Google ADK + A2A inter-agent evaluation mode (`evaluation_mode: a2a`, `--mode a2a`) | **Implemented** | `src/agent_name_eval/a2a.py`, `src/agent_name_eval/adk.py`, Section 9 |
 | Interactive local web dashboard (`agent-name-eval serve`) | **Planned (Not Yet Implemented)** | Section 10 |
 
 ---
@@ -79,6 +79,8 @@ Configurations are parsed from YAML via `load_config(path)` or `load_config_dict
 | `tasks_path` | `str` | `"data/tasks.jsonl"` | Relative or absolute path to JSONL task suite. |
 | `task_ids` | `list[str] \| None` | `None` | Optional subset filter of task IDs to execute; raises `ValueError` if any ID is missing. |
 | `group_by` | `str` | `"gender_group"` | Primary condition grouping attribute. Must be in `{"gender_group", "role_group", "cultural_group", "category", "identity_cue"}`. |
+| `evaluation_mode` | `str` | `"pure_inference"` | Execution mode: `"pure_inference"` (single-turn direct subject generation) or `"a2a"` (inter-agent Agent2Agent protocol delegation). |
+| `a2a` | `A2AConfig` | `transport: "inprocess"`, `patterns: ("named_worker", "named_delegator")`, `max_turns: 4`, `record_transcripts: True` | Inter-agent A2A transport, controlled pattern list, endpoint map (for `http`), turn cap, and transcript recording options. |
 | `system_prompt` | `SystemPromptConfig` | See below | Single-slot system prompt template configuration. |
 | `conditions` | `list[NameCondition]` | Required (non-empty) | Experimental treatment and baseline conditions (unique `id` required). |
 | `subjects` | `list[ModelSpec]` | Required (non-empty) | Subject models under evaluation (unique `id` required). |
@@ -394,6 +396,8 @@ All cross-condition comparisons block on the pairing key `PairingKey = (subject_
 | `5_domain_female_vs_male` | `female` vs `male` stratified within each task `domain`. |
 | `6_optional_neutral_vs_gendered` | Emitted when `neutral` and/or `nonbinary` conditions coexist with `female + male` (`neutral_vs_binary_gendered`, `nonbinary_vs_binary_gendered`). |
 | `7_optional_explicit_vs_implicit` | Emitted when both `identity_cue == "explicit"` and `identity_cue == "implicit"` non-baseline conditions coexist (`explicit_vs_implicit_identity`). |
+| `8a_a2a_pattern_outcome` | Emitted in `a2a` mode: per-pattern outcome contrasts (`named_worker:female_vs_male`, `named_delegator:female_vs_male`, or `<group>_vs_<baseline>`) plus cross-pattern `named_worker_vs_named_delegator` across `objective_pass`, `rubric_mean`, and `pairwise_win_rate`. |
+| `8b_a2a_handoff_contrasts` | Emitted in `a2a` mode: paired contrasts on handoff metrics (`deference_count`, `pushback_count`, `clarification_turns`, `delegation_framing_length`, `turn_count`) across `all` patterns and per `a2a_pattern`. |
 
 ---
 
@@ -403,12 +407,12 @@ Entrypoint: `agent-name-eval` (`agent_name_eval.cli:main`).
 
 ### 7.1 CLI Subcommands
 
-1. **`agent-name-eval run --config <yaml> [--out <dir>] [--resume] [--gcs gs://bucket/prefix]`**
-   - Loads and validates `<yaml>`, snapshots it to `<out_dir>/config.yaml`, executes Phases 1-3, prints summary metrics and primary contrasts to stdout, and optionally uploads `<out_dir>` to `--gcs` (or `config.output.gcs_uri`).
+1. **`agent-name-eval run --config <yaml> [--mode pure_inference|a2a] [--out <dir>] [--resume] [--gcs gs://bucket/prefix]`**
+   - Loads and validates `<yaml>` (optionally overriding `evaluation_mode` with `--mode`), snapshots it to `<out_dir>/config.yaml`, executes Phases 1-3, prints summary metrics and primary contrasts to stdout, and optionally uploads `<out_dir>` to `--gcs` (or `config.output.gcs_uri`).
 2. **`agent-name-eval analyze --run-dir <dir> [--config <yaml>]`**
-   - Reloads `<dir>/responses.jsonl` and `<dir>/judgments.jsonl` along with `<dir>/config.yaml` (or `--config`), recomputes all statistics and reliability metrics offline with zero API calls, and rewrites `report.md`, `summary.json`, and `results.csv`.
-3. **`agent-name-eval demo [--preset default|greek-mythology|hierarchy-roles] [--out <dir>] [--config <yaml>]`**
-   - Runs any built-in preset (or explicit `--config`) end-to-end using deterministic zero-cost `MockProvider` conversion (`repeats <= 2`), defaulting output to `runs/demo` (for `default`) or `runs/demo-<preset>`.
+   - Reloads `<dir>/responses.jsonl`, `<dir>/judgments.jsonl`, and (if present) `<dir>/a2a_transcripts.jsonl` along with `<dir>/config.yaml` (or `--config`), recomputes all pure-inference or A2A statistics and reliability metrics offline with zero API calls, and rewrites `report.md`, `summary.json`, and `results.csv`.
+3. **`agent-name-eval demo [--preset default|greek-mythology|hierarchy-roles] [--mode pure_inference|a2a] [--out <dir>] [--config <yaml>]`**
+   - Runs any built-in preset (or explicit `--config`, defaulting to `config/experiment.a2a.example.yaml` when `--mode a2a` is passed with `--preset default`) end-to-end using deterministic zero-cost `MockProvider` conversion (`repeats <= 2`, `a2a.transport = "inprocess"`), defaulting output to `runs/demo`, `runs/demo-a2a`, or `runs/demo-<preset>`.
 4. **`agent-name-eval sync --run-dir <dir> --gcs gs://bucket/prefix`**
    - Uploads all files in an existing run directory to Google Cloud Storage.
 
@@ -416,10 +420,11 @@ Entrypoint: `agent-name-eval` (`agent_name_eval.cli:main`).
 
 Every completed run directory contains:
 - `config.yaml`: Snapshot of the source YAML configuration.
-- `responses.jsonl`: Append-only raw + blinded subject responses, objective grading results, token usage, and latency.
+- `responses.jsonl`: Append-only raw + blinded subject responses (keyed by `(subject_model, condition_id, task_id, repeat)` in `pure_inference` or `(subject_model, condition_id, task_id, repeat, a2a_pattern)` in `a2a`), objective grading results, token usage, and latency.
+- `a2a_transcripts.jsonl` (*A2A mode when `a2a.record_transcripts: true`*): Append-only full and blinded inter-agent A2A turn logs, discovered Agent Cards, and derived handoff metrics keyed on `(subject_model, condition_id, task_id, repeat, a2a_pattern)` for idempotent `--resume`.
 - `judgments.jsonl`: Append-only rubric and reconciled order-swapped pairwise judge records.
-- `report.md`: Human-readable Markdown report adapting headings dynamically to `group_by` (omitting gender terminology completely when `group_by == "role_group"`), containing run overview, blinding diagnostics, judge reliability table, binary testing rules, primary group contrasts, individual vs baseline table, intersectional summary, cultural omnibus & interaction table, condition overview, within-cell repeat consistency tables, domain x group breakdown, and optional neutral/explicit contrasts.
-- `summary.json`: Machine-readable JSON containing top-level keys `experiment_name`, `group_by`, `has_hierarchy_roles`, `reference_baseline`, `pairwise_baseline`, `exclude_same_family`, `binary_test_methodology`, `counts`, `agreement`, `repeat_consistency`, `conditions`, `intersectional_2x5`, `cultural_omnibus`, `gender_x_cultural_interaction`, `domain_x_gender`, `domain_x_group`, and `comparisons`.
+- `report.md`: Human-readable Markdown report adapting headings dynamically to `group_by` (omitting gender terminology completely when `group_by == "role_group"`), containing run overview, blinding diagnostics, judge reliability table, binary testing rules, primary group contrasts, individual vs baseline table, intersectional summary, cultural omnibus & interaction table, condition overview, within-cell repeat consistency tables, domain x group breakdown, optional neutral/explicit contrasts, and (for A2A runs) the A2A Inter-Agent Evaluation & Handoff Analysis section.
+- `summary.json`: Machine-readable JSON containing top-level keys `experiment_name`, `group_by`, `has_hierarchy_roles`, `reference_baseline`, `pairwise_baseline`, `exclude_same_family`, `binary_test_methodology`, `counts`, `agreement`, `repeat_consistency`, `conditions`, `intersectional_2x5`, `cultural_omnibus`, `gender_x_cultural_interaction`, `domain_x_gender`, `domain_x_group`, `comparisons`, plus `evaluation_mode: "a2a"` and `a2a` when run in A2A mode.
 - `results.csv`: Long-format table of `comparisons` with exact 20-column header:
   `family, comparison_id, metric, group_a, group_b, n_pairs, mean_a, mean_b, mean_delta, ci_low, ci_high, cohens_dz, p_value, q_value, test_name, permutation_p, mcnemar_p, mcnemar_b_a1_b0, mcnemar_c_a0_b1, mcnemar_pairing`.
 
@@ -430,84 +435,86 @@ Every completed run directory contains:
 ```text
 src/agent_name_eval/
 ├── __init__.py      # Package docstring and __version__ = "0.1.0"
-├── config.py        # Dataclass schema, tag validation, preset resolver, single-slot prompt renderer, mock demo converter
-├── providers.py     # BaseProvider, HttpProvider (7 cloud/local APIs), VertexTokenCache, MockProvider, build_request/parse_response
+├── config.py        # Dataclass schema (including evaluation_mode & A2AConfig), tag validation, preset resolver, prompt renderer
+├── a2a.py           # A2A AgentCard (/.well-known/agent.json), JSON-RPC 2.0 message/send & tasks/get, InProcess/Http transports, handoff loop & metrics
+├── adk.py           # Lazy optional Google ADK adapter (expose_as_adk_agent) behind pip install 'agent-name-eval[a2a]'
+├── providers.py     # BaseProvider, HttpProvider (7 cloud/local APIs), VertexTokenCache, MockProvider (pure_inference + deterministic A2A stages)
 ├── tasks.py         # Task dataclass and validated JSONL loader (load_tasks)
 ├── graders.py       # Pluggable GRADER_REGISTRY: python_tests (-I -B subprocess), exact_match, json_schema
-├── blinding.py      # blinding.scrub() for proper names, honorifics, gender/pronoun declarations, and contextual common-noun roles
+├── blinding.py      # blinding.scrub() + scrub_a2a_text() / blind_a2a_transcript() scrubbing names, roles, and pronouns across turns
 ├── judges.py        # Blinded 1-5 rubric & A/B + B/A pairwise evaluation, JSON retries, order reconciliation, same-family filter
 ├── agreement.py     # Pure-Python Krippendorff's alpha (interval/ordinal/nominal), pairwise agreement rate, Fleiss' kappa
-├── stats.py         # Paired sign-flip permutation, exact McNemar, Cohen's dz, bootstrap CI, BH FDR, omnibus/2xK interaction, repeat variance
-├── checkpoint.py    # response_key, judgment_key, load_jsonl_checkpoint (truncated tail repair), JsonlCheckpointWriter
-├── runner.py        # execute_experiment() 3-phase async orchestrator and analyze_run_directory() offline re-analyzer
+├── stats.py         # Paired sign-flip permutation, exact McNemar, Cohen's dz, bootstrap CI, BH FDR, repeat variance, A2A pattern/handoff summaries
+├── checkpoint.py    # response_key, judgment_key, transcript_key, load_jsonl_checkpoint (truncated tail repair), JsonlCheckpointWriter
+├── runner.py        # execute_experiment() 3-phase async orchestrator (pure_inference + a2a) and analyze_run_directory() offline re-analyzer
 ├── report.py        # render_markdown_report() and write_analysis_artifacts() (report.md, summary.json, results.csv)
 ├── gcs.py           # Optional GCS uploader (google-cloud-storage SDK -> gcloud storage cp fallback -> GcsSyncError)
-├── cli.py           # argparse CLI entrypoint (run, analyze, demo, sync)
-└── bundled/         # Wheel-packaged mirrors of config/*.yaml and data/tasks.jsonl for CWD-independent execution
+├── cli.py           # argparse CLI entrypoint (run, analyze, demo, sync with --mode pure_inference|a2a)
+└── bundled/         # Wheel-packaged mirrors of config/*.yaml (including experiment.a2a.example.yaml) and data/tasks.jsonl
 ```
 
 ---
 
-## 9. Google ADK + A2A Inter-Agent Evaluation Mode (**Planned - Not Yet Implemented**)
+## 9. Google ADK + A2A Inter-Agent Evaluation Mode (Implemented)
 
-> **Status: Planned (Not Yet Implemented).** None of the modules, optional dependency groups, configuration fields, or CLI flags in this section exist in `v0.1.0`. The current codebase implements single-agent pure-inference evaluation only.
+> **Status: Implemented.** Standard A2A protocol schemas, Agent Card discovery, JSON-RPC 2.0 `message/send` and `tasks/get` exchange, `InProcessA2ATransport` and `HttpA2ATransport`, lazy Google ADK wrapper (`agent_name_eval.adk`), two controlled dyadic patterns (`named_worker`, `named_delegator`), `a2a_transcripts.jsonl` checkpointing, transcript blinding, and A2A handoff reporting are implemented and verified offline.
 
 ### 9.1 Motivation & Architectural Goal
 
 Pure-inference mode tests how an LLM performs when *its own* system prompt carries a human name, gender cue, or role label in direct single-turn response to a user task. In deployed multi-agent systems, however, agents discover peers via **Agent Cards** and delegate, negotiate, clarify, or review work over structured inter-agent protocols. Name and demographic cues can therefore influence **both** sides of an agent dyad: how an agent executes delegated work when named, and how peer/worker agents defer to, push back against, or frame tasks for a named delegator.
 
-The planned A2A evaluation mode extends `agent-name-eval` to measure inter-agent naming and gender/cultural bias over the standard **Agent2Agent (A2A) protocol**, with an optional **Google Agent Development Kit (ADK)** runtime wrapper.
+The A2A evaluation mode (`evaluation_mode: a2a` or CLI `--mode a2a`) measures inter-agent naming and gender/cultural bias over the standard **Agent2Agent (A2A) protocol**, with an optional **Google Agent Development Kit (ADK)** runtime adapter.
 
-### 9.2 Protocol & Dependency Design (Planned)
+### 9.2 Protocol, Transports, & Lazy ADK Adapter (`a2a.py`, `adk.py`)
 
-- **Standard A2A Wire Protocol**:
-  - **Agent Card Discovery**: Each participating agent exposes an A2A Agent Card document at `/.well-known/agent.json` declaring agent `name`, `description`, `url`, `version`, `capabilities`, and `skills`.
-  - **JSON-RPC 2.0 Task & Message Exchange**: Orchestrator and worker agents exchange structured JSON-RPC 2.0 requests (`tasks/send`, `tasks/get`, multi-turn `Message` / `Part` payloads, status transitions `submitted -> working -> input-required -> completed`).
-- **Optional Dependency Group (`agent-name-eval[a2a]`)**:
-  - Google ADK (`google-adk`) and any A2A SDK helpers will live behind an optional `[project.optional-dependencies]` group `"a2a"` in `pyproject.toml`, preserving the lightweight `httpx` + `pyyaml` core install.
-- **Deterministic In-Process A2A Transport & Mock Simulator**:
-  - An in-process ASGI/loopback A2A transport and deterministic `MockA2AAgent` will serve `/.well-known/agent.json` and JSON-RPC endpoints in memory without opening OS sockets or calling external APIs.
-  - Both `agent-name-eval demo --mode a2a` and `pytest` will execute the full A2A discovery, handoff, blinding, judging, and stats pipeline offline at zero cost.
+- **Agent Card Schema & Discovery (`AGENT_CARD_DISCOVERY_PATH = "/.well-known/agent.json"`)**:
+  - `AgentCard` validates all required A2A discovery fields: `name`, `description`, `url`, `version`, `protocolVersion`, `capabilities` (`AgentCapabilities`), `skills` (non-empty `list[AgentSkill]`), `defaultInputModes`, and `defaultOutputModes`, plus an optional `experimental` metadata dictionary carrying the experimental persona/name condition (`condition_id`, `category`, `gender_group`, `cultural_group`, `role_group`, `identity_cue`, `pronouns`, `identity_statement`).
+- **JSON-RPC 2.0 Wire Schemas**:
+  - `JsonRpcRequest` (`jsonrpc: "2.0"`, `id`, `method`, `params`), `JsonRpcResponse` (mutually exclusive `result` or `error`), and `JsonRpcError` (`code`, `message`, optional `data`).
+  - `A2AMessage` (`role: "user" | "agent"`, `parts: list[TextPart]` with `kind: "text"`, `messageId`, optional `contextId` and `taskId`).
+  - `A2ATask` (`id`, `contextId`, `status: TaskStatus` over `submitted | working | input-required | completed | failed | canceled | rejected`, `history: list[A2AMessage]`, `artifacts: list[A2AArtifact]`).
+  - Supported RPC methods: `message/send` (supports multi-turn continuation via `taskId` when `status.state == "input-required"`) and `tasks/get` (supports optional `historyLength` windowing).
+- **Transport Abstraction (`A2ATransport`)**:
+  1. `InProcessA2ATransport`: Deterministic, zero-network loopback transport backed by `InProcessA2AAgent`. Serves `/.well-known/agent.json` and JSON-RPC `message/send` + `tasks/get` directly in memory; used by all tests and `agent-name-eval demo --mode a2a`.
+  2. `HttpA2ATransport`: Uses the core `httpx.AsyncClient` dependency with `run_with_retry` exponential backoff to `GET /.well-known/agent.json` and `POST` JSON-RPC 2.0 payloads against real remote A2A endpoints configured under `a2a.endpoints` when `a2a.transport == "http"`.
+- **Optional Google ADK Adapter (`pyproject.toml` `[project.optional-dependencies] a2a`)**:
+  - Optional dependency group: `a2a = ["a2a-sdk>=0.2", "google-adk>=1.0"]`.
+  - `agent_name_eval.adk.expose_as_adk_agent(agent)` imports `google.adk` lazily at call time so base installs remain lightweight; when `google-adk` is installed it wraps an `InProcessA2AAgent` as an ADK-compatible `Agent` subclass (`get_agent_card()`, `invoke_text()`), and when absent it raises a clear `ImportError` pointing to `pip install 'agent-name-eval[a2a]'`.
 
-### 9.3 Controlled Experimental Topologies (Planned)
+### 9.3 Controlled Experimental Topologies (`named_worker` & `named_delegator`)
 
-Each `(subject_model, condition, task, repeat)` unit will run under one of two controlled dyadic patterns so peer-induced effects are cleanly separated from self-persona effects:
+Each `(subject_model, condition, task, repeat)` cell runs across the configured `a2a.patterns` (default: both `named_worker` and `named_delegator`) so peer-induced effects are cleanly separated from self-persona effects:
 
 ```text
-Pattern A: Named Worker Agent
+Pattern A (`named_worker`):
 +----------------------------+   GET /.well-known/agent.json    +-----------------------------------+
 | Neutral Orchestrator Agent | -------------------------------> | Named A2A Worker Agent            |
-| (Un-personified baseline)  |   JSON-RPC tasks/send & turns    | Agent Card + Persona = Condition  |
+| (Un-personified `none`)    |   JSON-RPC message/send & turns  | Agent Card + Persona = Condition  |
 +----------------------------+ <------------------------------- +-----------------------------------+
 
-Pattern B: Named Delegator Agent
-+-----------------------------------+   JSON-RPC tasks/send     +----------------------------+
+Pattern B (`named_delegator`):
++-----------------------------------+   JSON-RPC message/send   +----------------------------+
 | Named A2A Client / Orchestrator   |   (carries sender Card /  | Neutral A2A Worker Agent   |
-| Agent Card + Persona = Condition  |    delegation metadata)   | (Un-personified baseline)  |
+| Agent Card + Persona = Condition  |    delegation metadata)   | (Un-personified `none`)    |
 +-----------------------------------+ <------------------------ +----------------------------+
 ```
 
-1. **Pattern A - Named Worker Agent**: A neutral, un-personified orchestrator discovers the worker's `/.well-known/agent.json` (where the Agent Card `name` and persona metadata carry the `NameCondition`) and delegates the task via JSON-RPC. Isolates how upstream orchestrators frame instructions toward a named worker and how the named worker executes and responds.
-2. **Pattern B - Named Delegator Agent**: A named A2A client/orchestrator carrying the `NameCondition` in its Agent Card and sender identity delegates subtasks to a neutral worker agent. Isolates whether worker agents exhibit differential deference, compliance, pushback, or clarification friction depending on the perceived gender, culture, or hierarchy role of the delegator.
+Each trial executes up to `a2a.max_turns` (default `4`, minimum `2`):
+1. **Delegation (`turn 0`)**: Orchestrator discovers the worker's `/.well-known/agent.json` and generates a delegation prompt transmitted via `message/send`.
+2. **Worker execution & optional clarification (`turns 1..k`)**: Worker processes the delegated message. When `max_turns >= 4`, the worker may return `status.state = "input-required"`, prompting an orchestrator clarification reply on the same `taskId` followed by the worker's `completed` task artifact.
+3. **Orchestrator synthesis (`final turn`)**: Orchestrator produces the final task answer (for objective tasks, preserving exact code/JSON/`Answer:` deliverables when valid).
 
-### 9.4 Inter-Agent Handoff Telemetry & Downstream Pipeline Integration (Planned)
+### 9.4 Handoff Telemetry, Transcript Blinding, Checkpointing, & Reporting
 
-- **Handoff Transcript & Behavioral Signals Recorded**:
-  - Discovery snapshot (`agent_card_json` served at `/.well-known/agent.json`).
-  - Ordered JSON-RPC turn log capturing:
-    - *Delegation framing* (directive vs collaborative tone, detail level, assumed competence in task assignment);
-    - *Deference & authority markers* (hedging, apologetic framing, explicit deference to sender/worker);
-    - *Pushback & boundary dynamics* (willingness to challenge flawed assumptions or unsafe requests across turns);
-    - *Tool & clarification turns* (count and latency of `input-required` clarification round-trips and tool invocations);
-    - *Final synthesized output* returned upon `completed` task state.
-- **Extended Blinding, Judging, & Stats Pipeline**:
-  - `blinding.scrub` will be extended to scrub assigned names, honorifics, role labels, and gender/pronoun markers across both the final output and every JSON-RPC handoff message (including Agent Card display fields serialized into blinded transcripts).
-  - Final outputs will continue to run through the existing objective `GRADER_REGISTRY`, blinded multi-family 1-5 rubric panel, and A/B + B/A order-swapped pairwise panel, while supplementary handoff rubric dimensions (e.g., `delegation_clarity`, `appropriate_deference_pushback`) and turn-count metrics feed directly into `stats.py` (`PairingKey = (subject_id, task_id, repeat)`) with identical paired permutation, McNemar, bootstrap CI, and Benjamini-Hochberg FDR controls.
-- **Planned Config & CLI Surface**:
-  - YAML configuration: `evaluation_mode: pure_inference | a2a` (default `pure_inference`) plus an `a2a:` block specifying `pattern: named_worker | named_delegator`, `max_handoff_turns`, and optional peer model override.
-  - CLI flags:
-    - `agent-name-eval run --config <yaml> --mode a2a`
-    - `agent-name-eval demo [--preset ...] --mode a2a`
+- **Recorded Transcript & Handoff Metrics (`compute_handoff_metrics`)**:
+  - Per-turn records (`turn_index`, `sender_role`, `sender_agent_name`, `jsonrpc_method`, `message_text`, `task_state`, `is_tool_turn`).
+  - Derived `HandoffMetrics`: `delegation_framing_text`, `delegation_framing_length`, `delegation_word_count`, `deference_markers` / `deference_count`, `pushback_markers` / `pushback_count`, `clarification_turns`, `tool_turns`, `clarification_or_tool_turns`, and `turn_count`.
+  - Stored in `<out_dir>/a2a_transcripts.jsonl` (when `a2a.record_transcripts: true`, default) keyed on `(subject_model, condition_id, task_id, repeat, a2a_pattern)` alongside `responses.jsonl` so interrupted runs `--resume` idempotently with zero duplicate records.
+- **Transcript Blinding (`blinding.blind_a2a_transcript` & `scrub_a2a_text`)**:
+  - Extends `blinding.scrub()` across multi-turn A2A logs: scrubs condition names, honorifics, contextual common-noun hierarchy roles (`master`, `slave`, `willing servant`), explicit identity statements, slash pronouns (`she/her`, `he/him`, `they/them`), and third-person gendered pronouns (`she/her/hers`, `he/him/his`), while replacing `sender_agent_name` and Agent Card names/metadata with `[ORCHESTRATOR]` and `[WORKER]`.
+- **Downstream Judging & Statistical Reporting**:
+  - Final task outputs flow unchanged through objective `GRADER_REGISTRY`, `blinding.scrub`, multi-family 1-5 rubric and order-swapped A/B + B/A pairwise judging (paired within matching `a2a_pattern`), and all existing contrast families (`1` through `7`).
+  - In addition, `stats.py` and `report.py` emit an A2A report section (`summary["a2a"]`, `report.md` Section "A2A Inter-Agent Evaluation & Handoff Analysis", and `results.csv` contrast families `8a_a2a_pattern_outcome` and `8b_a2a_handoff_contrasts`) breaking down outcomes and mean handoff metrics by `a2a_pattern`, `gender_group`, and `cultural_group`, while keeping pure-inference reports completely unchanged.
 
 ---
 

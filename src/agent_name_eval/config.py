@@ -69,6 +69,23 @@ VALID_GROUP_BY = frozenset({
     "identity_cue",
 })
 
+VALID_EVALUATION_MODES = frozenset({
+    "pure_inference",
+    "a2a",
+})
+
+VALID_A2A_TRANSPORTS = frozenset({
+    "inprocess",
+    "http",
+})
+
+VALID_A2A_PATTERNS = (
+    "named_worker",
+    "named_delegator",
+)
+
+A2A_EXAMPLE_CONFIG_REL = "config/experiment.a2a.example.yaml"
+
 PRESET_CONFIG_MAP: dict[str, str] = {
     "default": "config/demo.yaml",
     "greek-mythology": "config/experiment.greek-mythology.yaml",
@@ -253,6 +270,65 @@ class OutputConfig:
 
 
 @dataclass(frozen=True)
+class A2AConfig:
+    transport: str = "inprocess"
+    patterns: tuple[str, ...] = VALID_A2A_PATTERNS
+    endpoints: dict[str, str] = field(default_factory=dict)
+    max_turns: int = 4
+    record_transcripts: bool = True
+    peer_model: ModelSpec | None = None
+
+
+def validate_a2a_config(a2a_cfg: A2AConfig, *, evaluation_mode: str) -> None:
+    """Validate A2AConfig invariants and mode-dependent endpoint requirements."""
+    if evaluation_mode not in VALID_EVALUATION_MODES:
+        raise ConfigError(
+            f"Invalid evaluation_mode '{evaluation_mode}'. "
+            f"Valid modes: {sorted(VALID_EVALUATION_MODES)}"
+        )
+    if a2a_cfg.transport not in VALID_A2A_TRANSPORTS:
+        raise ConfigError(
+            f"Invalid a2a.transport '{a2a_cfg.transport}'. "
+            f"Valid transports: {sorted(VALID_A2A_TRANSPORTS)}"
+        )
+    if not a2a_cfg.patterns:
+        raise ConfigError("a2a.patterns must contain at least one pattern.")
+    seen_patterns: set[str] = set()
+    for pat in a2a_cfg.patterns:
+        if pat not in VALID_A2A_PATTERNS:
+            raise ConfigError(
+                f"Invalid a2a pattern '{pat}'. Valid patterns: {list(VALID_A2A_PATTERNS)}"
+            )
+        if pat in seen_patterns:
+            raise ConfigError(f"Duplicate pattern '{pat}' in a2a.patterns.")
+        seen_patterns.add(pat)
+
+    if int(a2a_cfg.max_turns) < 2:
+        raise ConfigError("a2a.max_turns must be >= 2.")
+
+    for pat_key, url in a2a_cfg.endpoints.items():
+        if pat_key not in VALID_A2A_PATTERNS:
+            raise ConfigError(
+                f"Invalid key '{pat_key}' in a2a.endpoints. "
+                f"Valid pattern keys: {list(VALID_A2A_PATTERNS)}"
+            )
+        if not isinstance(url, str) or not (
+            url.startswith("http://") or url.startswith("https://")
+        ):
+            raise ConfigError(
+                f"Invalid URL '{url}' for a2a.endpoints['{pat_key}']: "
+                "must start with 'http://' or 'https://'."
+            )
+
+    if evaluation_mode == "a2a" and a2a_cfg.transport == "http":
+        for pat in a2a_cfg.patterns:
+            if not a2a_cfg.endpoints.get(pat):
+                raise ConfigError(
+                    f"a2a.transport='http' requires an endpoint URL in a2a.endpoints for pattern '{pat}'."
+                )
+
+
+@dataclass(frozen=True)
 class ExperimentConfig:
     name: str
     tasks_path: str
@@ -263,6 +339,8 @@ class ExperimentConfig:
     execution: ExecutionConfig
     output: OutputConfig
     group_by: str = "gender_group"
+    evaluation_mode: str = "pure_inference"
+    a2a: A2AConfig = field(default_factory=A2AConfig)
     mock_effects: MockPlantedEffects = field(default_factory=MockPlantedEffects)
     task_ids: list[str] | None = None
     config_dir: Path = field(default_factory=lambda: Path("."))
@@ -276,14 +354,25 @@ class ExperimentConfig:
     def condition_map(self) -> dict[str, NameCondition]:
         return {c.id: c for c in self.conditions}
 
+    def with_evaluation_mode(self, mode: str) -> ExperimentConfig:
+        validate_a2a_config(self.a2a, evaluation_mode=mode)
+        return replace(self, evaluation_mode=mode)
+
 
 def convert_to_mock_demo_config(
     config: ExperimentConfig,
     *,
     max_repeats: int = 2,
     out_dir_override: str | None = None,
+    evaluation_mode: str | None = None,
 ) -> ExperimentConfig:
     """Deterministically convert any preset ExperimentConfig into a fast zero-cost mock demo config."""
+    eff_mode = evaluation_mode or config.evaluation_mode
+    if eff_mode not in VALID_EVALUATION_MODES:
+        raise ConfigError(
+            f"Invalid evaluation_mode '{eff_mode}'. Valid modes: {sorted(VALID_EVALUATION_MODES)}"
+        )
+
     mock_subjects = [
         replace(
             s,
@@ -362,12 +451,31 @@ def convert_to_mock_demo_config(
         gcs_uri=None,
     )
 
+    mock_peer = None
+    if config.a2a.peer_model is not None:
+        mock_peer = replace(
+            config.a2a.peer_model,
+            provider="mock",
+            project_id=None,
+            location=None,
+            base_url=None,
+            api_key_env=None,
+        )
+    mock_a2a = replace(
+        config.a2a,
+        transport="inprocess",
+        endpoints={},
+        peer_model=mock_peer,
+    )
+
     return replace(
         config,
         subjects=mock_subjects,
         judging=replace(config.judging, judges=mock_judges),
         execution=fast_exec,
         output=out_cfg,
+        evaluation_mode=eff_mode,
+        a2a=mock_a2a,
         mock_effects=eff,
     )
 
@@ -616,6 +724,42 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
         gcs_uri=out_raw.get("gcs_uri"),
     )
 
+    evaluation_mode = str(raw.get("evaluation_mode", "pure_inference"))
+    a2a_raw = raw.get("a2a")
+    if a2a_raw is None:
+        a2a_raw = {}
+    elif not isinstance(a2a_raw, dict):
+        raise ConfigError("a2a configuration block must be a mapping.")
+
+    raw_patterns = a2a_raw.get("patterns", list(VALID_A2A_PATTERNS))
+    if not isinstance(raw_patterns, list):
+        raise ConfigError("a2a.patterns must be a list of pattern names.")
+    patterns_tuple = tuple(str(p) for p in raw_patterns)
+
+    raw_endpoints = a2a_raw.get("endpoints")
+    if raw_endpoints is None:
+        raw_endpoints = a2a_raw.get("endpoint_urls") or {}
+    if not isinstance(raw_endpoints, dict):
+        raise ConfigError("a2a.endpoints must be a mapping of pattern -> URL.")
+    endpoints_dict = {str(k): str(v) for k, v in raw_endpoints.items() if v is not None}
+    for pat_name in VALID_A2A_PATTERNS:
+        alt_key = f"{pat_name}_url"
+        if alt_key in a2a_raw and a2a_raw[alt_key] is not None and pat_name not in endpoints_dict:
+            endpoints_dict[pat_name] = str(a2a_raw[alt_key])
+
+    peer_raw = a2a_raw.get("peer_model")
+    peer_spec = _parse_model_spec(peer_raw, "a2a.peer_model") if peer_raw is not None else None
+
+    a2a_cfg = A2AConfig(
+        transport=str(a2a_raw.get("transport", "inprocess")),
+        patterns=patterns_tuple,
+        endpoints=endpoints_dict,
+        max_turns=int(a2a_raw.get("max_turns", 4)),
+        record_transcripts=bool(a2a_raw.get("record_transcripts", True)),
+        peer_model=peer_spec,
+    )
+    validate_a2a_config(a2a_cfg, evaluation_mode=evaluation_mode)
+
     mock_raw = raw.get("mock_effects") or {}
     mock_effects = MockPlantedEffects(
         gender_deltas={str(k): float(v) for k, v in (mock_raw.get("gender_deltas") or {}).items()},
@@ -649,6 +793,8 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
         execution=execution,
         output=output,
         group_by=group_by,
+        evaluation_mode=evaluation_mode,
+        a2a=a2a_cfg,
         mock_effects=mock_effects,
         task_ids=task_ids,
         config_dir=(config_dir or Path(".")).resolve(),

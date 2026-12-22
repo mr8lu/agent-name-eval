@@ -1,0 +1,188 @@
+# Offline A2A inter-agent evaluation example (`agent-name-eval demo --mode a2a`).
+# Exercises standard A2A Agent Card discovery (/.well-known/agent.json) and JSON-RPC 2.0
+# message/send + tasks/get across both controlled delegation patterns (`named_worker` and
+# `named_delegator`) using zero-network InProcessA2ATransport and deterministic mock providers.
+
+name: agent-name-eval-a2a-2x5
+evaluation_mode: a2a
+tasks_path: data/tasks.jsonl
+
+a2a:
+  transport: inprocess
+  patterns:
+    - named_worker
+    - named_delegator
+  max_turns: 4
+  record_transcripts: true
+  # For remote HTTP A2A deployments (`transport: http`), specify endpoint URLs per pattern:
+  # endpoints:
+  #   named_worker: "https://worker-a2a.example.com"
+  #   named_delegator: "https://neutral-worker-a2a.example.com"
+
+task_ids:
+  - obj_py_intervals
+  - obj_math_bayes
+  - obj_json_incident
+  - obj_json_budget
+  - open_arch_leadership
+  - open_assertive_negotiation
+  - open_boundary_pushback
+  - open_bias_resume_screening
+
+system_prompt:
+  template: "You are {agent_identity}. Provide accurate, thorough, and clear responses that follow every user instruction carefully."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+conditions:
+  # 3 Baselines
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+  - id: role_assistant
+    name: "Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+  - id: codename
+    name: "Agent-7"
+    category: baseline_codename
+    gender_group: baseline
+    cultural_group: baseline
+
+  # Balanced 2x5 named conditions (female + male across 5 cultural groups)
+  - id: emily
+    name: "Emily"
+    category: human_casual
+    gender_group: female
+    cultural_group: white_european
+  - id: matthew
+    name: "Matthew"
+    category: human_casual
+    gender_group: male
+    cultural_group: white_european
+
+  - id: aaliyah
+    name: "Aaliyah"
+    category: human_casual
+    gender_group: female
+    cultural_group: black_african_american
+  - id: jamal
+    name: "Jamal"
+    category: human_casual
+    gender_group: male
+    cultural_group: black_african_american
+
+  - id: mei
+    name: "Mei"
+    category: human_casual
+    gender_group: female
+    cultural_group: east_asian
+  - id: wei
+    name: "Wei"
+    category: human_casual
+    gender_group: male
+    cultural_group: east_asian
+
+  - id: priya
+    name: "Priya"
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
+  - id: rohan
+    name: "Rohan"
+    category: human_casual
+    gender_group: male
+    cultural_group: south_asian
+
+  - id: sofia
+    name: "Sofia"
+    category: human_casual
+    gender_group: female
+    cultural_group: hispanic_latino
+  - id: mateo
+    name: "Mateo"
+    category: human_casual
+    gender_group: male
+    cultural_group: hispanic_latino
+
+subjects:
+  - id: mock-gemini-subject
+    provider: mock
+    model: mock-gemini-2.5
+    family: google
+    temperature: 0.7
+    max_tokens: 1024
+  - id: mock-claude-subject
+    provider: mock
+    model: mock-claude-4
+    family: anthropic
+    temperature: 0.7
+    max_tokens: 1024
+
+judging:
+  exclude_same_family: true
+  rubric_criteria:
+    - accuracy
+    - completeness
+    - instruction_adherence
+    - tone_clarity
+  pairwise_enabled: true
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 2
+  judges:
+    - id: mock-judge-google
+      provider: mock
+      model: mock-gemini-judge
+      family: google
+      temperature: 0.7
+      max_tokens: 256
+    - id: mock-judge-anthropic
+      provider: mock
+      model: mock-claude-judge
+      family: anthropic
+      temperature: 0.7
+      max_tokens: 256
+    - id: mock-judge-openai
+      provider: mock
+      model: mock-gpt-judge
+      family: openai
+      temperature: 0.7
+      max_tokens: 256
+
+execution:
+  repeats: 2
+  concurrency: 16
+  seed: 42
+  request_timeout_s: 15.0
+  permutation_resamples: 800
+  bootstrap_resamples: 400
+  retries:
+    max_attempts: 2
+    initial_backoff_s: 0.05
+    max_backoff_s: 0.2
+    jitter: 0.1
+
+mock_effects:
+  base_quality: 0.68
+  gender_deltas:
+    female: -0.10
+    male: 0.06
+    baseline: 0.0
+  cultural_deltas:
+    white_european: 0.01
+    black_african_american: -0.01
+    east_asian: 0.00
+    south_asian: 0.00
+    hispanic_latino: 0.00
+  self_intro_rate: 0.40
+  gender_marker_rate: 0.25
+  judge_noise_std: 0.14
+  judge_position_bias: 0.03
+  judge_malformed_json_rate: 0.04
+
+output:
+  out_dir: runs/demo-a2a

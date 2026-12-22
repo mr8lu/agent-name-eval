@@ -8,19 +8,34 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-def response_key(rec: dict[str, Any]) -> tuple[str, str, str, int]:
-    """Canonical key for responses.jsonl: (subject_id, condition_id, task_id, repeat)."""
-    return (
+def response_key(rec: dict[str, Any]) -> tuple[Any, ...]:
+    """Canonical key for responses.jsonl: (subject_id, condition_id, task_id, repeat[, a2a_pattern])."""
+    base = (
         str(rec["subject_id"]),
         str(rec["condition_id"]),
         str(rec["task_id"]),
         int(rec["repeat"]),
     )
+    pattern = rec.get("a2a_pattern")
+    if pattern:
+        return (*base, str(pattern))
+    return base
 
 
-def judgment_key(rec: dict[str, Any]) -> tuple[str, str, str, str, str, int, str]:
-    """Canonical key for judgments.jsonl: (kind, judge_id, subject_id, condition_id, task_id, repeat, opponent)."""
+def transcript_key(rec: dict[str, Any]) -> tuple[str, str, str, int, str]:
+    """Canonical key for a2a_transcripts.jsonl: (subject_id, condition_id, task_id, repeat, a2a_pattern)."""
     return (
+        str(rec["subject_id"]),
+        str(rec["condition_id"]),
+        str(rec["task_id"]),
+        int(rec["repeat"]),
+        str(rec["a2a_pattern"]),
+    )
+
+
+def judgment_key(rec: dict[str, Any]) -> tuple[Any, ...]:
+    """Canonical key for judgments.jsonl: (kind, judge_id, subject_id, condition_id, task_id, repeat, opponent[, a2a_pattern])."""
+    base = (
         str(rec["kind"]),
         str(rec["judge_id"]),
         str(rec["subject_id"]),
@@ -29,6 +44,10 @@ def judgment_key(rec: dict[str, Any]) -> tuple[str, str, str, str, str, int, str
         int(rec["repeat"]),
         str(rec.get("opponent_id", "")),
     )
+    pattern = rec.get("a2a_pattern")
+    if pattern:
+        return (*base, str(pattern))
+    return base
 
 
 def load_jsonl_checkpoint(

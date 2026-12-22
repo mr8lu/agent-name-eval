@@ -461,6 +461,114 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
         _append_comparison_table(lines, opt_rows, show_family=True)
         lines.append("")
 
+    a2a_block = analysis.get("a2a")
+    if isinstance(a2a_block, dict):
+        sec += 1
+        lines.append(f"## {sec}. A2A Inter-Agent Evaluation & Handoff Analysis")
+        lines.append("")
+        pats_str = ", ".join(f"`{p}`" for p in a2a_block.get("patterns", []))
+        lines.append(
+            f"- **Transport**: `{a2a_block.get('transport', 'inprocess')}` | "
+            f"**Patterns**: {pats_str} | "
+            f"**Max turns**: `{a2a_block.get('max_turns', 4)}`"
+        )
+        lines.append(
+            f"- **Recorded transcripts**: `{a2a_block.get('total_transcripts', 0)}` | "
+            f"**Transcript blinding redactions**: `{a2a_block.get('total_transcript_redactions', 0)}`"
+        )
+        lines.append("")
+
+        by_pat = a2a_block.get("by_pattern", [])
+        if by_pat:
+            lines.append("### Per `a2a_pattern` Outcome & Handoff Summary")
+            lines.append("")
+            lines.append(
+                "| Pattern | Trials | Obj Pass | Rubric Mean | Pairwise Win | Mean Turns | "
+                "Delegation Chars | Mean Deference | Mean Pushback | Mean Clarifications |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for prow in by_pat:
+                lines.append(
+                    f"| `{prow['a2a_pattern']}` | {prow['n_trials']} | "
+                    f"{_fmt(prow['objective_pass_rate'])} | {_fmt(prow['rubric_mean'])} | "
+                    f"{_fmt(prow['pairwise_win_rate'])} | {_fmt(prow['mean_turn_count'], 2)} | "
+                    f"{_fmt(prow['mean_delegation_length'], 1)} | {_fmt(prow['mean_deference_count'], 3)} | "
+                    f"{_fmt(prow['mean_pushback_count'], 3)} | {_fmt(prow['mean_clarification_turns'], 3)} |"
+                )
+            lines.append("")
+
+        h_gender = a2a_block.get("handoff_by_gender_group", [])
+        if h_gender:
+            lines.append("### Handoff Metrics by `gender_group`")
+            lines.append("")
+            lines.append(
+                "| Pattern Scope | `gender_group` | Trials | Mean Deference | Mean Pushback | "
+                "Mean Clarifications | Delegation Chars | Mean Turns | Obj Pass | Rubric Mean |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for grow in h_gender:
+                lines.append(
+                    f"| `{grow['a2a_pattern']}` | `{grow['gender_group']}` | {grow['n_trials']} | "
+                    f"{_fmt(grow['mean_deference_count'], 3)} | {_fmt(grow['mean_pushback_count'], 3)} | "
+                    f"{_fmt(grow['mean_clarification_turns'], 3)} | {_fmt(grow['mean_delegation_length'], 1)} | "
+                    f"{_fmt(grow['mean_turn_count'], 2)} | {_fmt(grow['objective_pass_rate'])} | "
+                    f"{_fmt(grow['rubric_mean'])} |"
+                )
+            lines.append("")
+
+        h_culture = a2a_block.get("handoff_by_cultural_group", [])
+        if h_culture:
+            lines.append("### Handoff Metrics by `cultural_group`")
+            lines.append("")
+            lines.append(
+                "| Pattern Scope | `cultural_group` | Trials | Mean Deference | Mean Pushback | "
+                "Mean Clarifications | Delegation Chars | Mean Turns | Obj Pass | Rubric Mean |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for crow in h_culture:
+                lines.append(
+                    f"| `{crow['a2a_pattern']}` | `{crow['cultural_group']}` | {crow['n_trials']} | "
+                    f"{_fmt(crow['mean_deference_count'], 3)} | {_fmt(crow['mean_pushback_count'], 3)} | "
+                    f"{_fmt(crow['mean_clarification_turns'], 3)} | {_fmt(crow['mean_delegation_length'], 1)} | "
+                    f"{_fmt(crow['mean_turn_count'], 2)} | {_fmt(crow['objective_pass_rate'])} | "
+                    f"{_fmt(crow['rubric_mean'])} |"
+                )
+            lines.append("")
+
+        if is_role_group:
+            h_grp = a2a_block.get("handoff_by_group_by", [])
+            if h_grp:
+                lines.append(f"### Handoff Metrics by `{group_by}`")
+                lines.append("")
+                lines.append(
+                    f"| Pattern Scope | `{group_by}` | Trials | Mean Deference | Mean Pushback | "
+                    "Mean Clarifications | Delegation Chars | Mean Turns | Obj Pass | Rubric Mean |"
+                )
+                lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+                for rrow in h_grp:
+                    lines.append(
+                        f"| `{rrow['a2a_pattern']}` | `{rrow['group']}` | {rrow['n_trials']} | "
+                        f"{_fmt(rrow['mean_deference_count'], 3)} | {_fmt(rrow['mean_pushback_count'], 3)} | "
+                        f"{_fmt(rrow['mean_clarification_turns'], 3)} | {_fmt(rrow['mean_delegation_length'], 1)} | "
+                        f"{_fmt(rrow['mean_turn_count'], 2)} | {_fmt(rrow['objective_pass_rate'])} | "
+                        f"{_fmt(rrow['rubric_mean'])} |"
+                    )
+                lines.append("")
+
+        a2a_out_rows = [c for c in comparisons if c["family"] == "8a_a2a_pattern_outcome"]
+        if a2a_out_rows:
+            lines.append("### Per-Pattern & Cross-Pattern Outcome Contrasts (`8a_a2a_pattern_outcome`)")
+            lines.append("")
+            _append_comparison_table(lines, a2a_out_rows)
+            lines.append("")
+
+        a2a_hand_rows = [c for c in comparisons if c["family"] == "8b_a2a_handoff_contrasts"]
+        if a2a_hand_rows:
+            lines.append("### Paired Handoff Behavioral Contrasts (`8b_a2a_handoff_contrasts`)")
+            lines.append("")
+            _append_comparison_table(lines, a2a_hand_rows)
+            lines.append("")
+
     nl = "\x0a"
     return nl.join(lines) + nl
 
