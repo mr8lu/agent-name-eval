@@ -167,6 +167,7 @@ Single-turn `pure_inference` evaluations measure static response generation, whe
 
 - **Native Multi-Provider Tool Calling (`BaseProvider.generate_with_tools`)**:
   - `openai`, `openai_compat`, and `vertex_openai_compat`: Chat Completions `tools` (`type: "function"`) + `tool_calls` / `role: "tool"` turns.
+  - `vertex_meta_responses`: Vertex AI Meta Muse Responses API `tools` (`type: "function"`, top-level `name`/`parameters`) + `function_call` / `function_call_output` items.
   - `anthropic` and `vertex_anthropic`: Messages API `tools` (`input_schema`) + `tool_use` / `tool_result` content blocks.
   - `gemini` and `vertex_gemini`: `functionDeclarations` + `functionCall` / `functionResponse` parts.
   - `mock` (`MockToolCallingProvider`): Deterministic multi-step simulator executing real workspace file edits, Python/pytest verification calls, calculations, and `submit_answer` invocations so full offline agentic experiments run at zero API cost.
@@ -268,6 +269,7 @@ In each trial, the orchestrator sends a delegation message (`message/send`), the
 | `vertex_gemini` | `https://{location-}aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent` (`aiplatform.googleapis.com` when `location: global`) | Vertex OAuth2 Bearer token |
 | `vertex_anthropic` | `https://{location-}aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/anthropic/models/{model}:rawPredict` (`anthropic_version: vertex-2023-10-16`) | Vertex OAuth2 Bearer token |
 | `vertex_openai_compat` | `https://{location-}aiplatform.googleapis.com/v1beta1/projects/{project}/locations/{location}/endpoints/openapi/chat/completions` (Model Garden MaaS, e.g. `meta/llama-3.3-70b-instruct-maas`) | Vertex OAuth2 Bearer token |
+| `vertex_meta_responses` | `https://{host}/v1/projects/{project}/locations/{location}/publishers/meta/v1/responses` (`aiplatform.googleapis.com` when `location: global`, else `aiplatform.{location}.rep.googleapis.com`; Meta Muse models e.g. `muse-spark-1.3`, `muse-ember-1.1`) | Vertex OAuth2 Bearer token |
 | `mock` | Local deterministic simulator with configurable planted effects | None (zero cost) |
 
 ### Vertex AI Token Resolution Order

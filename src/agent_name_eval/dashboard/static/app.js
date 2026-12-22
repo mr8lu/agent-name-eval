@@ -85,7 +85,17 @@ const state = {
   tasks: [],
   benchmarksCatalog: [],
   agenticToolsCatalog: DEFAULT_AGENTIC_TOOLS_LIST,
-  validProviders: ["mock", "vertex_gemini", "vertex_anthropic", "vertex_openai_compat", "openai", "anthropic", "gemini", "openai_compat"],
+  validProviders: [
+    "mock",
+    "vertex_gemini",
+    "vertex_anthropic",
+    "vertex_openai_compat",
+    "vertex_meta_responses",
+    "openai",
+    "anthropic",
+    "gemini",
+    "openai_compat",
+  ],
   selectedPresetId: "default",
   workingConfig: null,
   conditionViewMode: "matrix", // "matrix" | "table"

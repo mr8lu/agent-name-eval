@@ -31,6 +31,7 @@ from agent_name_eval.providers import (
     parse_tool_response,
     serialize_tools_for_anthropic,
     serialize_tools_for_openai,
+    serialize_tools_for_responses,
     serialize_tools_for_vertex,
 )
 from agent_name_eval.tasks import Task, TaskSpec
@@ -191,6 +192,82 @@ def test_provider_tool_schema_serialization_and_parsing(monkeypatch: pytest.Monk
     assert a_turn.text == "Let me calculate."
     assert a_turn.tool_calls[0].id == "toolu_99"
     assert a_turn.tool_calls[0].arguments == {"expression": "3**4"}
+
+    # 4. Vertex Meta Responses API
+    m_tools = serialize_tools_for_responses(sample_tools)
+    assert m_tools[0]["type"] == "function"
+    assert m_tools[0]["name"] == "calculator"
+    assert "parameters" in m_tools[0]
+
+    m_spec = ModelSpec(
+        id="muse_spark",
+        provider="vertex_meta_responses",
+        model="meta/muse-spark-1.3",
+        family="meta",
+        project_id="demo-proj",
+        location="global",
+    )
+    m_url, m_headers, m_body = build_tool_request(
+        m_spec, history, sample_tools, system_prompt="Sys", vertex_token="tok"
+    )
+    assert m_url.endswith("/locations/global/publishers/meta/v1/responses")
+    assert m_headers["Authorization"] == "Bearer tok"
+    assert m_body["model"] == "muse-spark-1.3"
+    assert m_body["instructions"] == "Sys"
+    assert m_body["store"] is False
+    assert m_body["tools"][0]["name"] == "calculator"
+    assert m_body["input"][0] == {"role": "user", "content": "Compute 6 * 7"}
+    assert m_body["input"][1] == {"role": "assistant", "content": "Calling calculator"}
+    assert m_body["input"][2]["type"] == "function_call"
+    assert m_body["input"][2]["call_id"] == "c1"
+    assert m_body["input"][2]["name"] == "calculator"
+    assert m_body["input"][3] == {"type": "function_call_output", "call_id": "c1", "output": "42"}
+
+    m_turn = parse_tool_response(
+        "vertex_meta_responses",
+        {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Computing now."}],
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "fc_meta_1",
+                    "name": "calculator",
+                    "arguments": '{"expression": "6 * 7"}',
+                },
+            ],
+            "usage": {"input_tokens": 55, "output_tokens": 14},
+        },
+    )
+    assert m_turn.stop_reason == "tool_use"
+    assert m_turn.text == "Computing now."
+    assert len(m_turn.tool_calls) == 1
+    assert m_turn.tool_calls[0].id == "fc_meta_1"
+    assert m_turn.tool_calls[0].arguments == {"expression": "6 * 7"}
+    assert m_turn.tokens_in == 55
+    assert m_turn.tokens_out == 14
+
+    m_truncated = parse_tool_response(
+        "vertex_meta_responses",
+        {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Partial..."}],
+                }
+            ],
+            "usage": {"input_tokens": 20, "output_tokens": 100},
+        },
+    )
+    assert m_truncated.stop_reason == "max_tokens"
+    assert m_truncated.text == "Partial..."
 
 
 @pytest.mark.asyncio

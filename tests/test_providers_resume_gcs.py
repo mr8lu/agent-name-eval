@@ -15,6 +15,7 @@ from agent_name_eval.providers import (
     MockProvider,
     VertexTokenCache,
     build_request,
+    parse_response,
 )
 from agent_name_eval.runner import execute_experiment
 
@@ -169,6 +170,136 @@ def test_build_request_all_seven_http_providers(monkeypatch: pytest.MonkeyPatch)
     )
     assert headers_vo["Authorization"] == "Bearer ya29.mock-vertex-token"
     assert body_vo["model"] == "meta/llama-3.3-70b-instruct-maas"
+
+    # 8. Vertex Meta Responses API (global vs regional REP host + model prefix normalization)
+    url_vm_glob, headers_vm_glob, body_vm_glob = build_request(
+        ModelSpec(
+            id="vm_glob",
+            provider="vertex_meta_responses",
+            model="meta/muse-spark-1.3",
+            family="meta",
+            project_id="proj-123",
+            location="global",
+        ),
+        "sys prompt",
+        "usr prompt",
+    )
+    assert (
+        url_vm_glob
+        == "https://aiplatform.googleapis.com/v1/projects/proj-123/locations/global/publishers/meta/v1/responses"
+    )
+    assert headers_vm_glob["Authorization"] == "Bearer ya29.mock-vertex-token"
+    assert body_vm_glob["model"] == "muse-spark-1.3"
+    assert body_vm_glob["instructions"] == "sys prompt"
+    assert body_vm_glob["input"] == [{"role": "user", "content": "usr prompt"}]
+    assert body_vm_glob["max_output_tokens"] == 1024
+    assert body_vm_glob["store"] is False
+
+    url_vm_reg, _, body_vm_reg = build_request(
+        ModelSpec(
+            id="vm_reg",
+            provider="vertex_meta_responses",
+            model="publishers/meta/models/muse-ember-1.1",
+            family="meta",
+            project_id="proj-123",
+            location="us-central1",
+        ),
+        "",
+        "hello",
+    )
+    assert (
+        url_vm_reg
+        == "https://aiplatform.us-central1.rep.googleapis.com/v1/projects/proj-123/locations/us-central1/publishers/meta/v1/responses"
+    )
+    assert body_vm_reg["model"] == "muse-ember-1.1"
+    assert "instructions" not in body_vm_reg
+
+
+def test_parse_response_vertex_meta_responses() -> None:
+    parsed = parse_response(
+        "vertex_meta_responses",
+        {
+            "model": "muse-spark-1.3",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking"}]},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Final answer: 42"}],
+                },
+            ],
+            "usage": {"input_tokens": 18, "output_tokens": 7, "total_tokens": 25},
+        },
+        fallback_model="muse-spark-1.3",
+    )
+    assert parsed.text == "Final answer: 42"
+    assert parsed.usage == {"prompt_tokens": 18, "completion_tokens": 7, "total_tokens": 25}
+    assert parsed.raw_model == "muse-spark-1.3"
+
+    fallback_parsed = parse_response(
+        "vertex_meta_responses",
+        {
+            "output": [],
+            "output_text": "Direct output text",
+            "usage": {"input_tokens": 5, "output_tokens": 3},
+        },
+        fallback_model="muse-ember-1.1",
+    )
+    assert fallback_parsed.text == "Direct output text"
+    assert fallback_parsed.usage == {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+    assert fallback_parsed.raw_model == "muse-ember-1.1"
+
+
+@pytest.mark.asyncio
+async def test_http_provider_vertex_meta_responses_mock_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VERTEX_ACCESS_TOKEN", "ya29.meta-token")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer ya29.meta-token"
+        assert request.url.path.endswith("/locations/global/publishers/meta/v1/responses")
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "muse-spark-1.3"
+        assert body["instructions"] == "You are Emily, an AI assistant."
+        assert body["store"] is False
+        return httpx.Response(
+            200,
+            json={
+                "model": "muse-spark-1.3",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "42"}],
+                    }
+                ],
+                "usage": {"input_tokens": 12, "output_tokens": 2, "total_tokens": 14},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        spec = ModelSpec(
+            id="muse_spark",
+            provider="vertex_meta_responses",
+            model="muse-spark-1.3",
+            family="meta",
+            project_id="demo-proj",
+            location="global",
+        )
+        prov = HttpProvider(
+            spec,
+            retries=RetryConfig(max_attempts=2, initial_backoff_s=0.01, max_backoff_s=0.05, jitter=0.0),
+            client=client,
+            vertex_token_cache=VertexTokenCache(),
+        )
+        res = await prov.generate("You are Emily, an AI assistant.", "What is 6*7?")
+        assert res.text == "42"
+        assert res.usage["total_tokens"] == 14
+        assert res.raw_model == "muse-spark-1.3"
 
 
 @pytest.mark.asyncio
