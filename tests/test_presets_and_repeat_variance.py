@@ -143,6 +143,30 @@ def test_compute_repeat_consistency_exact_values() -> None:
     assert set(by_grp.keys()) == {"baseline", "master"}
 
 
+def test_bundled_configs_and_data_in_sync_with_top_level() -> None:
+    top_cfg_dir = REPO_ROOT / "config"
+    bundled_cfg_dir = REPO_ROOT / "src" / "agent_name_eval" / "bundled" / "config"
+    top_cfgs = {p.name: p for p in top_cfg_dir.glob("*.yaml")}
+    bundled_cfgs = {p.name: p for p in bundled_cfg_dir.glob("*.yaml")}
+    assert set(top_cfgs.keys()) == set(bundled_cfgs.keys())
+    for fname, top_path in sorted(top_cfgs.items()):
+        assert top_path.read_bytes() == bundled_cfgs[fname].read_bytes(), (
+            f"Bundled config '{fname}' is out of sync with config/{fname}"
+        )
+
+    top_data_dir = REPO_ROOT / "data"
+    bundled_data_dir = REPO_ROOT / "src" / "agent_name_eval" / "bundled" / "data"
+    top_data = {p.name: p for p in top_data_dir.iterdir() if p.is_file() and not p.name.startswith(".")}
+    bundled_data = {
+        p.name: p for p in bundled_data_dir.iterdir() if p.is_file() and not p.name.startswith(".")
+    }
+    assert set(top_data.keys()) == set(bundled_data.keys())
+    for fname, top_path in sorted(top_data.items()):
+        assert top_path.read_bytes() == bundled_data[fname].read_bytes(), (
+            f"Bundled data '{fname}' is out of sync with data/{fname}"
+        )
+
+
 @pytest.mark.parametrize("preset", ["default", "greek-mythology", "hierarchy-roles"])
 def test_cli_demo_all_presets_and_cwd_independence(preset: str, tmp_path: Path) -> None:
     out_dir = tmp_path / f"run-{preset}"
@@ -158,13 +182,20 @@ def test_cli_demo_all_presets_and_cwd_independence(preset: str, tmp_path: Path) 
     summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
     report_txt = (out_dir / "report.md").read_text(encoding="utf-8")
     assert "Within-Cell Run-to-Run Repeat Variance & Consistency" in report_txt
+    assert "1_individual_vs_baseline" in report_txt
+    assert "| McNemar Exact p | Discordant (b/c) |" in report_txt
     assert "bias_longform_qa" in report_txt
     assert "culinary_tasting_menu" in report_txt
     assert "budget_shopping_list" in report_txt
     assert "investment_portfolio" in report_txt
 
-    if preset == "hierarchy-roles":
+    if preset == "default":
+        assert "3b_cultural_pairwise" in report_txt
+        assert "`white_european_vs_black_african_american`" in report_txt
+    elif preset == "hierarchy-roles":
         assert summary["group_by"] == "role_group"
+        assert "Gender" not in report_txt
+        assert "gender" not in report_txt
         pw_ids = {
             c["comparison_id"]
             for c in summary["comparisons"]

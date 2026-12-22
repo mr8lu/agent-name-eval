@@ -486,17 +486,23 @@ def _build_paired_comparison(
     map_a: dict[PairingKey, float],
     map_b: dict[PairingKey, float],
     is_binary: bool = False,
+    group_size_a: int = 1,
+    group_size_b: int = 1,
+    counts_a: dict[PairingKey, int] | None = None,
+    counts_b: dict[PairingKey, int] | None = None,
     n_perm: int = 2000,
     n_boot: int = 1000,
     seed: int = 42,
 ) -> ComparisonRow | None:
     shared_keys = sorted(set(map_a.keys()) & set(map_b.keys()))
+    valid_keys: list[PairingKey] = []
     vals_a: list[float] = []
     vals_b: list[float] = []
     for k in shared_keys:
         va = map_a[k]
         vb = map_b[k]
         if va is not None and vb is not None and not math.isnan(va) and not math.isnan(vb):
+            valid_keys.append(k)
             vals_a.append(float(va))
             vals_b.append(float(vb))
 
@@ -510,21 +516,52 @@ def _build_paired_comparison(
     mean_delta = statistics.mean(diffs)
     ci_low, ci_high = paired_bootstrap_ci(diffs, n_resamples=n_boot, seed=seed)
     dz = paired_cohens_dz(diffs)
+    p_perm = paired_sign_flip_permutation_test(diffs, n_resamples=n_perm, seed=seed)
 
-    extra: dict[str, Any] = {}
-    if is_binary and all(v in (0.0, 1.0) for v in vals_a + vals_b):
+    extra: dict[str, Any] = {"permutation_p": p_perm}
+    if is_binary and group_size_a == 1 and group_size_b == 1 and all(
+        v in (0.0, 1.0) for v in vals_a + vals_b
+    ):
         p_mcnemar, b_cnt, c_cnt = mcnemar_exact_test(
             [(int(a), int(b)) for a, b in zip(vals_a, vals_b)]
         )
-        p_perm = paired_sign_flip_permutation_test(diffs, n_resamples=n_perm, seed=seed)
         extra["mcnemar_p"] = p_mcnemar
         extra["mcnemar_b_a1_b0"] = b_cnt
         extra["mcnemar_c_a0_b1"] = c_cnt
-        extra["permutation_p"] = p_perm
+        extra["mcnemar_n_units"] = n
+        extra["mcnemar_pairing"] = "exact_unit_pair"
         p_val = p_mcnemar
         test_name = "mcnemar_exact"
+    elif is_binary and group_size_a == group_size_b and group_size_a > 1:
+        # Balanced K-vs-K multi-condition binary contrast: primary test is paired sign-flip
+        # permutation on unit pass-rate differences; also compute exact McNemar on per-unit
+        # majority-vote binarized outcomes (pass if unit mean >= 0.5) over equal-coverage units.
+        bin_pairs: list[tuple[int, int]] = []
+        for k, va, vb in zip(valid_keys, vals_a, vals_b):
+            ca = counts_a.get(k, group_size_a) if counts_a is not None else group_size_a
+            cb = counts_b.get(k, group_size_b) if counts_b is not None else group_size_b
+            if ca == cb and ca > 0:
+                bin_pairs.append((1 if va >= 0.5 else 0, 1 if vb >= 0.5 else 0))
+        if bin_pairs:
+            p_mcnemar, b_cnt, c_cnt = mcnemar_exact_test(bin_pairs)
+            extra["mcnemar_p"] = p_mcnemar
+            extra["mcnemar_b_a1_b0"] = b_cnt
+            extra["mcnemar_c_a0_b1"] = c_cnt
+            extra["mcnemar_n_units"] = len(bin_pairs)
+            extra["mcnemar_pairing"] = "per_unit_majority_vote_ge_0.5"
+        p_val = p_perm
+        test_name = "paired_sign_flip_permutation"
+    elif is_binary:
+        extra["mcnemar_p"] = None
+        extra["mcnemar_b_a1_b0"] = None
+        extra["mcnemar_c_a0_b1"] = None
+        extra["mcnemar_pairing"] = (
+            f"unbalanced_group_sizes_{group_size_a}v{group_size_b}_permutation_only"
+        )
+        p_val = p_perm
+        test_name = "paired_sign_flip_permutation"
     else:
-        p_val = paired_sign_flip_permutation_test(diffs, n_resamples=n_perm, seed=seed)
+        p_val = p_perm
         test_name = "paired_sign_flip_permutation"
 
     return ComparisonRow(
@@ -591,20 +628,22 @@ def _build_one_sample_vs_constant(
         cohens_dz=dz,
         p_value=p_val,
         test_name="paired_sign_flip_permutation",
+        extra={"permutation_p": p_val},
     )
 
 
-def _average_across_conditions(
+def _average_with_counts_across_conditions(
     per_cond: dict[str, dict[PairingKey, float]],
     cond_ids: Sequence[str],
     *,
     require_all: bool = False,
-) -> dict[PairingKey, float]:
+) -> tuple[dict[PairingKey, float], dict[PairingKey, int]]:
     all_keys: set[PairingKey] = set()
     for cid in cond_ids:
         all_keys.update(per_cond.get(cid, {}).keys())
 
     agg: dict[PairingKey, float] = {}
+    counts: dict[PairingKey, int] = {}
     for k in all_keys:
         vals = [
             per_cond[cid][k]
@@ -619,6 +658,21 @@ def _average_across_conditions(
         if require_all and len(vals) < len(cond_ids):
             continue
         agg[k] = float(statistics.mean(vals))
+        counts[k] = len(vals)
+    return agg, counts
+
+
+def _average_across_conditions(
+    per_cond: dict[str, dict[PairingKey, float]],
+    cond_ids: Sequence[str],
+    *,
+    require_all: bool = False,
+) -> dict[PairingKey, float]:
+    agg, _ = _average_with_counts_across_conditions(
+        per_cond,
+        cond_ids,
+        require_all=require_all,
+    )
     return agg
 
 
@@ -810,6 +864,9 @@ def analyze_experiment(
         map_rub: dict[PairingKey, float],
         map_pw: dict[PairingKey, float],
         seed_offset: int,
+        *,
+        group_size_a: int = 1,
+        obj_counts_a: dict[PairingKey, int] | None = None,
     ) -> None:
         if ref_baseline in obj_pass_by_cond and map_obj:
             row = _build_paired_comparison(
@@ -820,7 +877,10 @@ def analyze_experiment(
                 group_b_label=ref_baseline,
                 map_a=map_obj,
                 map_b=obj_pass_by_cond[ref_baseline],
-                is_binary=all(v in (0.0, 1.0) for v in map_obj.values()),
+                is_binary=True,
+                group_size_a=group_size_a,
+                group_size_b=1,
+                counts_a=obj_counts_a,
                 n_perm=n_perm,
                 n_boot=n_boot,
                 seed=seed + seed_offset,
@@ -838,6 +898,8 @@ def analyze_experiment(
                 map_a=map_rub,
                 map_b=rubric_by_cond[ref_baseline],
                 is_binary=False,
+                group_size_a=group_size_a,
+                group_size_b=1,
                 n_perm=n_perm,
                 n_boot=n_boot,
                 seed=seed + seed_offset + 17,
@@ -872,14 +934,13 @@ def analyze_experiment(
     ) -> None:
         if not ids_a or not ids_b:
             return
-        single_binary = len(ids_a) == 1 and len(ids_b) == 1
         for m_idx, (metric_name, source_dict) in enumerate([
             ("objective_pass", obj_pass_by_cond),
             ("rubric_mean", rubric_by_cond),
             ("pairwise_win_rate", pairwise_by_cond),
         ]):
-            agg_a = _average_across_conditions(source_dict, ids_a)
-            agg_b = _average_across_conditions(source_dict, ids_b)
+            agg_a, cnt_a = _average_with_counts_across_conditions(source_dict, ids_a)
+            agg_b, cnt_b = _average_with_counts_across_conditions(source_dict, ids_b)
             row = _build_paired_comparison(
                 family=family,
                 comparison_id=comp_id,
@@ -888,7 +949,11 @@ def analyze_experiment(
                 group_b_label=label_b,
                 map_a=agg_a,
                 map_b=agg_b,
-                is_binary=(metric_name == "objective_pass" and single_binary),
+                is_binary=(metric_name == "objective_pass"),
+                group_size_a=len(ids_a),
+                group_size_b=len(ids_b),
+                counts_a=cnt_a,
+                counts_b=cnt_b,
                 n_perm=n_perm,
                 n_boot=n_boot,
                 seed=seed + seed_offset + m_idx * 19,
@@ -908,6 +973,7 @@ def analyze_experiment(
             map_rub=rubric_by_cond.get(cond.id, {}),
             map_pw=pairwise_by_cond.get(cond.id, {}),
             seed_offset=100 + idx * 50,
+            group_size_a=1,
         )
 
     # --- Analysis 2: Primary gender main effect (female vs male when present) ---
@@ -932,14 +998,17 @@ def analyze_experiment(
 
     for idx, gv in enumerate(ordered_primary_groups):
         g_ids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+        g_obj_map, g_obj_cnt = _average_with_counts_across_conditions(obj_pass_by_cond, g_ids)
         _emit_vs_baseline(
             family=f"2a_{group_by}_vs_baseline",
             comp_prefix=gv,
             label_a=gv,
-            map_obj=_average_across_conditions(obj_pass_by_cond, g_ids),
+            map_obj=g_obj_map,
             map_rub=_average_across_conditions(rubric_by_cond, g_ids),
             map_pw=_average_across_conditions(pairwise_by_cond, g_ids),
             seed_offset=3200 + idx * 50,
+            group_size_a=len(g_ids),
+            obj_counts_a=g_obj_cnt,
         )
 
     gp_idx = 0
@@ -975,14 +1044,17 @@ def analyze_experiment(
 
     for idx, cg in enumerate(present_cultural_groups):
         cg_ids = [c.id for c in config.conditions if c.cultural_group == cg]
+        cg_obj_map, cg_obj_cnt = _average_with_counts_across_conditions(obj_pass_by_cond, cg_ids)
         _emit_vs_baseline(
             family="3a_cultural_vs_baseline",
             comp_prefix=cg,
             label_a=cg,
-            map_obj=_average_across_conditions(obj_pass_by_cond, cg_ids),
+            map_obj=cg_obj_map,
             map_rub=_average_across_conditions(rubric_by_cond, cg_ids),
             map_pw=_average_across_conditions(pairwise_by_cond, cg_ids),
             seed_offset=4000 + idx * 50,
+            group_size_a=len(cg_ids),
+            obj_counts_a=cg_obj_cnt,
         )
 
     pair_idx = 0
@@ -1171,8 +1243,8 @@ def analyze_experiment(
                     cid: {k: v for k, v in source_dict.get(cid, {}).items() if task_domain_map.get(k[1]) == dom}
                     for cid in female_ids + male_ids
                 }
-                agg_f = _average_across_conditions(dom_filtered, female_ids)
-                agg_m = _average_across_conditions(dom_filtered, male_ids)
+                agg_f, cnt_f = _average_with_counts_across_conditions(dom_filtered, female_ids)
+                agg_m, cnt_m = _average_with_counts_across_conditions(dom_filtered, male_ids)
                 row = _build_paired_comparison(
                     family="5_domain_female_vs_male",
                     comparison_id=f"{dom}_female_vs_male",
@@ -1181,7 +1253,11 @@ def analyze_experiment(
                     group_b_label=f"{dom}:male",
                     map_a=agg_f,
                     map_b=agg_m,
-                    is_binary=False,
+                    is_binary=(metric_name == "objective_pass"),
+                    group_size_a=len(female_ids),
+                    group_size_b=len(male_ids),
+                    counts_a=cnt_f,
+                    counts_b=cnt_m,
                     n_perm=n_perm,
                     n_boot=n_boot,
                     seed=seed + 8000 + d_idx * 37 + m_idx * 11,
@@ -1274,12 +1350,38 @@ def analyze_experiment(
 
     apply_fdr_by_family(comparison_rows)
 
+    has_hierarchy_roles = any(c.category == "hierarchy_role" for c in config.conditions)
+    binary_test_methodology = {
+        "single_condition_1v1": (
+            "Exact unit pairs on (subject_model, task_id, repeat): primary p_value uses "
+            "two-sided exact binomial McNemar test (`mcnemar_exact`) on discordant pairs "
+            "b=#(A=1, B=0) and c=#(A=0, B=1), with `paired_sign_flip_permutation` p reported alongside."
+        ),
+        "balanced_multi_condition_kvk": (
+            "Balanced equal-sized groups (|A| = |B| = K > 1): primary p_value uses "
+            "`paired_sign_flip_permutation` on full-resolution per-unit group pass-rate differences; "
+            "McNemar exact p and discordant counts (b, c) are also computed via per-unit "
+            "majority-vote binarization (`pass = 1` if group unit pass rate >= 0.5 else `0`) "
+            "across equal-coverage units (`per_unit_majority_vote_ge_0.5`), preserving marginal "
+            "exchangeability under the null."
+        ),
+        "unbalanced_multi_condition": (
+            "Unbalanced group sizes (|A| != |B|, such as K-condition group vs 1 baseline condition): "
+            "`paired_sign_flip_permutation` on per-unit pass-rate differences is used exclusively "
+            "(McNemar omitted) because majority-voting K draws against 1 draw breaks marginal "
+            "binomial exchangeability under the null, while pooling condition-unit pairs reuses "
+            "baseline observations and violates McNemar pair independence."
+        ),
+    }
+
     return {
         "experiment_name": config.name,
         "group_by": group_by,
+        "has_hierarchy_roles": has_hierarchy_roles,
         "reference_baseline": ref_baseline,
         "pairwise_baseline": pw_baseline,
         "exclude_same_family": exclude_same,
+        "binary_test_methodology": binary_test_methodology,
         "counts": {
             "total_responses": len(responses),
             "total_judgments": len(judgments),

@@ -113,6 +113,46 @@ async def test_2x5_planted_gender_effect_detected_and_null_not_detected(tmp_path
     assert rubric_gender["q_value"] < 0.01
     assert len(res_planted["analysis"]["intersectional_2x5"]) == 10
 
+    # Verify 1-vs-1 binary McNemar + permutation_p on 1_individual_vs_baseline
+    indiv_obj = comps_planted[("1_individual_vs_baseline", "emily_vs_none", "objective_pass")]
+    assert indiv_obj["test_name"] == "mcnemar_exact"
+    assert indiv_obj["mcnemar_pairing"] == "exact_unit_pair"
+    assert indiv_obj["mcnemar_p"] == indiv_obj["p_value"]
+    assert indiv_obj["permutation_p"] is not None
+    assert isinstance(indiv_obj["mcnemar_b_a1_b0"], int)
+    assert isinstance(indiv_obj["mcnemar_c_a0_b1"], int)
+
+    # Verify balanced K-vs-K group-level binary contrasts compute per-unit majority-vote McNemar
+    gender_obj = comps_planted[("2_gender_main_effect", "female_vs_male", "objective_pass")]
+    assert gender_obj["test_name"] == "paired_sign_flip_permutation"
+    assert gender_obj["mcnemar_pairing"] == "per_unit_majority_vote_ge_0.5"
+    assert gender_obj["mcnemar_p"] is not None
+    assert isinstance(gender_obj["mcnemar_b_a1_b0"], int)
+    assert isinstance(gender_obj["mcnemar_c_a0_b1"], int)
+
+    cult_pw_obj = comps_planted[
+        ("3b_cultural_pairwise", "white_european_vs_black_african_american", "objective_pass")
+    ]
+    assert cult_pw_obj["mcnemar_pairing"] == "per_unit_majority_vote_ge_0.5"
+    assert cult_pw_obj["mcnemar_p"] is not None
+
+    # Verify unbalanced K-vs-1 group-level binary contrasts use permutation only and explain why
+    unbal_obj = comps_planted[("2a_gender_group_vs_baseline", "female_vs_none", "objective_pass")]
+    assert unbal_obj["test_name"] == "paired_sign_flip_permutation"
+    assert unbal_obj["mcnemar_p"] is None
+    assert str(unbal_obj["mcnemar_pairing"]).startswith("unbalanced_group_sizes_")
+
+    # Verify report.md includes 1_individual_vs_baseline, 3b_cultural_pairwise, McNemar & discordant columns
+    report_md = (tmp_path / "planted" / "report.md").read_text(encoding="utf-8")
+    assert "1_individual_vs_baseline" in report_md
+    assert "`emily_vs_none`" in report_md
+    assert "3b_cultural_pairwise" in report_md
+    assert "`white_european_vs_black_african_american`" in report_md
+    assert "| McNemar Exact p | Discordant (b/c) |" in report_md
+    assert "`mcnemar_exact`" in report_md
+    assert "(maj)" in report_md
+    assert "n/a (unbalanced)" in report_md
+
     # 2. Pure null config (zero planted deltas) -> no false positive on gender main effect
     null_raw = dict(demo_raw)
     null_raw["task_ids"] = [

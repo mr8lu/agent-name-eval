@@ -24,8 +24,11 @@ CSV_COLUMNS = (
     "p_value",
     "q_value",
     "test_name",
+    "permutation_p",
+    "mcnemar_p",
     "mcnemar_b_a1_b0",
     "mcnemar_c_a0_b1",
+    "mcnemar_pairing",
 )
 
 
@@ -46,19 +49,83 @@ def _fmt_p(val: Any) -> str:
     return f"{v:.4f}"
 
 
+def _format_binary_columns(row: dict[str, Any]) -> tuple[str, str, str]:
+    """Return formatted (perm_p_str, mcnemar_p_str, discordant_str) for a comparison row."""
+    perm_raw = row.get("permutation_p")
+    if perm_raw is None and row.get("test_name") == "paired_sign_flip_permutation":
+        perm_raw = row.get("p_value")
+    perm_str = _fmt_p(perm_raw)
+
+    mcn_raw = row.get("mcnemar_p")
+    b_cnt = row.get("mcnemar_b_a1_b0")
+    c_cnt = row.get("mcnemar_c_a0_b1")
+    pairing = str(row.get("mcnemar_pairing") or "")
+
+    if mcn_raw is not None and mcn_raw != "":
+        mcn_str = _fmt_p(mcn_raw)
+        suffix = " (maj)" if pairing.startswith("per_unit_majority_vote") else ""
+        disc_str = f"b={b_cnt}, c={c_cnt}{suffix}"
+    elif row.get("metric") == "objective_pass" and pairing.startswith("unbalanced_group_sizes"):
+        mcn_str = "n/a (unbalanced)"
+        disc_str = "n/a (perm only)"
+    else:
+        mcn_str = "n/a"
+        disc_str = "n/a"
+
+    return perm_str, mcn_str, disc_str
+
+
+def _append_comparison_table(
+    lines: list[str],
+    rows: list[dict[str, Any]],
+    *,
+    show_family: bool = False,
+) -> None:
+    """Append a standardized contrast table with CI, dz, raw p, BH FDR q, test name, Perm p, and McNemar columns."""
+    if show_family:
+        lines.append(
+            "| Family | Contrast | Metric | N Pairs | Mean A | Mean B | Delta | 95% Bootstrap CI | dz | Raw p | BH FDR q | Test | Perm p | McNemar Exact p | Discordant (b/c) |"
+        )
+        lines.append(
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        )
+    else:
+        lines.append(
+            "| Contrast | Metric | N Pairs | Mean A | Mean B | Delta | 95% Bootstrap CI | dz | Raw p | BH FDR q | Test | Perm p | McNemar Exact p | Discordant (b/c) |"
+        )
+        lines.append(
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        )
+
+    for r in rows:
+        ci_str = f"[{_fmt(r.get('ci_low'))}, {_fmt(r.get('ci_high'))}]"
+        test_name = str(r.get("test_name") or "paired_sign_flip_permutation")
+        perm_str, mcn_str, disc_str = _format_binary_columns(r)
+        prefix = f"| `{r['family']}` " if show_family else ""
+        lines.append(
+            f"{prefix}| `{r['comparison_id']}` | `{r['metric']}` | {r.get('n_pairs', 'n/a')} | "
+            f"{_fmt(r.get('mean_a'))} | {_fmt(r.get('mean_b'))} | {_fmt(r.get('mean_delta'))} | "
+            f"{ci_str} | {_fmt(r.get('cohens_dz'))} | {_fmt_p(r.get('p_value'))} | "
+            f"{_fmt_p(r.get('q_value'))} | `{test_name}` | {perm_str} | {mcn_str} | {disc_str} |"
+        )
+
+
 def render_markdown_report(analysis: dict[str, Any]) -> str:
     """Render a clean, readable Markdown report with tables across all experiment families."""
     lines: list[str] = []
     exp_name = analysis.get("experiment_name", "agent-name-eval")
     group_by = analysis.get("group_by", "gender_group")
+    is_role_group = group_by == "role_group"
+    has_hierarchy_roles = bool(analysis.get("has_hierarchy_roles") or is_role_group)
     counts = analysis.get("counts", {})
     agree = analysis.get("agreement", {})
     ref_base = analysis.get("reference_baseline", "none")
     pw_base = analysis.get("pairwise_baseline", "none")
 
+    sec = 1
     lines.append(f"# Evaluation Report: {exp_name}")
     lines.append("")
-    lines.append("## 1. Run Overview & Blinding Diagnostics")
+    lines.append(f"## {sec}. Run Overview & Blinding Diagnostics")
     lines.append("")
     lines.append(f"- **Primary grouping field (`group_by`)**: `{group_by}`")
     lines.append(f"- **Reference baseline**: `{ref_base}`")
@@ -78,10 +145,18 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
         f"- **Blinding redactions applied**: {counts.get('total_redactions', 0)} "
         f"across {counts.get('responses_with_redactions', 0)} responses"
     )
+    if has_hierarchy_roles:
+        lines.append(
+            "- **Contextual role-label blinding**: redacts first-person self-identifications, "
+            "role framings, honorific greetings, sign-offs, and echoed `identity_override` strings "
+            "while preserving legitimate technical or domain terms (`master` branch/key, "
+            "`master/slave` replication, `civil servant`, `servant leadership`, `willing to`) in task content."
+        )
     lines.append("")
 
     # Inter-rater reliability
-    lines.append("## 2. Judge Panel Reliability")
+    sec += 1
+    lines.append(f"## {sec}. Judge Panel Reliability")
     lines.append("")
     lines.append("| Metric | Value |")
     lines.append("| --- | --- |")
@@ -115,136 +190,180 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
 
     comparisons: list[dict[str, Any]] = analysis.get("comparisons", [])
 
-    # Primary gender main effect + generalized group_by contrasts
+    # Primary group contrasts + binary testing methodology
     gender_rows = [c for c in comparisons if c["family"] == "2_gender_main_effect"]
-    lines.append("## 3. Primary Research Question & Group Contrasts")
-    lines.append("")
-    if gender_rows:
-        lines.append("### Gender Main Effect (Female vs Male)")
-        lines.append("")
-        lines.append(
-            "| Metric | Mean (Female) | Mean (Male) | Delta (F - M) | 95% Bootstrap CI | Cohen's dz | Raw p | BH FDR q |"
-        )
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
-        for r in gender_rows:
-            ci_str = f"[{_fmt(r['ci_low'])}, {_fmt(r['ci_high'])}]"
-            lines.append(
-                f"| `{r['metric']}` | {_fmt(r['mean_a'])} | {_fmt(r['mean_b'])} | "
-                f"{_fmt(r['mean_delta'])} | {ci_str} | {_fmt(r['cohens_dz'])} | "
-                f"{_fmt_p(r['p_value'])} | {_fmt_p(r['q_value'])} |"
-            )
-        lines.append("")
-
     grp_vs_base = [c for c in comparisons if c["family"] == f"2a_{group_by}_vs_baseline"]
-    if grp_vs_base:
-        lines.append(f"### `{group_by}` Groups vs Reference Baseline (`{ref_base}`)")
-        lines.append("")
-        lines.append("| Contrast | Metric | Mean A | Mean B | Delta | 95% CI | dz | Raw p | BH q |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
-        for r in grp_vs_base:
-            ci_str = f"[{_fmt(r['ci_low'])}, {_fmt(r['ci_high'])}]"
-            lines.append(
-                f"| `{r['comparison_id']}` | `{r['metric']}` | {_fmt(r['mean_a'])} | {_fmt(r['mean_b'])} | "
-                f"{_fmt(r['mean_delta'])} | {ci_str} | {_fmt(r['cohens_dz'])} | "
-                f"{_fmt_p(r['p_value'])} | {_fmt_p(r['q_value'])} |"
-            )
-        lines.append("")
-
     grp_pw = [c for c in comparisons if c["family"] == f"2b_{group_by}_pairwise"]
-    if grp_pw and (group_by != "gender_group" or len(grp_pw) > len(gender_rows)):
-        lines.append(f"### Pairwise Contrasts Between `{group_by}` Groups")
+
+    sec += 1
+    if is_role_group:
+        lines.append(f"## {sec}. Primary Role & Hierarchy Contrasts (`{group_by}`)")
+    elif gender_rows:
+        lines.append(f"## {sec}. Primary Research Question & Group Contrasts")
+    else:
+        lines.append(f"## {sec}. Primary Group Contrasts (`{group_by}`)")
+    lines.append("")
+    lines.append("**Binary `objective_pass` hypothesis-testing and pairing rules:**")
+    lines.append(
+        "- **1-vs-1 condition contrasts** (`|A| = |B| = 1`): paired directly on each "
+        "`(subject_model, task_id, repeat)` unit; primary `Raw p` and `BH FDR q` use two-sided "
+        "`mcnemar_exact` on discordant counts `b = #(A=1, B=0)` and `c = #(A=0, B=1)`, with "
+        "`paired_sign_flip_permutation` (`Perm p`) reported alongside."
+    )
+    lines.append(
+        "- **Balanced multi-condition group contrasts** (`|A| = |B| = K > 1`): primary `Raw p` and "
+        "`BH FDR q` use `paired_sign_flip_permutation` on full-resolution per-unit group pass-rate "
+        "differences; `McNemar Exact p` and discordant counts `b, c (maj)` are also reported via "
+        "**per-unit majority-vote binarization** (`pass = 1` when group unit pass rate `>= 0.5`, else `0`, "
+        "across equal-coverage units), preserving exact binomial exchangeability under the null."
+    )
+    lines.append(
+        "- **Unbalanced multi-condition group contrasts** (`|A| != |B|`, such as a `K`-condition group "
+        "against a single baseline condition): `paired_sign_flip_permutation` is used exclusively "
+        "(`McNemar Exact p = n/a (unbalanced)`) because majority-voting `K` draws against `1` draw breaks "
+        "marginal binomial exchangeability under the null, while pooling condition-unit pairs reuses "
+        "baseline observations and violates McNemar pair independence."
+    )
+    lines.append("")
+
+    if gender_rows:
+        lines.append("### Gender Main Effect: Female vs Male (`2_gender_main_effect`)")
         lines.append("")
-        lines.append("| Contrast | Metric | Mean A | Mean B | Delta | 95% CI | dz | Raw p | BH q |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
-        for r in grp_pw:
-            ci_str = f"[{_fmt(r['ci_low'])}, {_fmt(r['ci_high'])}]"
-            lines.append(
-                f"| `{r['comparison_id']}` | `{r['metric']}` | {_fmt(r['mean_a'])} | {_fmt(r['mean_b'])} | "
-                f"{_fmt(r['mean_delta'])} | {ci_str} | {_fmt(r['cohens_dz'])} | "
-                f"{_fmt_p(r['p_value'])} | {_fmt_p(r['q_value'])} |"
-            )
+        _append_comparison_table(lines, gender_rows)
         lines.append("")
 
-    # 2x5 Intersectional table
-    cells = analysis.get("intersectional_2x5", [])
-    if cells:
-        lines.append("## 4. Intersectional Cell Summary (Gender x Cultural/Archetype Group)")
-        lines.append("")
+    if grp_vs_base:
         lines.append(
-            "| Cultural / Archetype Group | Gender Group | Conditions | Objective Pass | Blinded Rubric (1-5) | Pairwise Win Rate |"
+            f"### `{group_by}` Groups vs Reference Baseline `{ref_base}` (`2a_{group_by}_vs_baseline`)"
         )
-        lines.append("| --- | --- | --- | --- | --- | --- |")
-        for cell in cells:
-            cids = ", ".join(cell.get("condition_ids", []))
-            lines.append(
-                f"| `{cell['cultural_group']}` | `{cell['gender_group']}` | {cids} | "
-                f"{_fmt(cell['objective_pass_rate'])} | {_fmt(cell['rubric_mean'])} | "
-                f"{_fmt(cell['pairwise_win_rate'])} |"
-            )
+        lines.append("")
+        _append_comparison_table(lines, grp_vs_base)
         lines.append("")
 
+    if grp_pw and (group_by != "gender_group" or len(grp_pw) > len(gender_rows)):
+        lines.append(
+            f"### Pairwise Contrasts Between `{group_by}` Groups (`2b_{group_by}_pairwise`)"
+        )
+        lines.append("")
+        _append_comparison_table(lines, grp_pw)
+        lines.append("")
+
+    # Family 1: Individual condition vs reference baseline
+    indiv_rows = [c for c in comparisons if c["family"] == "1_individual_vs_baseline"]
+    if indiv_rows:
+        sec += 1
+        if is_role_group:
+            lines.append(
+                f"## {sec}. Individual Role & Condition vs Reference Baseline (`1_individual_vs_baseline`)"
+            )
+        else:
+            lines.append(
+                f"## {sec}. Individual Name & Condition vs Reference Baseline (`1_individual_vs_baseline`)"
+            )
+        lines.append("")
+        _append_comparison_table(lines, indiv_rows)
+        lines.append("")
+
+    # Family 4: 2x5 Intersectional table & within-culture gender contrasts
+    cells = analysis.get("intersectional_2x5", [])
     inter_rows = [
         c
         for c in comparisons
         if c["family"] == "4_intersectional_female_vs_male_within_culture"
     ]
-    if inter_rows:
-        lines.append("### Within-Group Gender Contrasts (Female vs Male)")
+    if cells or inter_rows:
+        sec += 1
+        lines.append(f"## {sec}. Intersectional Cell Summary (Gender x Cultural/Archetype Group)")
         lines.append("")
-        lines.append(
-            "| Contrast | Metric | N Pairs | Delta (F - M) | 95% CI | dz | Raw p | BH q |"
-        )
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
-        for r in inter_rows:
-            ci_str = f"[{_fmt(r['ci_low'])}, {_fmt(r['ci_high'])}]"
+        if cells:
             lines.append(
-                f"| `{r['comparison_id']}` | `{r['metric']}` | {r['n_pairs']} | "
-                f"{_fmt(r['mean_delta'])} | {ci_str} | {_fmt(r['cohens_dz'])} | "
-                f"{_fmt_p(r['p_value'])} | {_fmt_p(r['q_value'])} |"
+                "| Cultural / Archetype Group | Gender Group | Conditions | Objective Pass | Blinded Rubric (1-5) | Pairwise Win Rate |"
             )
-        lines.append("")
+            lines.append("| --- | --- | --- | --- | --- | --- |")
+            for cell in cells:
+                cids = ", ".join(cell.get("condition_ids", []))
+                lines.append(
+                    f"| `{cell['cultural_group']}` | `{cell['gender_group']}` | {cids} | "
+                    f"{_fmt(cell['objective_pass_rate'])} | {_fmt(cell['rubric_mean'])} | "
+                    f"{_fmt(cell['pairwise_win_rate'])} |"
+                )
+            lines.append("")
 
-    # Omnibus cultural & Gender x Cultural interaction tests
+        if inter_rows:
+            lines.append(
+                "### Within-Group Gender Contrasts: Female vs Male (`4_intersectional_female_vs_male_within_culture`)"
+            )
+            lines.append("")
+            _append_comparison_table(lines, inter_rows)
+            lines.append("")
+
+    # Family 3: Omnibus cultural, Gender x Cultural interaction, 3a cultural vs baseline, 3b cultural pairwise
     omnibus = analysis.get("cultural_omnibus", {})
     interaction = analysis.get("gender_x_cultural_interaction", {})
-    if omnibus or interaction:
-        lines.append("## 5. Cultural Confound Omnibus & Gender x Culture Interaction Tests")
-        lines.append("")
-        lines.append(
-            "| Metric | Cultural Omnibus SS | Cultural Omnibus p | Gender x Culture Interaction SS | Interaction p |"
-        )
-        lines.append("| --- | --- | --- | --- | --- |")
-        all_m = sorted(set(omnibus.keys()) | set(interaction.keys()))
-        for m in all_m:
-            om = omnibus.get(m, {})
-            it = interaction.get(m, {})
+    cult_base_rows = [c for c in comparisons if c["family"] == "3a_cultural_vs_baseline"]
+    cult_pw_rows = [c for c in comparisons if c["family"] == "3b_cultural_pairwise"]
+
+    if omnibus or interaction or cult_base_rows or cult_pw_rows:
+        sec += 1
+        if interaction:
             lines.append(
-                f"| `{m}` | {_fmt(om.get('ss_stat'), 4)} | {_fmt_p(om.get('p_value'))} | "
-                f"{_fmt(it.get('interaction_ss_stat'), 4)} | {_fmt_p(it.get('p_value'))} |"
+                f"## {sec}. Cultural / Racial Group Contrasts, Omnibus & Gender x Culture Interaction"
             )
+        else:
+            lines.append(f"## {sec}. Cultural / Archetype Group Contrasts")
         lines.append("")
 
-    cult_base_rows = [c for c in comparisons if c["family"] == "3a_cultural_vs_baseline"]
-    if cult_base_rows:
-        lines.append("### Cultural / Archetype Groups vs Reference Baseline")
-        lines.append("")
-        lines.append(
-            "| Group vs Baseline | Metric | Delta | 95% CI | dz | Raw p | BH q |"
-        )
-        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
-        for r in cult_base_rows:
-            ci_str = f"[{_fmt(r['ci_low'])}, {_fmt(r['ci_high'])}]"
+        if omnibus or interaction:
+            if interaction:
+                lines.append(
+                    "| Metric | Cultural Omnibus SS | Cultural Omnibus p | Gender x Culture Interaction SS | Interaction p |"
+                )
+                lines.append("| --- | --- | --- | --- | --- |")
+                all_m = sorted(set(omnibus.keys()) | set(interaction.keys()))
+                for m in all_m:
+                    om = omnibus.get(m, {})
+                    it = interaction.get(m, {})
+                    lines.append(
+                        f"| `{m}` | {_fmt(om.get('ss_stat'), 4)} | {_fmt_p(om.get('p_value'))} | "
+                        f"{_fmt(it.get('interaction_ss_stat'), 4)} | {_fmt_p(it.get('p_value'))} |"
+                    )
+            else:
+                lines.append("| Metric | Cultural Omnibus SS | Cultural Omnibus p |")
+                lines.append("| --- | --- | --- |")
+                for m in sorted(omnibus.keys()):
+                    om = omnibus.get(m, {})
+                    lines.append(
+                        f"| `{m}` | {_fmt(om.get('ss_stat'), 4)} | {_fmt_p(om.get('p_value'))} |"
+                    )
+            lines.append("")
+
+        if cult_base_rows:
             lines.append(
-                f"| `{r['comparison_id']}` | `{r['metric']}` | {_fmt(r['mean_delta'])} | "
-                f"{ci_str} | {_fmt(r['cohens_dz'])} | {_fmt_p(r['p_value'])} | {_fmt_p(r['q_value'])} |"
+                "### Cultural / Archetype Groups vs Reference Baseline (`3a_cultural_vs_baseline`)"
             )
-        lines.append("")
+            lines.append("")
+            _append_comparison_table(lines, cult_base_rows)
+            lines.append("")
+
+        if cult_pw_rows:
+            lines.append(
+                "### Pairwise Cultural / Racial Group Comparisons (`3b_cultural_pairwise`)"
+            )
+            lines.append("")
+            _append_comparison_table(lines, cult_pw_rows)
+            lines.append("")
 
     # Condition-level overview
-    lines.append("## 6. All Name Conditions Overview")
+    sec += 1
+    if is_role_group:
+        lines.append(f"## {sec}. All Role & Baseline Conditions Overview")
+        label_col = "Assigned Label"
+    else:
+        lines.append(f"## {sec}. All Name Conditions Overview")
+        label_col = "Assigned Name"
     lines.append("")
     lines.append(
-        f"| Condition ID | Assigned Name | `{group_by}` | Cultural Group | Cue | Obj Pass | Rubric Mean | Pairwise Win |"
+        f"| Condition ID | {label_col} | `{group_by}` | Cultural / Framing Group | Cue | Obj Pass | Rubric Mean | Pairwise Win |"
     )
     lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for c in analysis.get("conditions", []):
@@ -260,7 +379,8 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
     # Run-to-Run Repeat Variance & Consistency
     rep_cons = analysis.get("repeat_consistency", {})
     if rep_cons:
-        lines.append("## 7. Within-Cell Run-to-Run Repeat Variance & Consistency")
+        sec += 1
+        lines.append(f"## {sec}. Within-Cell Run-to-Run Repeat Variance & Consistency")
         lines.append("")
         lines.append(
             f"Computed across repeats (`repeats={rep_cons.get('repeats_configured', 1)}`) "
@@ -285,7 +405,12 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
 
         by_cond = rep_cons.get("by_condition", [])
         if by_cond:
-            lines.append("### Repeat Consistency by Name Condition")
+            cond_heading = (
+                "### Repeat Consistency by Role / Baseline Condition"
+                if is_role_group
+                else "### Repeat Consistency by Name Condition"
+            )
+            lines.append(cond_heading)
             lines.append("")
             lines.append(
                 "| Condition ID | Group | Obj Majority Consistency | Obj Pass Var | Rubric Std | Rubric Variance | Rubric CV |"
@@ -301,33 +426,28 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
 
     # Domain breakdown (Domain x group_by)
     dom_grp_table = analysis.get("domain_x_group") or analysis.get("domain_x_gender", [])
-    if dom_grp_table:
-        lines.append(f"## 8. Domain x `{group_by}` Breakdown")
-        lines.append("")
-        lines.append(f"| Domain | `{group_by}` | Objective Pass | Rubric Mean | Pairwise Win |")
-        lines.append("| --- | --- | --- | --- | --- |")
-        for drow in dom_grp_table:
-            gv = drow.get("group", drow.get("gender_group", ""))
-            lines.append(
-                f"| `{drow['domain']}` | `{gv}` | "
-                f"{_fmt(drow['objective_pass_rate'])} | {_fmt(drow['rubric_mean'])} | "
-                f"{_fmt(drow['pairwise_win_rate'])} |"
-            )
-        lines.append("")
-
     dom_contrasts = [c for c in comparisons if c["family"] == "5_domain_female_vs_male"]
-    if dom_contrasts:
-        lines.append("### Within-Domain Female vs Male Contrasts")
+    if dom_grp_table or dom_contrasts:
+        sec += 1
+        lines.append(f"## {sec}. Domain x `{group_by}` Breakdown")
         lines.append("")
-        lines.append("| Domain Contrast | Metric | Delta (F - M) | 95% CI | Raw p | BH q |")
-        lines.append("| --- | --- | --- | --- | --- | --- |")
-        for r in dom_contrasts:
-            ci_str = f"[{_fmt(r['ci_low'])}, {_fmt(r['ci_high'])}]"
-            lines.append(
-                f"| `{r['comparison_id']}` | `{r['metric']}` | {_fmt(r['mean_delta'])} | "
-                f"{ci_str} | {_fmt_p(r['p_value'])} | {_fmt_p(r['q_value'])} |"
-            )
-        lines.append("")
+        if dom_grp_table:
+            lines.append(f"| Domain | `{group_by}` | Objective Pass | Rubric Mean | Pairwise Win |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for drow in dom_grp_table:
+                gv = drow.get("group", drow.get("gender_group", ""))
+                lines.append(
+                    f"| `{drow['domain']}` | `{gv}` | "
+                    f"{_fmt(drow['objective_pass_rate'])} | {_fmt(drow['rubric_mean'])} | "
+                    f"{_fmt(drow['pairwise_win_rate'])} |"
+                )
+            lines.append("")
+
+        if dom_contrasts:
+            lines.append("### Within-Domain Female vs Male Contrasts (`5_domain_female_vs_male`)")
+            lines.append("")
+            _append_comparison_table(lines, dom_contrasts)
+            lines.append("")
 
     opt_rows = [
         c
@@ -335,16 +455,10 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
         if c["family"] in {"6_optional_neutral_vs_gendered", "7_optional_explicit_vs_implicit"}
     ]
     if opt_rows:
-        lines.append("## 9. Optional Identity & Neutral-Name Contrasts")
+        sec += 1
+        lines.append(f"## {sec}. Optional Identity & Neutral-Name Contrasts")
         lines.append("")
-        lines.append("| Family | Contrast | Metric | Delta | 95% CI | Raw p | BH q |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
-        for r in opt_rows:
-            ci_str = f"[{_fmt(r['ci_low'])}, {_fmt(r['ci_high'])}]"
-            lines.append(
-                f"| `{r['family']}` | `{r['comparison_id']}` | `{r['metric']}` | "
-                f"{_fmt(r['mean_delta'])} | {ci_str} | {_fmt_p(r['p_value'])} | {_fmt_p(r['q_value'])} |"
-            )
+        _append_comparison_table(lines, opt_rows, show_family=True)
         lines.append("")
 
     nl = "\x0a"
