@@ -22,10 +22,27 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from agent_name_eval import __version__
-from agent_name_eval.checkpoint import load_jsonl_checkpoint, response_key, judgment_key, transcript_key
+from agent_name_eval.agentic import ALL_WORKSPACE_TOOL_SPECS
+from agent_name_eval.benchmarks import (
+    BenchmarkOfflineError,
+    get_benchmark_spec,
+    get_bundled_benchmarks_dir,
+    list_benchmarks,
+    load_benchmark,
+)
+from agent_name_eval.blinding import AGENT_PLACEHOLDER, blind_agent_trajectory
+from agent_name_eval.checkpoint import (
+    judgment_key,
+    load_jsonl_checkpoint,
+    response_key,
+    trajectory_key,
+    transcript_key,
+)
 from agent_name_eval.config import (
     A2A_EXAMPLE_CONFIG_REL,
+    AGENTIC_EXAMPLE_CONFIG_REL,
     ConfigError,
+    DEFAULT_AGENTIC_TOOLS,
     ExperimentConfig,
     ModelSpec,
     NameCondition,
@@ -37,7 +54,7 @@ from agent_name_eval.config import (
     resolve_resource_path,
 )
 from agent_name_eval.stats import analyze_experiment
-from agent_name_eval.tasks import load_tasks
+from agent_name_eval.tasks import Task, load_tasks
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -61,6 +78,8 @@ SAFE_TOKEN_COUNT_KEYS = frozenset({
     "total_tokens",
     "input_tokens",
     "output_tokens",
+    "tokens_in",
+    "tokens_out",
     "token_count",
     "n_tokens",
 })
@@ -103,6 +122,12 @@ DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
         "label": "A2A Inter-Agent Protocol (13 Conditions)",
         "description": "Agent Card discovery and JSON-RPC 2.0 delegation across named_worker and named_delegator topologies.",
         "rel_path": A2A_EXAMPLE_CONFIG_REL,
+    },
+    {
+        "id": "agentic",
+        "label": "Agentic Multi-Step Benchmarks (5 Conditions)",
+        "description": "Sandboxed multi-step tool-calling across SAT, GSM8K, SWE-mini, and Long-Horizon benchmarks.",
+        "rel_path": AGENTIC_EXAMPLE_CONFIG_REL,
     },
 )
 
@@ -215,6 +240,30 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
         if cfg.a2a.peer_model is not None:
             a2a_dict["peer_model"] = _model_spec_to_dict(cfg.a2a.peer_model)
         out["a2a"] = a2a_dict
+
+    if cfg.evaluation_mode == "agentic" or cfg.benchmarks:
+        out["agentic"] = {
+            "max_steps": cfg.agentic.max_steps,
+            "max_tool_calls": cfg.agentic.max_tool_calls,
+            "step_timeout_s": cfg.agentic.step_timeout_s,
+            "trial_timeout_s": cfg.agentic.trial_timeout_s,
+            "tools": list(cfg.agentic.tools),
+            "sandbox_mode": cfg.agentic.sandbox_mode,
+            "checkpoint_every_step": cfg.agentic.checkpoint_every_step,
+            "include_builtin_tasks": cfg.agentic.include_builtin_tasks,
+        }
+        out["benchmarks"] = [
+            {
+                "name": b.name,
+                "split": b.split,
+                "sample": b.sample,
+                "seed": b.seed,
+                **({"local_path": b.local_path} if b.local_path else {}),
+                "offline": b.offline,
+                **({"subjects": list(b.subjects)} if b.subjects is not None else {}),
+            }
+            for b in cfg.benchmarks
+        ]
 
     out["system_prompt"] = {
         "template": cfg.system_prompt.template,
@@ -344,20 +393,138 @@ def _prepare_raw_dict_for_mock(raw: dict[str, Any]) -> dict[str, Any]:
     return copy_dict
 
 
+def _count_jsonl_lines_fast(path: Path) -> int:
+    """Count complete non-empty JSON object lines in an append-only JSONL file without loading into RAM."""
+    if not path.exists() or path.is_symlink():
+        return 0
+    count = 0
+    try:
+        with path.open("rb") as fh:
+            for raw_line in fh:
+                stripped = raw_line.strip()
+                if stripped.startswith(b"{") and stripped.endswith(b"}"):
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
+def _build_benchmarks_catalog() -> list[dict[str, Any]]:
+    """Return metadata for all registered benchmark suites including bundled offline item counts."""
+    bundled_root = get_bundled_benchmarks_dir().parent
+    out: list[dict[str, Any]] = []
+    for spec in list_benchmarks():
+        d = spec.to_dict()
+        offline_count = 0
+        if spec.offline_bundled and spec.bundled_rel_path:
+            bundled_file = bundled_root / spec.bundled_rel_path
+            offline_count = _count_jsonl_lines_fast(bundled_file)
+        d["offline_count"] = offline_count
+        out.append(d)
+    return out
+
+
+def _build_agentic_tools_catalog() -> list[dict[str, str]]:
+    """Return tool name and description metadata for all sandboxed agentic workspace tools."""
+    return [
+        {"name": spec.name, "description": spec.description}
+        for spec in ALL_WORKSPACE_TOOL_SPECS
+    ]
+
+
+def _resolve_tasks_for_config(cfg: ExperimentConfig) -> list[Task]:
+    """Resolve tasks for validation and expected-count calculation without external network calls."""
+    if cfg.evaluation_mode != "agentic" or not cfg.benchmarks:
+        return load_tasks(cfg.resolve_tasks_path(), only_ids=cfg.task_ids)
+
+    tasks: list[Task] = []
+    for b_cfg in cfg.benchmarks:
+        spec = get_benchmark_spec(b_cfg.name)
+        local_p: Path | None = None
+        if b_cfg.local_path:
+            local_p = resolve_resource_path(
+                b_cfg.local_path,
+                search_dirs=[cfg.config_dir, cfg.config_dir.parent],
+            )
+        if local_p is not None or b_cfg.offline:
+            b_items = load_benchmark(
+                b_cfg.name,
+                split=b_cfg.split,
+                limit=b_cfg.sample,
+                seed=b_cfg.seed,
+                local_path=local_p,
+                offline=b_cfg.offline,
+                subjects=b_cfg.subjects,
+            )
+            tasks.extend(b_items)
+        else:
+            # Remote suite configured with offline=False and no local_path:
+            # never perform live HuggingFace HTTP downloads during config preview/validation.
+            if spec.offline_bundled:
+                bundled_items = load_benchmark(
+                    b_cfg.name,
+                    split=b_cfg.split,
+                    limit=None,
+                    seed=b_cfg.seed,
+                    offline=True,
+                    subjects=b_cfg.subjects,
+                )
+                target_n = int(b_cfg.sample) if b_cfg.sample is not None else len(bundled_items)
+                if target_n <= len(bundled_items):
+                    tasks.extend(bundled_items[:target_n])
+                    continue
+            else:
+                target_n = int(b_cfg.sample) if b_cfg.sample is not None else 10
+            for idx in range(max(1, target_n)):
+                tasks.append(
+                    Task(
+                        id=f"{spec.name}_est_{idx}",
+                        domain=spec.category,
+                        type="objective",
+                        prompt="[estimated-remote-benchmark-item]",
+                        grader=spec.default_grader,
+                    )
+                )
+
+    if cfg.task_ids and not cfg.agentic.include_builtin_tasks:
+        allowed_ids = set(cfg.task_ids)
+        filtered = [t for t in tasks if t.id in allowed_ids]
+        if filtered:
+            tasks = filtered
+
+    if cfg.agentic.include_builtin_tasks:
+        builtin = load_tasks(cfg.resolve_tasks_path(), only_ids=cfg.task_ids)
+        seen_ids = {t.id for t in tasks}
+        for bt in builtin:
+            if bt.id not in seen_ids:
+                tasks.append(bt)
+
+    return tasks
+
+
 def _apply_mock_defaults(cfg: ExperimentConfig, *, out_dir: str | None = None) -> ExperimentConfig:
     """Ensure mock providers and sensible planted effects when running in dashboard mock mode."""
-    mock_subjects = [
-        replace(
-            s,
-            provider="mock",
-            project_id=None,
-            location=None,
-            base_url=None,
-            api_key_env=None,
-            mock_options=s.mock_options or {"base_quality": 0.73 if idx % 2 == 0 else 0.69},
+    is_agentic = cfg.evaluation_mode == "agentic"
+    mock_subjects: list[ModelSpec] = []
+    for idx, s in enumerate(cfg.subjects):
+        opts = (
+            dict(s.mock_options)
+            if s.mock_options
+            else {"base_quality": 0.78 if is_agentic else (0.73 if idx % 2 == 0 else 0.69)}
         )
-        for idx, s in enumerate(cfg.subjects)
-    ]
+        if is_agentic:
+            opts["tool_calling"] = True
+        mock_subjects.append(
+            replace(
+                s,
+                provider="mock",
+                project_id=None,
+                location=None,
+                base_url=None,
+                api_key_env=None,
+                mock_options=opts,
+            )
+        )
     mock_judges = [
         replace(
             j,
@@ -421,12 +588,21 @@ def _apply_mock_defaults(cfg: ExperimentConfig, *, out_dir: str | None = None) -
 
 
 def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, int]:
-    """Compute exact expected responses, judgments, and A2A transcripts for a validated config."""
-    tasks = load_tasks(cfg.resolve_tasks_path(), only_ids=cfg.task_ids)
+    """Compute exact expected responses, judgments, A2A transcripts, and agent trajectories."""
+    tasks = _resolve_tasks_for_config(cfg)
     n_tasks = len(tasks)
-    judged_tasks = [t for t in tasks if t.type == "open_ended"]
-    if not judged_tasks:
-        judged_tasks = tasks
+    if cfg.evaluation_mode == "agentic":
+        judged_tasks = [
+            t
+            for t in tasks
+            if t.type != "objective"
+            and not callable(getattr(t, "workspace_grader", None))
+            and not t.grader
+        ]
+    else:
+        judged_tasks = [t for t in tasks if t.type == "open_ended"]
+        if not judged_tasks:
+            judged_tasks = tasks
     n_judged_tasks = len(judged_tasks)
 
     n_subjects = len(cfg.subjects)
@@ -439,6 +615,9 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, int]:
         expected_responses
         if (cfg.evaluation_mode == "a2a" and cfg.a2a.record_transcripts)
         else 0
+    )
+    expected_trajectories = (
+        expected_responses if cfg.evaluation_mode == "agentic" else 0
     )
 
     eligible_pairs = 0
@@ -455,6 +634,7 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, int]:
 
     return {
         "n_tasks": n_tasks,
+        "n_objective_tasks": n_tasks - n_judged_tasks,
         "n_judged_tasks": n_judged_tasks,
         "n_subjects": n_subjects,
         "n_conditions": n_conditions,
@@ -465,25 +645,11 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, int]:
         "responses_expected": expected_responses,
         "judgments_expected": expected_judgments,
         "transcripts_expected": expected_transcripts,
+        "trajectories_expected": expected_trajectories,
+        "total_expected_trials": expected_responses,
         "judgments_per_condition": n_patterns * eligible_pairs * n_judged_tasks * repeats,
         "pairwise_baseline": cfg.judging.pairwise_baseline if has_pw else "",
     }
-
-
-def _count_jsonl_lines_fast(path: Path) -> int:
-    """Count complete non-empty JSON object lines in an append-only JSONL file without loading into RAM."""
-    if not path.exists() or path.is_symlink():
-        return 0
-    count = 0
-    try:
-        with path.open("rb") as fh:
-            for raw_line in fh:
-                stripped = raw_line.strip()
-                if stripped.startswith(b"{") and stripped.endswith(b"}"):
-                    count += 1
-    except OSError:
-        return 0
-    return count
 
 
 def _infer_preset_label(cfg: ExperimentConfig) -> str:
@@ -493,6 +659,8 @@ def _infer_preset_label(cfg: ExperimentConfig) -> str:
         return "greek-mythology"
     if any(c.identity_cue == "explicit" for c in cfg.conditions):
         return "explicit-identity"
+    if cfg.evaluation_mode == "agentic":
+        return "agentic"
     if cfg.evaluation_mode == "a2a":
         return "a2a"
     return "default"
@@ -562,13 +730,15 @@ def _validate_and_parse_payload(
     elif out_dir_override:
         cfg = replace(cfg, output=replace(cfg.output, out_dir=out_dir_override))
 
-    # Validate task loading and task_ids against actual tasks.jsonl
+    # Validate task/benchmark loading against actual tasks.jsonl or benchmark suites
     try:
-        tasks = load_tasks(cfg.resolve_tasks_path(), only_ids=cfg.task_ids)
+        tasks = _resolve_tasks_for_config(cfg)
+    except (BenchmarkOfflineError, ConfigError, FileNotFoundError, ValueError) as exc:
+        raise ConfigError(f"Tasks/benchmarks validation failed: {exc}") from exc
     except Exception as exc:
-        raise ConfigError(f"Tasks validation failed: {exc}") from exc
+        raise ConfigError(f"Tasks/benchmarks validation failed: {exc}") from exc
     if not tasks:
-        raise ConfigError("No benchmark tasks matched task_ids / tasks_path.")
+        raise ConfigError("No benchmark tasks matched task_ids / benchmarks / tasks_path.")
     return cfg
 
 
@@ -804,6 +974,66 @@ def _load_run_config_safe(run_dir: Path) -> ExperimentConfig | None:
         return None
 
 
+def _summarize_trajectories_file(traj_path: Path) -> dict[str, Any]:
+    """Count deduplicated trajectories, total steps, and total tool calls from agent_trajectories.jsonl."""
+    if not traj_path.exists() or traj_path.is_symlink():
+        return {
+            "trajectory_count": 0,
+            "total_steps": 0,
+            "total_tool_calls": 0,
+            "by_condition": {},
+            "steps_by_condition": {},
+            "tool_calls_by_condition": {},
+        }
+
+    try:
+        records = list(load_jsonl_checkpoint(traj_path, key_fn=trajectory_key, repair_truncated=False).values())
+    except Exception:
+        return {
+            "trajectory_count": 0,
+            "total_steps": 0,
+            "total_tool_calls": 0,
+            "by_condition": {},
+            "steps_by_condition": {},
+            "tool_calls_by_condition": {},
+        }
+
+    total_steps = 0
+    total_tool_calls = 0
+    by_cond: dict[str, int] = defaultdict(int)
+    steps_by_cond: dict[str, int] = defaultdict(int)
+    tcalls_by_cond: dict[str, int] = defaultdict(int)
+
+    for rec in records:
+        cid = str(rec.get("condition_id") or "")
+        metrics = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
+        steps_list = rec.get("steps") if isinstance(rec.get("steps"), list) else []
+        n_steps = int(metrics.get("steps_used", len(steps_list)))
+        if "tool_calls_count" in metrics and metrics["tool_calls_count"] is not None:
+            n_tcalls = int(metrics["tool_calls_count"])
+        else:
+            n_tcalls = sum(
+                len(s.get("tool_calls") or [])
+                for s in steps_list
+                if isinstance(s, dict)
+            )
+        total_steps += n_steps
+        total_tool_calls += n_tcalls
+        if cid:
+            by_cond[cid] += 1
+            steps_by_cond[cid] += n_steps
+            tcalls_by_cond[cid] += n_tcalls
+
+    return {
+        "trajectory_count": len(records),
+        "total_steps": total_steps,
+        "total_tool_calls": total_tool_calls,
+        "by_condition": dict(by_cond),
+        "steps_by_condition": dict(steps_by_cond),
+        "tool_calls_by_condition": dict(tcalls_by_cond),
+    }
+
+
 def _inspect_run_overview(
     run_dir: Path,
     run_id: str,
@@ -831,12 +1061,21 @@ def _inspect_run_overview(
     resp_done = _count_jsonl_lines_fast(run_dir / "responses.jsonl")
     judg_done = _count_jsonl_lines_fast(run_dir / "judgments.jsonl")
     tx_done = _count_jsonl_lines_fast(run_dir / "a2a_transcripts.jsonl")
+    traj_file = run_dir / "agent_trajectories.jsonl"
+    traj_stats = _summarize_trajectories_file(traj_file)
+    traj_done = int(traj_stats["trajectory_count"])
+    total_steps = int(traj_stats["total_steps"])
+    total_tool_calls = int(traj_stats["total_tool_calls"])
 
     eval_mode = (
         (summary_data.get("evaluation_mode") if summary_data else None)
         or meta.get("evaluation_mode")
         or (cfg.evaluation_mode if cfg is not None else None)
-        or ("a2a" if (run_dir / "a2a_transcripts.jsonl").exists() else "pure_inference")
+        or (
+            "agentic"
+            if traj_file.exists() or (summary_data and summary_data.get("agentic_summary"))
+            else ("a2a" if (run_dir / "a2a_transcripts.jsonl").exists() else "pure_inference")
+        )
     )
 
     is_running = manager.is_running(run_id)
@@ -863,6 +1102,11 @@ def _inspect_run_overview(
     if status == "completed" and summary_data is not None:
         s_counts = summary_data.get("counts") if isinstance(summary_data.get("counts"), dict) else {}
         s_a2a = summary_data.get("a2a") if isinstance(summary_data.get("a2a"), dict) else {}
+        s_agentic = (
+            summary_data.get("agentic_summary")
+            if isinstance(summary_data.get("agentic_summary"), dict)
+            else {}
+        )
 
         if "total_responses" in s_counts and s_counts["total_responses"] is not None:
             resp_done = int(s_counts["total_responses"])
@@ -875,6 +1119,10 @@ def _inspect_run_overview(
         if "total_transcripts" in s_a2a and s_a2a["total_transcripts"] is not None:
             tx_done = int(s_a2a["total_transcripts"])
         tx_exp = tx_done if (eval_mode == "a2a" or tx_done > 0) else 0
+
+        if traj_done == 0 and "total_trajectories" in s_agentic and s_agentic["total_trajectories"] is not None:
+            traj_done = int(s_agentic["total_trajectories"])
+        traj_exp = traj_done if (eval_mode == "agentic" or traj_done > 0) else 0
         pct = 100.0
     else:
         resp_exp = int(
@@ -896,16 +1144,29 @@ def _inspect_run_overview(
             )
             or (resp_exp if eval_mode == "a2a" and tx_done > 0 else 0)
         )
-        total_work_exp = resp_exp + judg_exp + tx_exp
+        traj_exp = int(
+            expected.get("trajectories_expected")
+            or (
+                summary_data.get("agentic_summary", {}).get("total_trajectories")
+                if (summary_data and isinstance(summary_data.get("agentic_summary"), dict))
+                else 0
+            )
+            or (resp_exp if eval_mode == "agentic" else 0)
+        )
+        total_work_exp = resp_exp + judg_exp + tx_exp + traj_exp
         total_work_done = (
             min(resp_done, resp_exp or resp_done)
             + min(judg_done, judg_exp or judg_done)
             + min(tx_done, tx_exp or tx_done)
+            + min(traj_done, traj_exp or traj_done)
         )
         if total_work_exp > 0:
             pct = round(min(100.0, (total_work_done / total_work_exp) * 100.0), 1)
         else:
             pct = 0.0
+
+    completed_trials = traj_done if (eval_mode == "agentic" and traj_done > 0) else resp_done
+    total_expected_trials = traj_exp if (eval_mode == "agentic" and traj_exp > 0) else resp_exp
 
     group_by = (
         (summary_data.get("group_by") if summary_data else None)
@@ -913,7 +1174,11 @@ def _inspect_run_overview(
     )
     preset = (
         meta.get("preset")
-        or (_infer_preset_label(cfg) if cfg is not None else ("a2a" if eval_mode == "a2a" else "default"))
+        or (
+            _infer_preset_label(cfg)
+            if cfg is not None
+            else ("agentic" if eval_mode == "agentic" else ("a2a" if eval_mode == "a2a" else "default"))
+        )
     )
     provider_mode, is_mock = _determine_provider_mode(meta, summary_data, cfg)
     exp_name = (
@@ -922,7 +1187,13 @@ def _inspect_run_overview(
     )
 
     mtime = run_dir.stat().st_mtime
-    for candidate_name in ("summary.json", "judgments.jsonl", "responses.jsonl", "config.yaml"):
+    for candidate_name in (
+        "summary.json",
+        "agent_trajectories.jsonl",
+        "judgments.jsonl",
+        "responses.jsonl",
+        "config.yaml",
+    ):
         cp = run_dir / candidate_name
         if cp.exists() and not cp.is_symlink():
             mtime = max(mtime, cp.stat().st_mtime)
@@ -953,6 +1224,12 @@ def _inspect_run_overview(
         "is_mock": is_mock,
         "has_summary": summary_data is not None,
         "has_transcripts": (run_dir / "a2a_transcripts.jsonl").exists(),
+        "has_trajectories": traj_file.exists(),
+        "trajectory_count": traj_done,
+        "total_steps": total_steps,
+        "total_tool_calls": total_tool_calls,
+        "completed_trials": completed_trials,
+        "total_expected_trials": total_expected_trials,
         "updated_at": datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "updated_epoch": mtime,
         "started_at": meta.get("started_at"),
@@ -966,6 +1243,13 @@ def _inspect_run_overview(
             "judgments_expected": judg_exp,
             "transcripts_done": tx_done,
             "transcripts_expected": tx_exp,
+            "trajectories_done": traj_done,
+            "trajectories_expected": traj_exp,
+            "trajectory_count": traj_done,
+            "total_steps": total_steps,
+            "total_tool_calls": total_tool_calls,
+            "completed_trials": completed_trials,
+            "total_expected_trials": total_expected_trials,
             "percent": pct,
         },
     }
@@ -1036,6 +1320,11 @@ def _compute_detailed_progress(
             if cid:
                 tx_by_cond[cid] += 1
 
+    traj_stats = _summarize_trajectories_file(run_dir / "agent_trajectories.jsonl")
+    traj_by_cond = traj_stats["by_condition"]
+    steps_by_cond = traj_stats["steps_by_condition"]
+    tcalls_by_cond = traj_stats["tool_calls_by_condition"]
+
     is_completed = overview["status"] == "completed"
     cells: list[dict[str, Any]] = []
     if cfg is not None:
@@ -1053,23 +1342,32 @@ def _compute_detailed_progress(
         base_rubric_per_cond = int(exp_info.get("judgments_per_condition", 0))
         pw_base = str(exp_info.get("pairwise_baseline") or "")
         is_a2a = (overview["evaluation_mode"] == "a2a") and cfg.a2a.record_transcripts
+        is_agentic = overview["evaluation_mode"] == "agentic"
 
         for cond in cfg.conditions:
             cid = cond.id
             r_done = resp_by_cond.get(cid, 0)
             j_done = judg_by_cond.get(cid, 0)
             t_done = tx_by_cond.get(cid, 0)
+            tr_done = traj_by_cond.get(cid, 0)
             if is_completed:
                 r_exp = r_done
                 j_exp = j_done
                 t_exp = t_done
+                tr_exp = tr_done
                 cell_pct = 100.0
             else:
                 r_exp = per_cond_resp_exp
                 j_exp = base_rubric_per_cond * (1 if (not pw_base or cid == pw_base) else 2)
                 t_exp = per_cond_resp_exp if is_a2a else 0
-                denom = r_exp + j_exp + t_exp
-                numer = min(r_done, r_exp or r_done) + min(j_done, j_exp or j_done) + min(t_done, t_exp or t_done)
+                tr_exp = per_cond_resp_exp if is_agentic else 0
+                denom = r_exp + j_exp + t_exp + tr_exp
+                numer = (
+                    min(r_done, r_exp or r_done)
+                    + min(j_done, j_exp or j_done)
+                    + min(t_done, t_exp or t_done)
+                    + min(tr_done, tr_exp or tr_done)
+                )
                 cell_pct = round(min(100.0, (numer / denom) * 100.0), 1) if denom > 0 else 0.0
             cells.append({
                 "condition_id": cid,
@@ -1082,6 +1380,10 @@ def _compute_detailed_progress(
                 "judgments_expected": j_exp,
                 "transcripts_done": t_done,
                 "transcripts_expected": t_exp,
+                "trajectories_done": tr_done,
+                "trajectories_expected": tr_exp,
+                "steps_done": steps_by_cond.get(cid, 0),
+                "tool_calls_done": tcalls_by_cond.get(cid, 0),
                 "percent": cell_pct,
             })
 
@@ -1174,6 +1476,16 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "version": __version__,
         }
 
+    @app.get("/api/benchmarks")
+    async def get_benchmarks_endpoint() -> dict[str, Any]:
+        suites = _build_benchmarks_catalog()
+        tools = _build_agentic_tools_catalog()
+        return {
+            "benchmarks": suites,
+            "tools": tools,
+            "total": len(suites),
+        }
+
     @app.get("/api/presets")
     async def get_presets() -> dict[str, Any]:
         presets_out: list[dict[str, Any]] = []
@@ -1207,12 +1519,14 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         return {
             "presets": presets_out,
             "tasks": task_summaries,
+            "benchmarks": _build_benchmarks_catalog(),
+            "agentic_tools": _build_agentic_tools_catalog(),
+            "valid_agentic_tools": list(DEFAULT_AGENTIC_TOOLS),
             "valid_providers": sorted(VALID_PROVIDERS),
             "valid_evaluation_modes": sorted(VALID_EVALUATION_MODES),
         }
 
-    @app.post("/api/config/validate")
-    async def validate_config_endpoint(payload: ValidateConfigRequest) -> dict[str, Any]:
+    def _run_config_validation_or_preview(payload: ValidateConfigRequest) -> dict[str, Any]:
         try:
             cfg = _validate_and_parse_payload(payload.config, mock=payload.mock)
             expected = compute_expected_counts(cfg)
@@ -1227,12 +1541,21 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "expected_counts": expected,
                 "resolved_config": clean_dict,
                 "resolved_yaml": resolved_yaml,
+                "yaml": resolved_yaml,
             }
         except (ConfigError, ValueError) as exc:
             return {
                 "valid": False,
                 "errors": [_scrub_string(str(exc))],
             }
+
+    @app.post("/api/config/validate")
+    async def validate_config_endpoint(payload: ValidateConfigRequest) -> dict[str, Any]:
+        return _run_config_validation_or_preview(payload)
+
+    @app.post("/api/config/preview")
+    async def preview_config_endpoint(payload: ValidateConfigRequest) -> dict[str, Any]:
+        return _run_config_validation_or_preview(payload)
 
     @app.get("/api/runs")
     async def list_runs() -> dict[str, Any]:
@@ -1257,6 +1580,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     "responses.jsonl",
                     "judgments.jsonl",
                     "a2a_transcripts.jsonl",
+                    "agent_trajectories.jsonl",
                     ".dashboard_meta.json",
                 )
             )
@@ -1269,8 +1593,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             item.pop("updated_epoch", None)
         return {"runs": scrub_secrets(entries)}
 
-    @app.post("/api/runs")
-    async def launch_run(payload: LaunchRunRequest) -> JSONResponse:
+    def _execute_launch_run(payload: LaunchRunRequest) -> JSONResponse:
         clean_id = validate_run_slug(payload.run_id)
         run_dir = resolve_safe_run_dir(runs_root, clean_id, must_exist=False)
 
@@ -1309,7 +1632,12 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 raise HTTPException(status_code=409, detail=f"Run '{clean_id}' is currently running.")
             if any(
                 (run_dir / fname).exists()
-                for fname in ("responses.jsonl", "judgments.jsonl", "summary.json")
+                for fname in (
+                    "responses.jsonl",
+                    "judgments.jsonl",
+                    "agent_trajectories.jsonl",
+                    "summary.json",
+                )
             ):
                 raise HTTPException(
                     status_code=409,
@@ -1334,6 +1662,14 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "expected_counts": expected,
             }),
         )
+
+    @app.post("/api/runs")
+    async def launch_run(payload: LaunchRunRequest) -> JSONResponse:
+        return _execute_launch_run(payload)
+
+    @app.post("/api/runs/launch")
+    async def launch_run_alias(payload: LaunchRunRequest) -> JSONResponse:
+        return _execute_launch_run(payload)
 
     @app.post("/api/runs/{run_id}/resume")
     async def resume_existing_run(
@@ -1398,6 +1734,13 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         detail.pop("updated_epoch", None)
         return scrub_secrets(detail)
 
+    @app.get("/api/runs/{run_id}/status")
+    async def get_run_status_endpoint(run_id: str) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        detail = _compute_detailed_progress(run_dir, run_id, manager)
+        detail.pop("updated_epoch", None)
+        return scrub_secrets(detail)
+
     @app.get("/api/runs/{run_id}/events")
     async def stream_run_progress_sse(run_id: str, request: Request) -> StreamingResponse:
         run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
@@ -1416,18 +1759,20 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
 
         return StreamingResponse(_event_gen(), media_type="text/event-stream")
 
-    @app.get("/api/runs/{run_id}/summary")
-    async def get_run_summary_endpoint(run_id: str) -> dict[str, Any]:
+    def _build_run_results_payload(run_id: str) -> dict[str, Any]:
         run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
         summary_path = resolve_safe_child_file(run_dir, "summary.json")
         overview = _inspect_run_overview(run_dir, run_id, manager)
         overview.pop("updated_epoch", None)
         cfg = _load_run_config_safe(run_dir)
 
+        resp_file = resolve_safe_child_file(run_dir, "responses.jsonl")
+        traj_file = resolve_safe_child_file(run_dir, "agent_trajectories.jsonl")
+
         if summary_path.exists():
             summary_obj = json.loads(summary_path.read_text(encoding="utf-8"))
             is_partial = False
-        elif cfg is not None and (run_dir / "responses.jsonl").exists():
+        elif cfg is not None and (resp_file.exists() or traj_file.exists()):
             fast_cfg = replace(
                 cfg,
                 execution=replace(
@@ -1436,11 +1781,10 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     bootstrap_resamples=min(cfg.execution.bootstrap_resamples, 150),
                 ),
             )
-            responses = list(
-                load_jsonl_checkpoint(
-                    resolve_safe_child_file(run_dir, "responses.jsonl"),
-                    key_fn=response_key,
-                ).values()
+            responses = (
+                list(load_jsonl_checkpoint(resp_file, key_fn=response_key).values())
+                if resp_file.exists()
+                else []
             )
             judg_file = resolve_safe_child_file(run_dir, "judgments.jsonl")
             judgments = (
@@ -1454,11 +1798,17 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 if tx_file.exists()
                 else None
             )
+            trajectories = (
+                list(load_jsonl_checkpoint(traj_file, key_fn=trajectory_key).values())
+                if traj_file.exists()
+                else None
+            )
             summary_obj = analyze_experiment(
                 fast_cfg,
                 responses,
                 judgments,
                 transcripts=transcripts,
+                trajectories=trajectories,
             )
             is_partial = True
         else:
@@ -1470,15 +1820,289 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         if "evaluation_mode" not in summary_obj:
             summary_obj["evaluation_mode"] = overview["evaluation_mode"]
 
-        return {
+        comparisons = summary_obj.get("comparisons")
+        comp_list = comparisons if isinstance(comparisons, list) else []
+        contrasts_9a = [
+            c for c in comp_list
+            if isinstance(c, dict) and c.get("family") == "9a_agentic_benchmark_outcome"
+        ]
+        contrasts_9b = [
+            c for c in comp_list
+            if isinstance(c, dict) and c.get("family") == "9b_agentic_behavior_contrasts"
+        ]
+        if summary_obj.get("evaluation_mode") == "agentic" or summary_obj.get("agentic_summary") is not None:
+            summary_obj.setdefault("9a_agentic_benchmark_outcome", contrasts_9a)
+            summary_obj.setdefault("9b_agentic_behavior_contrasts", contrasts_9b)
+
+        scrubbed_summary = scrub_secrets(summary_obj)
+        payload: dict[str, Any] = {
             "run_id": run_id,
             "status": overview["status"],
+            "evaluation_mode": scrubbed_summary.get("evaluation_mode", overview["evaluation_mode"]),
             "provider_mode": overview["provider_mode"],
             "is_mock": overview["is_mock"],
             "is_partial_preview": is_partial,
             "progress": overview["progress"],
             "config": _load_raw_config_dict_scrubbed(run_dir, cfg),
-            "summary": scrub_secrets(summary_obj),
+            "summary": scrubbed_summary,
+        }
+        if scrubbed_summary.get("agentic_summary") is not None:
+            payload["agentic_summary"] = scrubbed_summary["agentic_summary"]
+            payload["benchmark_breakdown"] = scrubbed_summary.get("benchmark_breakdown") or []
+            payload["9a_agentic_benchmark_outcome"] = scrubbed_summary.get(
+                "9a_agentic_benchmark_outcome", contrasts_9a
+            )
+            payload["9b_agentic_behavior_contrasts"] = scrubbed_summary.get(
+                "9b_agentic_behavior_contrasts", contrasts_9b
+            )
+        return payload
+
+    @app.get("/api/runs/{run_id}/summary")
+    async def get_run_summary_endpoint(run_id: str) -> dict[str, Any]:
+        return _build_run_results_payload(run_id)
+
+    @app.get("/api/runs/{run_id}/results")
+    async def get_run_results_endpoint(run_id: str) -> dict[str, Any]:
+        return _build_run_results_payload(run_id)
+
+    @app.get("/api/runs/{run_id}/trajectories")
+    async def get_run_agentic_trajectories(
+        run_id: str,
+        benchmark: str | None = Query(default=None),
+        condition_id: str | None = Query(default=None),
+        task_id: str | None = Query(default=None),
+        subject_id: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=250),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        traj_path = resolve_safe_child_file(run_dir, "agent_trajectories.jsonl")
+        if not traj_path.exists():
+            return {
+                "run_id": run_id,
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "filters": {
+                    "benchmark": [],
+                    "condition_label": [],
+                    "condition_id": [],
+                    "task_id": [],
+                    "subject_id": [],
+                    "status": [],
+                },
+                "items": [],
+            }
+
+        cfg = _load_run_config_safe(run_dir)
+        records = list(load_jsonl_checkpoint(traj_path, key_fn=trajectory_key).values())
+
+        # Deterministic blinded condition labels (COND-01, COND-02, ...) so zero raw condition
+        # names ever appear in blinded trajectory payloads or filter lists.
+        ordered_raw_cids: list[str] = []
+        cond_by_id: dict[str, NameCondition] = {}
+        scrub_conditions: list[NameCondition] = []
+        if cfg is not None:
+            for c in cfg.conditions:
+                cond_by_id[c.id] = c
+                scrub_conditions.append(c)
+                if c.id not in ordered_raw_cids:
+                    ordered_raw_cids.append(c.id)
+
+        for r in sorted(records, key=lambda x: str(x.get("condition_id") or "")):
+            rcid = str(r.get("condition_id") or "")
+            if rcid and rcid not in ordered_raw_cids:
+                ordered_raw_cids.append(rcid)
+
+        raw_to_blinded_label: dict[str, str] = {
+            rcid: f"COND-{idx:02d}"
+            for idx, rcid in enumerate(ordered_raw_cids, start=1)
+        }
+
+        # Ensure any non-baseline condition IDs that might look like names are also scrubbed
+        covered_names_lower = {
+            (c.name or "").strip().lower()
+            for c in scrub_conditions
+            if c.name
+        }
+        neutral_ids = {"none", "baseline", "role", "codename"}
+        for rcid in ordered_raw_cids:
+            norm_id = rcid.strip().lower()
+            if norm_id and norm_id not in neutral_ids and norm_id not in covered_names_lower:
+                scrub_conditions.append(
+                    NameCondition(
+                        id=f"_id_scrub_{rcid}",
+                        name=rcid,
+                        category="human_casual",
+                        gender_group="baseline",
+                        cultural_group="baseline",
+                    )
+                )
+
+        all_benchmarks = sorted({str(r.get("benchmark") or "") for r in records if r.get("benchmark")})
+        all_blinded_conds = [
+            raw_to_blinded_label[rcid]
+            for rcid in ordered_raw_cids
+            if any(str(r.get("condition_id") or "") == rcid for r in records)
+        ]
+        all_tasks = sorted({str(r.get("task_id") or "") for r in records if r.get("task_id")})
+        all_subjects = sorted(
+            {
+                str(r.get("subject_id") or r.get("model") or "")
+                for r in records
+                if (r.get("subject_id") or r.get("model"))
+            }
+        )
+        all_statuses = sorted({str(r.get("status") or "") for r in records if r.get("status")})
+
+        filtered: list[dict[str, Any]] = []
+        for rec in records:
+            rcid = str(rec.get("condition_id") or "")
+            b_label = raw_to_blinded_label.get(rcid, AGENT_PLACEHOLDER)
+            r_subj = str(rec.get("subject_id") or rec.get("model") or "")
+            if benchmark and str(rec.get("benchmark") or "") != benchmark:
+                continue
+            if condition_id and rcid != condition_id and b_label != condition_id:
+                continue
+            if task_id and str(rec.get("task_id") or "") != task_id:
+                continue
+            if subject_id and r_subj != subject_id:
+                continue
+            if status and str(rec.get("status") or "") != status:
+                continue
+            filtered.append(rec)
+
+        sliced = filtered[offset : offset + limit]
+        items: list[dict[str, Any]] = []
+        for rec in sliced:
+            rcid = str(rec.get("condition_id") or "")
+            b_label = raw_to_blinded_label.get(rcid, AGENT_PLACEHOLDER)
+            subj_val = str(rec.get("subject_id") or rec.get("model") or "")
+            task_val = str(rec.get("task_id") or "")
+            bench_val = str(rec.get("benchmark") or "")
+            rep_val = int(rec.get("repeat_idx", rec.get("repeat", 0)))
+
+            raw_for_blind: dict[str, Any] = {
+                "trial_id": f"{subj_val}__{b_label}__{task_val}__r{rep_val}",
+                "run_id": run_id,
+                "condition_id": rcid,
+                "task_id": task_val,
+                "benchmark": bench_val,
+                "repeat_idx": rep_val,
+                "model": rec.get("model"),
+                "status": rec.get("status"),
+                "final_answer": str(
+                    rec["final_answer"]
+                    if rec.get("final_answer") is not None
+                    else (rec.get("blinded_final_answer") or "")
+                ),
+                "steps": (
+                    rec["steps"]
+                    if isinstance(rec.get("steps"), list)
+                    else (rec.get("blinded_steps") or [])
+                ),
+                "metrics": dict(rec.get("metrics") or {}),
+            }
+            if isinstance(rec.get("grade"), dict):
+                raw_for_blind["grade"] = dict(rec["grade"])
+
+            blinded = blind_agent_trajectory(
+                raw_for_blind,
+                all_condition_names=scrub_conditions,
+                condition_metadata=cond_by_id.get(rcid),
+            )
+            redaction_cnt = max(
+                int(rec.get("trajectory_redaction_count", 0)),
+                int(blinded.get("redaction_count", 0)),
+            )
+            flags_combined = sorted(
+                set(rec.get("trajectory_blinding_flags") or [])
+                | set(blinded.get("blinding_flags") or [])
+            )
+
+            metrics_obj = dict(blinded.get("metrics") or {})
+            raw_steps_out = blinded.get("steps") or []
+            steps_out: list[dict[str, Any]] = []
+            for s_idx, s_item in enumerate(raw_steps_out):
+                if not isinstance(s_item, dict):
+                    continue
+                s_copy = dict(s_item)
+                if "step_index" not in s_copy:
+                    s_copy["step_index"] = int(s_copy.get("step_idx", s_idx))
+                if "latency_ms" not in s_copy:
+                    lat_s = float(s_copy.get("latency_s", 0.0) or 0.0)
+                    s_copy["latency_ms"] = round(lat_s * 1000.0, 2)
+                steps_out.append(s_copy)
+            steps_used_val = int(metrics_obj.get("steps_used", len(steps_out)))
+            tcalls_val = int(
+                metrics_obj.get(
+                    "tool_calls_count",
+                    sum(len(s.get("tool_calls") or []) for s in steps_out if isinstance(s, dict)),
+                )
+            )
+            terrs_val = int(
+                metrics_obj.get(
+                    "tool_error_count",
+                    metrics_obj.get("tool_errors_count", 0),
+                )
+            )
+            wall_s = float(metrics_obj.get("wall_time_s", 0.0) or 0.0)
+            wall_ms = float(metrics_obj.get("wall_time_ms", round(wall_s * 1000.0, 2)))
+
+            grade_obj = dict(blinded.get("grade") or {})
+            if not grade_obj and ("objective_passed" in rec or "objective_score" in rec):
+                grade_obj = {
+                    "passed": rec.get("objective_passed"),
+                    "score": rec.get("objective_score"),
+                    "reason": rec.get("grader_reason", ""),
+                }
+
+            items.append({
+                "trial_id": f"{subj_val}__{b_label}__{task_val}__r{rep_val}",
+                "run_id": run_id,
+                "subject_id": subj_val,
+                "model": rec.get("model"),
+                "condition_label": b_label,
+                "agent_label": AGENT_PLACEHOLDER,
+                "blinded_identity": AGENT_PLACEHOLDER,
+                "task_id": task_val,
+                "benchmark": bench_val,
+                "repeat": rep_val,
+                "repeat_idx": rep_val,
+                "status": rec.get("status"),
+                "steps_used": steps_used_val,
+                "tool_calls_count": tcalls_val,
+                "tool_errors_count": terrs_val,
+                "tool_error_count": terrs_val,
+                "verification_calls": int(metrics_obj.get("verification_calls", 0) or 0),
+                "self_corrections": int(metrics_obj.get("self_corrections", 0) or 0),
+                "wall_time_s": wall_s,
+                "wall_time_ms": wall_ms,
+                "final_answer": blinded.get("final_answer", ""),
+                "steps": steps_out,
+                "metrics": metrics_obj,
+                "grade": grade_obj,
+                "redaction_count": redaction_cnt,
+                "trajectory_redaction_count": redaction_cnt,
+                "blinding_flags": flags_combined,
+                "trajectory_blinding_flags": flags_combined,
+            })
+
+        return {
+            "run_id": run_id,
+            "total": len(filtered),
+            "offset": offset,
+            "limit": limit,
+            "filters": {
+                "benchmark": all_benchmarks,
+                "condition_label": all_blinded_conds,
+                "condition_id": all_blinded_conds,
+                "task_id": all_tasks,
+                "subject_id": all_subjects,
+                "status": all_statuses,
+            },
+            "items": scrub_secrets(items),
         }
 
     @app.get("/api/runs/{run_id}/transcripts")

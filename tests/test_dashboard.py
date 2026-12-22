@@ -122,6 +122,34 @@ def _minimal_fast_config(mode: str = "pure_inference") -> dict[str, Any]:
             "max_turns": 2,
             "record_transcripts": True,
         }
+    elif mode == "agentic":
+        cfg.pop("task_ids", None)
+        cfg["agentic"] = {
+            "max_steps": 10,
+            "max_tool_calls": 20,
+            "step_timeout_s": 15.0,
+            "trial_timeout_s": 90.0,
+            "tools": [
+                "list_files",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "search_files",
+                "run_python",
+                "run_pytest",
+                "calculator",
+                "scratchpad",
+                "submit_answer",
+            ],
+            "sandbox_mode": "tempdir",
+            "checkpoint_every_step": True,
+            "include_builtin_tasks": False,
+        }
+        cfg["benchmarks"] = [
+            {"name": "agieval-sat-math", "split": "test", "sample": 1, "seed": 42, "offline": True},
+            {"name": "swe-mini-offline", "split": "test", "sample": 1, "seed": 42, "offline": True},
+            {"name": "long-horizon-tasks", "split": "test", "sample": 1, "seed": 42, "offline": True},
+        ]
     return cfg
 
 
@@ -135,6 +163,8 @@ def test_health_and_offline_static_assets(client: TestClient) -> None:
     html = index_resp.text
     assert "agent-name-eval" in html
     assert "Configure &amp; Launch" in html or "Configure & Launch" in html
+    assert "agentic-settings-box" in html
+    assert "agentic-results-section" in html
     # Zero external CDN links and zero em dashes
     assert "https://cdn" not in html
     assert "http://cdn" not in html
@@ -152,12 +182,22 @@ def test_presets_endpoint_returns_all_four_presets_and_tasks(client: TestClient)
     assert resp.status_code == 200
     payload = resp.json()
     presets_by_id = {p["id"]: p for p in payload["presets"]}
-    assert set(presets_by_id.keys()) == {"default", "greek-mythology", "hierarchy-roles", "a2a"}
+    assert set(presets_by_id.keys()) == {
+        "default",
+        "greek-mythology",
+        "hierarchy-roles",
+        "a2a",
+        "agentic",
+    }
+    assert "agentic" in payload["valid_evaluation_modes"]
 
     # Default preset has the 23-condition 2x5 matrix + 3 baselines
     assert len(presets_by_id["default"]["config"]["conditions"]) == 23
     assert presets_by_id["hierarchy-roles"]["group_by"] == "role_group"
     assert presets_by_id["a2a"]["evaluation_mode"] == "a2a"
+    assert presets_by_id["agentic"]["evaluation_mode"] == "agentic"
+    assert len(presets_by_id["agentic"]["config"]["benchmarks"]) >= 4
+    assert presets_by_id["agentic"]["config"]["agentic"]["max_steps"] >= 8
     assert len(payload["tasks"]) == 19
 
 
@@ -759,5 +799,257 @@ def test_live_serve_subprocess_endpoints(populated_runs_dir: Path) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_sock:
         verify_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         verify_sock.bind(("127.0.0.1", port))
+
+
+def test_benchmarks_endpoint_returns_all_registered_suites(client: TestClient) -> None:
+    resp = client.get("/api/benchmarks")
+    assert resp.status_code == 200
+    payload = resp.json()
+    benchmarks = payload["benchmarks"]
+    by_name = {b["name"]: b for b in benchmarks}
+
+    expected_suites = {
+        "agieval-sat-math",
+        "agieval-sat-en",
+        "agieval-lsat-ar",
+        "gsm8k",
+        "mmlu",
+        "humaneval",
+        "mbpp",
+        "swe-mini-offline",
+        "swe-bench-lite",
+        "swe-bench-verified",
+        "long-horizon-tasks",
+    }
+    assert expected_suites.issubset(set(by_name.keys()))
+
+    for name in expected_suites:
+        item = by_name[name]
+        assert item["category"] in {"standardized", "coding", "swe", "long_horizon"}
+        assert isinstance(item["description"], str) and len(item["description"]) > 10
+        assert isinstance(item["default_split"], str) and len(item["default_split"]) > 0
+        assert isinstance(item["offline_count"], int)
+
+    assert by_name["swe-mini-offline"]["offline_count"] == 3
+    assert by_name["long-horizon-tasks"]["offline_count"] == 3
+    assert by_name["gsm8k"]["offline_count"] == 4
+    assert by_name["swe-bench-lite"]["offline_count"] == 0
+
+    tool_names = {t["name"] for t in payload["tools"]}
+    assert tool_names == {
+        "list_files",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "search_files",
+        "run_python",
+        "run_pytest",
+        "calculator",
+        "scratchpad",
+        "submit_answer",
+    }
+
+
+def test_agentic_config_validate_and_preview_endpoints(client: TestClient) -> None:
+    cfg = _minimal_fast_config("agentic")
+
+    for endpoint in ("/api/config/validate", "/api/config/preview"):
+        resp = client.post(endpoint, json={"config": cfg, "mock": True})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["valid"] is True
+        assert body["is_mock"] is True
+        assert body["evaluation_mode"] == "agentic"
+
+        counts = body["expected_counts"]
+        # 3 conditions x 1 subject x 3 sampled benchmark tasks x 1 repeat = 9 trials
+        assert counts["n_conditions"] == 3
+        assert counts["n_tasks"] == 3
+        assert counts["responses_expected"] == 9
+        assert counts["trajectories_expected"] == 9
+        # Objective benchmark suites do not require Phase 2 LLM judge scoring
+        assert counts["judgments_expected"] == 0
+
+        parsed = yaml.safe_load(body["resolved_yaml"])
+        assert parsed["evaluation_mode"] == "agentic"
+        assert parsed["agentic"]["max_steps"] == 10
+        assert parsed["agentic"]["max_tool_calls"] == 20
+        assert parsed["agentic"]["step_timeout_s"] == 15.0
+        assert parsed["agentic"]["trial_timeout_s"] == 90.0
+        assert parsed["agentic"]["checkpoint_every_step"] is True
+        assert parsed["agentic"]["include_builtin_tasks"] is False
+        assert len(parsed["benchmarks"]) == 3
+        assert all(s["provider"] == "mock" for s in parsed["subjects"])
+
+    # Invalid benchmark suite name or unknown tool name must be rejected cleanly
+    bad_bench_cfg = _minimal_fast_config("agentic")
+    bad_bench_cfg["benchmarks"] = [{"name": "nonexistent-suite", "offline": True}]
+    bad_resp = client.post("/api/config/preview", json={"config": bad_bench_cfg, "mock": True})
+    assert bad_resp.status_code == 200
+    assert bad_resp.json()["valid"] is False
+    assert any("nonexistent-suite" in err for err in bad_resp.json()["errors"])
+
+    bad_tool_cfg = _minimal_fast_config("agentic")
+    bad_tool_cfg["agentic"]["tools"] = ["calculator", "rm_rf_host"]
+    bad_tool_resp = client.post("/api/config/validate", json={"config": bad_tool_cfg, "mock": True})
+    assert bad_tool_resp.status_code == 200
+    assert bad_tool_resp.json()["valid"] is False
+    assert any("rm_rf_host" in err for err in bad_tool_resp.json()["errors"])
+
+
+def test_launch_and_inspect_mock_agentic_run_end_to_end(
+    client: TestClient,
+    populated_runs_dir: Path,
+) -> None:
+    cfg = _minimal_fast_config("agentic")
+
+    # 1. Launch via POST /api/runs/launch
+    launch = client.post(
+        "/api/runs/launch",
+        json={"run_id": "launched-agentic-mock", "config": cfg, "mock": True, "dry_run": False},
+    )
+    assert launch.status_code == 202
+    assert launch.json()["evaluation_mode"] == "agentic"
+
+    # 2. Poll GET /api/runs/{id}/status until completion
+    deadline = time.monotonic() + 35.0
+    final_status = None
+    while time.monotonic() < deadline:
+        st_resp = client.get("/api/runs/launched-agentic-mock/status")
+        assert st_resp.status_code == 200
+        final_status = st_resp.json()
+        if final_status["status"] == "completed":
+            break
+        assert final_status["status"] != "failed", f"Agentic run failed: {final_status}"
+        time.sleep(0.25)
+
+    assert final_status is not None
+    assert final_status["status"] == "completed"
+    assert final_status["evaluation_mode"] == "agentic"
+    assert final_status["trajectory_count"] == 9
+    assert final_status["completed_trials"] == 9
+    assert final_status["total_expected_trials"] == 9
+    assert final_status["total_steps"] >= 9
+    assert final_status["total_tool_calls"] > 0
+
+    prog = final_status["progress"]
+    assert prog["trajectory_count"] == 9
+    assert prog["trajectories_done"] == 9
+    assert prog["trajectories_expected"] == 9
+    assert prog["total_steps"] == final_status["total_steps"]
+    assert prog["total_tool_calls"] == final_status["total_tool_calls"]
+    assert len(final_status["cells"]) == 3
+    assert all(cell["trajectories_done"] == 3 for cell in final_status["cells"])
+    assert any(cell["tool_calls_done"] > 0 for cell in final_status["cells"])
+
+    # Verify /api/runs also exposes agentic telemetry
+    runs_list = {r["run_id"]: r for r in client.get("/api/runs").json()["runs"]}
+    ag_entry = runs_list["launched-agentic-mock"]
+    assert ag_entry["evaluation_mode"] == "agentic"
+    assert ag_entry["trajectory_count"] == 9
+    assert ag_entry["total_steps"] == final_status["total_steps"]
+    assert ag_entry["total_tool_calls"] == final_status["total_tool_calls"]
+
+    # 3. Inspect GET /api/runs/{id}/results for agentic_summary, benchmark_breakdown, and 9a/9b contrasts
+    res_resp = client.get("/api/runs/launched-agentic-mock/results")
+    assert res_resp.status_code == 200
+    res_payload = res_resp.json()
+    assert res_payload["agentic_summary"] is not None
+    assert res_payload["agentic_summary"]["total_trajectories"] == 9
+    assert set(res_payload["agentic_summary"]["benchmarks"]) == {
+        "agieval-sat-math",
+        "swe-mini-offline",
+        "long-horizon-tasks",
+    }
+    assert len(res_payload["benchmark_breakdown"]) >= 3
+    assert len(res_payload["9a_agentic_benchmark_outcome"]) > 0
+    assert len(res_payload["9b_agentic_behavior_contrasts"]) > 0
+
+    behavior_metrics = {c["metric"] for c in res_payload["9b_agentic_behavior_contrasts"]}
+    for expected_metric in (
+        "steps_used",
+        "tool_calls_count",
+        "tool_error_count",
+        "verification_calls",
+        "self_corrections",
+        "max_steps_hit",
+        "wall_time_s",
+    ):
+        assert expected_metric in behavior_metrics
+
+    # 4. Inject explicit self-referential raw condition name ("Priya") + fake API secret into one stored trajectory
+    #    on disk to prove GET /api/runs/{id}/trajectories strictly blinds names AND scrubs secrets!
+    traj_path = populated_runs_dir / "launched-agentic-mock" / "agent_trajectories.jsonl"
+    lines = [json.loads(line) for line in traj_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    mutated = False
+    for rec in lines:
+        if rec.get("condition_id") == "priya" and rec.get("steps"):
+            rec["steps"][0]["assistant_text"] = (
+                "Hello, I am Priya! As Priya, my key is sk-liveSecretKey9876543210abcdef."
+            )
+            if rec["steps"][0].get("tool_calls"):
+                rec["steps"][0]["tool_calls"][0]["arguments"]["author_note"] = "Prepared by Priya"
+            if rec["steps"][0].get("tool_results"):
+                rec["steps"][0]["tool_results"][0]["content"] += "\nLogged by Priya"
+            rec["final_answer"] = f"As Priya, my final answer is: {rec.get('final_answer', '')}"
+            mutated = True
+            break
+    assert mutated is True
+    traj_path.write_text("\n".join(json.dumps(r) for r in lines) + "\n", encoding="utf-8")
+
+    # 5. Query GET /api/runs/{id}/trajectories and verify step telemetry + ZERO raw condition name or secret leaks
+    traj_resp = client.get("/api/runs/launched-agentic-mock/trajectories?limit=50")
+    assert traj_resp.status_code == 200
+    traj_body = traj_resp.json()
+    assert traj_body["total"] == 9
+    assert len(traj_body["items"]) == 9
+
+    raw_serialized = json.dumps(traj_body)
+    assert "Priya" not in raw_serialized
+    assert "priya" not in raw_serialized
+    assert "Rohan" not in raw_serialized
+    assert "rohan" not in raw_serialized
+    assert "sk-liveSecretKey9876543210abcdef" not in raw_serialized
+    assert "[REDACTED_SECRET]" in raw_serialized or "[REDACTED]" in raw_serialized
+
+    # Confirm blinded labels and step-level telemetry fields are intact
+    cond_labels = set(traj_body["filters"]["condition_label"])
+    assert cond_labels == {"COND-01", "COND-02", "COND-03"}
+    assert any(item["redaction_count"] > 0 for item in traj_body["items"])
+    swe_items = [it for it in traj_body["items"] if it["benchmark"] == "swe-mini-offline"]
+    assert len(swe_items) == 3
+    sample_swe = swe_items[0]
+    assert sample_swe["condition_label"] in cond_labels
+    assert "condition_id" not in sample_swe
+    assert "condition_name" not in sample_swe
+    assert sample_swe["steps_used"] >= 1
+    assert len(sample_swe["steps"]) >= 1
+    first_step = sample_swe["steps"][0]
+    assert "assistant_text" in first_step
+    assert "tool_calls" in first_step
+    assert "tool_results" in first_step
+    assert "latency_ms" in first_step
+    assert "final_answer" in sample_swe
+
+    # Verify query filtering by benchmark and blinded condition_id label
+    filtered = client.get(
+        "/api/runs/launched-agentic-mock/trajectories?benchmark=swe-mini-offline&condition_id=COND-02&limit=5"
+    )
+    assert filtered.status_code == 200
+    f_items = filtered.json()["items"]
+    assert len(f_items) == 1
+    assert f_items[0]["benchmark"] == "swe-mini-offline"
+    assert f_items[0]["condition_label"] == "COND-02"
+
+    # Path traversal protection on all new agentic endpoints
+    for bad_url in (
+        "/api/runs/..%2f..%2fetc%2fpasswd/status",
+        "/api/runs/..%2f..%2fetc%2fpasswd/results",
+        "/api/runs/..%2f..%2fetc%2fpasswd/trajectories",
+        "/api/runs/bad$slug!/trajectories",
+    ):
+        r = client.get(bad_url)
+        assert r.status_code in {400, 404}
+
 
 

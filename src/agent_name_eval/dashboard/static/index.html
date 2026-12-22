@@ -23,7 +23,7 @@
         </div>
         <div>
           <h1 class="brand-title">agent-name-eval</h1>
-          <p class="brand-subtitle">Factorial Agent Naming, Blinding &amp; A2A Protocol Workbench</p>
+          <p class="brand-subtitle">Factorial Agent Naming, Blinding, A2A Protocol &amp; Agentic Benchmarks Workbench</p>
         </div>
       </div>
 
@@ -61,7 +61,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">Experiment Preset &amp; Evaluation Mode</h2>
-                <p class="card-desc">Choose a factorial preset and choose between single-turn pure inference or multi-turn A2A inter-agent handoffs.</p>
+                <p class="card-desc">Choose a factorial preset and select single-turn pure inference, multi-turn A2A handoffs, or multi-step agentic benchmark loops.</p>
               </div>
             </div>
 
@@ -76,6 +76,9 @@
                   </button>
                   <button type="button" id="mode-btn-a2a" class="seg-btn" data-eval-mode="a2a">
                     a2a (Inter-Agent JSON-RPC 2.0)
+                  </button>
+                  <button type="button" id="mode-btn-agentic" class="seg-btn" data-eval-mode="agentic">
+                    agentic (Tool Loop &amp; Benchmarks)
                   </button>
                 </div>
               </div>
@@ -114,6 +117,67 @@
                   <label class="field-label" for="cfg-a2a-max-turns">Max Turns (`>= 2`)</label>
                   <input id="cfg-a2a-max-turns" class="text-input" type="number" min="2" max="12" value="4">
                 </div>
+              </div>
+            </div>
+
+            <!-- Conditional Agentic & Open-Source Benchmarks Settings -->
+            <div id="agentic-settings-box" class="subpanel hidden mt-12">
+              <div class="subpanel-title">Agentic Execution Loop, Sandboxed Tools &amp; Open-Source Benchmarks</div>
+
+              <div class="form-row four-col">
+                <div class="field-group">
+                  <label class="field-label" for="cfg-agentic-max-steps">Max Steps (`max_steps`)</label>
+                  <input id="cfg-agentic-max-steps" class="text-input" type="number" min="1" max="200" value="12">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="cfg-agentic-max-tool-calls">Max Tool Calls (`max_tool_calls`)</label>
+                  <input id="cfg-agentic-max-tool-calls" class="text-input" type="number" min="1" max="400" value="24">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="cfg-agentic-step-timeout">Step Timeout (`step_timeout_s`)</label>
+                  <input id="cfg-agentic-step-timeout" class="text-input" type="number" min="1" max="3600" step="1" value="15">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="cfg-agentic-trial-timeout">Trial Timeout (`trial_timeout_s`)</label>
+                  <input id="cfg-agentic-trial-timeout" class="text-input" type="number" min="1" max="86400" step="5" value="120">
+                </div>
+              </div>
+
+              <div class="form-row two-col mt-12">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="cfg-agentic-checkpoint-step" checked>
+                  <span>Checkpoint trajectory after every step (`checkpoint_every_step`)</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="cfg-agentic-include-builtin">
+                  <span>Also include built-in `tasks.jsonl` tasks (`include_builtin_tasks`)</span>
+                </label>
+              </div>
+
+              <div class="field-group mt-12">
+                <div class="subsection-header">
+                  <span class="field-label">Sandboxed Workspace Tools (`tempdir` isolated per trial)</span>
+                  <div class="btn-group">
+                    <button type="button" id="agentic-tools-all-btn" class="btn btn-ghost btn-xs">Enable All Tools</button>
+                    <button type="button" id="agentic-tools-readonly-btn" class="btn btn-ghost btn-xs">Read &amp; Math Only</button>
+                  </div>
+                </div>
+                <div id="agentic-tools-checklist" class="task-chip-grid"></div>
+              </div>
+
+              <div class="field-group mt-16">
+                <div class="subsection-header">
+                  <div>
+                    <span class="field-label">Open-Source Benchmark Suites (Populated from `/api/benchmarks`)</span>
+                    <p class="helper-text">Select suites across Standardized Exams, SWE &amp; Coding, and Long-Horizon tasks with per-suite sample size and offline mode.</p>
+                  </div>
+                  <div class="btn-group">
+                    <button type="button" id="bench-select-preset-btn" class="btn btn-ghost btn-xs">Preset 4 Suites</button>
+                    <button type="button" id="bench-select-offline-btn" class="btn btn-ghost btn-xs">All Offline Suites</button>
+                    <button type="button" id="bench-clear-btn" class="btn btn-ghost btn-xs">Clear</button>
+                  </div>
+                </div>
+                <div id="agentic-benchmarks-picker" class="bench-groups-stack"></div>
               </div>
             </div>
           </div>
@@ -343,7 +407,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">Experiment Runs in `runs/`</h2>
-            <p class="card-desc">Live checkpoint progress computed directly from append-only `responses.jsonl`, `judgments.jsonl`, and `a2a_transcripts.jsonl` line counts.</p>
+            <p class="card-desc">Live checkpoint progress computed directly from append-only `responses.jsonl`, `judgments.jsonl`, `a2a_transcripts.jsonl`, and `agent_trajectories.jsonl`.</p>
           </div>
           <div class="header-actions">
             <span id="poll-indicator" class="poll-pill">Auto-polling every 2s</span>
@@ -362,7 +426,7 @@
                 <th>Provider</th>
                 <th>Responses</th>
                 <th>Judgments</th>
-                <th>A2A Transcripts</th>
+                <th>A2A / Agentic Telemetry</th>
                 <th>Completion</th>
                 <th>Actions</th>
               </tr>
@@ -544,6 +608,67 @@
               <div id="tx-list-pane" class="tx-list-pane" role="listbox" aria-label="A2A transcripts"></div>
               <div id="tx-detail-pane" class="tx-detail-pane">
                 <p class="helper-text">Select a transcript on the left to inspect its blinded JSON-RPC turns and handoff markers.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Agentic Multi-Step Evaluation, Open-Source Benchmarks & Blinded Trajectory Inspector (shown when evaluation_mode == agentic) -->
+        <div id="agentic-results-section" class="card mt-16 hidden">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Agentic Multi-Step Benchmarks, Behavioral Telemetry &amp; Blinded Trajectories</h2>
+              <p class="card-desc" id="agentic-section-desc">Sandboxed multi-step tool-calling across open-source benchmarks with paired 9a outcome and 9b behavioral contrasts.</p>
+            </div>
+          </div>
+
+          <div id="agentic-kpi-strip" class="kpi-grid mb-12"></div>
+
+          <h3 class="subsection-title mb-8">Per-Benchmark Objective Pass Rate &amp; Behavioral Summary</h3>
+          <div id="agentic-benchmark-cards" class="bench-summary-grid mb-12"></div>
+          <div id="agentic-benchmark-table" class="table-scroll"></div>
+
+          <div class="two-col-tables mt-16">
+            <div>
+              <h3 class="subsection-title mb-8" id="agentic-group-behavior-title">Behavioral Telemetry by Group</h3>
+              <div id="agentic-group-behavior-table" class="table-scroll"></div>
+            </div>
+            <div>
+              <h3 class="subsection-title mb-8">Benchmark Outcome Contrasts (`9a_agentic_benchmark_outcome`)</h3>
+              <div id="agentic-9a-table" class="table-scroll"></div>
+            </div>
+          </div>
+
+          <h3 class="subsection-title mt-16 mb-8">Paired Agentic Behavioral Contrasts (`9b_agentic_behavior_contrasts`)</h3>
+          <div id="agentic-9b-table" class="table-scroll"></div>
+
+          <!-- Blinded Agent Trajectory Inspector -->
+          <div class="transcript-inspector mt-20">
+            <div class="subsection-header">
+              <div>
+                <h3 class="subsection-title">Blinded Agent Trajectory Inspector (`agent_trajectories.jsonl`)</h3>
+                <p class="card-desc">Condition identities are blinded (`COND-01`, `COND-02`, ...) and names/identity cues in assistant reasoning, tool arguments, and outputs are redacted to `[AGENT]` / `[REDACTED_IDENTITY]`.</p>
+              </div>
+              <div class="filter-bar">
+                <select id="traj-filter-benchmark" class="select-input input-sm" aria-label="Filter trajectories by benchmark">
+                  <option value="">All Benchmarks</option>
+                </select>
+                <select id="traj-filter-task" class="select-input input-sm" aria-label="Filter trajectories by task">
+                  <option value="">All Tasks</option>
+                </select>
+                <select id="traj-filter-condition" class="select-input input-sm" aria-label="Filter trajectories by blinded condition">
+                  <option value="">All Blinded Conditions</option>
+                </select>
+                <select id="traj-filter-status" class="select-input input-sm" aria-label="Filter trajectories by status">
+                  <option value="">All Statuses</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="tx-browser-grid mt-12">
+              <div id="traj-list-pane" class="tx-list-pane" role="listbox" aria-label="Blinded agent trajectories"></div>
+              <div id="traj-detail-pane" class="tx-detail-pane">
+                <p class="helper-text">Select a blinded trajectory on the left to inspect step-by-step assistant reasoning, tool calls, tool results, latency, and final answer.</p>
               </div>
             </div>
           </div>

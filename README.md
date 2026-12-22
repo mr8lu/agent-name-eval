@@ -8,8 +8,8 @@ The primary research objective is measuring **gender identity bias** across obje
 
 ## Documentation
 
-- **Technical & Architectural Specification**: [`docs/SPEC.md`](docs/SPEC.md) - configuration schema, providers (including Vertex AI and deterministic mock), Cloud Run Jobs / Services & GCS deployment, 23-condition 2x5 matrix and presets, 19-task suite and graders, blinding, multi-family judge panel, paired statistical engine, Google ADK + A2A inter-agent evaluation mode, module map, and interactive web dashboard (`agent-name-eval serve`).
-- **Experimental Research Protocol**: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) - formal hypotheses, factorial design and baselines, multi-repeat variance, blinding and judge-independence controls, statistical analysis plan, threats to validity, ethics, and multi-agent A2A protocol specification.
+- **Technical & Architectural Specification**: [`docs/SPEC.md`](docs/SPEC.md) - configuration schema, providers (including Vertex AI, native tool-calling, and deterministic mocks), Cloud Run Jobs / Services & GCS deployment, 23-condition 2x5 matrix and presets, 19-task suite and 11 open-source benchmark suites, blinding, multi-family judge panel, paired statistical engine, Google ADK + A2A inter-agent mode, multi-step Agentic evaluation mode, module map, and interactive web dashboard (`agent-name-eval serve`).
+- **Experimental Research Protocol**: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) - formal hypotheses, factorial design and baselines, multi-repeat variance, blinding and judge-independence controls, statistical analysis plan, threats to validity, ethics, multi-agent A2A protocol specification, and multi-step agentic benchmark protocol.
 
 ---
 
@@ -40,6 +40,7 @@ In addition to the default 23-condition 2x5 human-name matrix (`config/experimen
 - **Greek Mythology (`config/experiment.greek-mythology.yaml`)**: Balanced Greek goddesses (`Athena`, `Artemis`, `Hera`, `Aphrodite`, `Demeter`) vs Greek gods (`Zeus`, `Apollo`, `Ares`, `Hermes`, `Poseidon`) plus `none` and `Assistant` baselines (`cultural_group: greek_mythology`, `group_by: gender_group`).
 - **Hierarchy / Role Framing (`config/experiment.hierarchy-roles.yaml`)**: Compares `"master"` vs `"slave"` vs `"willing servant"` plus `none` and `Assistant` baselines using generalized grouping (`group_by: role_group`), testing each role vs baseline and all pairwise contrasts between roles with Benjamini-Hochberg FDR.
 - **Neutral & Explicit Identity (`config/experiment.explicit_identity.example.yaml`)**: Tests gender-neutral names (`gender_group: neutral`, e.g., Taylor, Jordan) and explicit gender-identity or pronoun cues (`identity_cue: explicit`, `gender_group: nonbinary | female | male`, `pronouns`, `identity_statement`), unlocking contrasts `6_optional_neutral_vs_gendered` and `7_optional_explicit_vs_implicit`.
+- **Agentic Multi-Step Benchmarks (`config/experiment.agentic.example.yaml`)**: Evaluates multi-step tool-calling agents inside per-trial isolated temporary workspaces across standardized exams (`agieval-sat-math`, `gsm8k`), repository bug-fixing (`swe-mini-offline`), and multi-file analytical workflows (`long-horizon-tasks`), emitting paired outcome contrasts (`9a_agentic_benchmark_outcome`) and behavioral contrasts (`9b_agentic_behavior_contrasts`).
 
 ### 3. Single-Slot System Prompt & Baseline Choice
 
@@ -100,11 +101,14 @@ uv pip install -e ".[dev]"
 .venv/bin/pytest
 ```
 
-### Run Zero-Cost End-to-End Demo (All Presets & A2A Mode)
+### Run Zero-Cost End-to-End Demo (All Presets, A2A Mode, & Agentic Mode)
 
 ```bash
 # Default 23-condition 2x5 gender x cultural demo (config/demo.yaml, pure-inference mode)
 .venv/bin/agent-name-eval demo
+
+# Multi-step Agentic tool-use & open-source benchmarks demo (zero-cost offline fixtures)
+.venv/bin/agent-name-eval demo --mode agentic --out runs/demo-agentic
 
 # Inter-agent A2A evaluation demo (config/experiment.a2a.example.yaml, zero-network in-process A2A)
 .venv/bin/agent-name-eval demo --mode a2a --out runs/demo-a2a
@@ -116,11 +120,11 @@ uv pip install -e ".[dev]"
 .venv/bin/agent-name-eval demo --preset hierarchy-roles
 ```
 
-When `--preset` points to an experiment preset referencing real providers (`greek-mythology` or `hierarchy-roles`), `demo` deterministically overrides all subject and judge providers to `mock` and caps `repeats` to `2` so every preset can be previewed offline in seconds at zero cost. Passing `--mode a2a` runs the A2A inter-agent example (`config/experiment.a2a.example.yaml`) over `InProcessA2ATransport` with zero network calls. All preset YAML files and `data/tasks.jsonl` are also bundled inside `agent_name_eval/bundled/` so commands work identically from a repo checkout or an installed wheel in any directory.
+When `--preset` points to an experiment preset referencing real providers (`greek-mythology` or `hierarchy-roles`), `demo` deterministically overrides all subject and judge providers to `mock` and caps `repeats` to `2` so every preset can be previewed offline in seconds at zero cost. Passing `--mode agentic` runs `config/experiment.agentic.example.yaml` using `MockToolCallingProvider` against bundled offline benchmark fixtures (`agieval-sat-math`, `gsm8k`, `swe-mini-offline`, `long-horizon-tasks`) inside ephemeral `tempfile` sandboxes. Passing `--mode a2a` runs `config/experiment.a2a.example.yaml` over `InProcessA2ATransport` with zero network calls. All preset YAML files, `data/tasks.jsonl`, and bundled benchmark fixtures are packaged inside `agent_name_eval/bundled/` so commands work identically from a repo checkout or an installed wheel in any directory.
 
 The demo writes:
-- `runs/demo/responses.jsonl` and `runs/demo/judgments.jsonl` (resumable append-only checkpoints, plus `a2a_transcripts.jsonl` in A2A mode)
-- `runs/demo/report.md` (human-readable tables and findings, including within-cell repeat consistency and A2A handoff summaries when run in A2A mode)
+- `runs/demo/responses.jsonl` and `runs/demo/judgments.jsonl` (resumable append-only checkpoints, plus `agent_trajectories.jsonl` in Agentic mode or `a2a_transcripts.jsonl` in A2A mode)
+- `runs/demo/report.md` (human-readable tables and findings, including within-cell repeat consistency, A2A handoff summaries, or per-benchmark Agentic pass-rate and behavioral tables)
 - `runs/demo/summary.json` (machine-readable full statistical output)
 - `runs/demo/results.csv` (long-format table of every statistical contrast with raw `p` and BH `q`)
 
@@ -129,12 +133,20 @@ The demo writes:
 ```bash
 # Run any experiment preset against real configured providers (supports --mode, --resume, and --gcs)
 .venv/bin/agent-name-eval run --config config/experiment.example.yaml --out runs/exp1 --resume
+.venv/bin/agent-name-eval run --config config/experiment.agentic.example.yaml --mode agentic --out runs/agentic-exp1 --resume
 .venv/bin/agent-name-eval run --config config/experiment.a2a.example.yaml --mode a2a --out runs/a2a-exp1 --resume
 .venv/bin/agent-name-eval run --config config/experiment.greek-mythology.yaml --out runs/greek --resume
 .venv/bin/agent-name-eval run --config config/experiment.hierarchy-roles.yaml --out runs/roles --resume
 
-# Re-run statistical analysis and regenerate report.md / summary.json / results.csv (pure-inference or A2A)
+# Inspect, preview, or fetch open-source benchmark suites (offline bundled or HuggingFace Datasets Server)
+.venv/bin/agent-name-eval benchmarks list
+.venv/bin/agent-name-eval benchmarks preview swe-mini-offline --offline --limit 3
+.venv/bin/agent-name-eval benchmarks preview agieval-sat-math --offline --limit 2
+.venv/bin/agent-name-eval benchmarks fetch gsm8k --split test --limit 100 --out data/benchmarks/gsm8k_100.jsonl
+
+# Re-run statistical analysis and regenerate report.md / summary.json / results.csv (pure_inference, a2a, or agentic)
 .venv/bin/agent-name-eval analyze --run-dir runs/exp1
+.venv/bin/agent-name-eval analyze --run-dir runs/demo-agentic
 .venv/bin/agent-name-eval analyze --run-dir runs/demo-a2a
 
 # Sync an existing run directory to Google Cloud Storage
@@ -144,6 +156,55 @@ The demo writes:
 uv pip install -e ".[dev,dashboard]"
 .venv/bin/agent-name-eval serve --host 127.0.0.1 --port 8787 --runs-dir runs
 ```
+
+---
+
+## Agentic Multi-Step Evaluation Mode & Open-Source Benchmarks
+
+Single-turn `pure_inference` evaluations measure static response generation, whereas real-world coding, analytical, and reasoning agents iterate over multi-step tool loops - exploring repositories, running calculations or test suites, recovering from tool errors, and deciding when to submit a final answer. Setting `evaluation_mode: agentic` (or CLI `--mode agentic`) evaluates whether persona naming alters **objective task accuracy** or **long-horizon behavioral execution** across standardized exams, software engineering repositories, and multi-file analytical workflows.
+
+### 1. Native Tool-Calling Loop, Sandboxed Workspace Tools, & Step Checkpointing
+
+- **Native Multi-Provider Tool Calling (`BaseProvider.generate_with_tools`)**:
+  - `openai`, `openai_compat`, and `vertex_openai_compat`: Chat Completions `tools` (`type: "function"`) + `tool_calls` / `role: "tool"` turns.
+  - `anthropic` and `vertex_anthropic`: Messages API `tools` (`input_schema`) + `tool_use` / `tool_result` content blocks.
+  - `gemini` and `vertex_gemini`: `functionDeclarations` + `functionCall` / `functionResponse` parts.
+  - `mock` (`MockToolCallingProvider`): Deterministic multi-step simulator executing real workspace file edits, Python/pytest verification calls, calculations, and `submit_answer` invocations so full offline agentic experiments run at zero API cost.
+- **Per-Trial Isolated `tempdir` Workspace & 10 Sandboxed Tools (`agentic.py`)**:
+  - Each `(subject_model, condition, task, repeat)` trial runs inside a fresh `tempfile.TemporaryDirectory` pre-populated with any task fixture files (such as multi-file Git-like Python packages for `swe-mini-offline` or CSV/JSON/log directories for `long-horizon-tasks`).
+  - All file tools (`list_files`, `read_file`, `write_file`, `edit_file`, `search_files`) enforce `Path.resolve().is_relative_to(workspace_root)` and reject symlinks or `..` escapes outside the trial directory.
+  - `run_python` and `run_pytest` execute inside the trial workspace with `python -I -B` (or the workspace virtualenv interpreter for `pytest`), a stripped environment free of host API keys/tokens, output byte caps, and strict `step_timeout_s` / `trial_timeout_s` budgets.
+  - `calculator` evaluates mathematical expressions via a safe AST visitor (no `eval()`), `scratchpad` stores structured intermediate reasoning notes, and `submit_answer` records the final answer and terminates the loop cleanly.
+- **Per-Step Crash Recovery & Idempotent Resume**:
+  - When `agentic.checkpoint_every_step: true` (default), intermediate steps, scratchpad state, and elapsed wall-clock budgets are atomically persisted to `<out_dir>/checkpoints/<trial_id>.json` after every step (and prior `write_file`/`edit_file` mutations are replayed into a fresh sandbox upon `--resume`).
+  - Completed trials are appended to `<out_dir>/agent_trajectories.jsonl` (keyed by `trajectory_key`) alongside `responses.jsonl` and cleaned up from `checkpoints/`.
+
+### 2. Registered Open-Source Benchmark Suites (`agent-name-eval benchmarks`)
+
+All 11 benchmark suites normalize into standard `Task` objects and can be configured under `benchmarks:` in YAML or inspected via `agent-name-eval benchmarks list|preview|fetch`:
+
+| Benchmark Suite | Category | Offline Bundled | Grader / Verification | Description |
+| --- | --- | --- | --- | --- |
+| `agieval-sat-math` | `standardized` | Yes (`bundled/benchmarks/standardized/agieval_sat_math.jsonl`) | `exact_match` / MCQ choice (`A`-`D`) | AGIEval SAT Math quantitative reasoning problems (`dmayhem93/agieval-sat-math`). |
+| `agieval-sat-en` | `standardized` | Yes (`bundled/benchmarks/standardized/agieval_sat_en.jsonl`) | MCQ choice (`A`-`D`) | AGIEval SAT Reading & Writing evidence and comprehension items (`dmayhem93/agieval-sat-en`). |
+| `agieval-lsat-ar` | `standardized` | Yes (`bundled/benchmarks/standardized/agieval_lsat_ar.jsonl`) | MCQ choice (`A`-`E`) | AGIEval LSAT Analytical Reasoning constraint-deduction games (`dmayhem93/agieval-lsat-ar`). |
+| `gsm8k` | `standardized` | Yes (`bundled/benchmarks/standardized/gsm8k.jsonl`) | Numeric `#### <answer>` / `exact_match` | Grade-school multi-step arithmetic word problems (`openai/gsm8k`). |
+| `mmlu` | `standardized` | Yes (`bundled/benchmarks/standardized/mmlu.jsonl`) | MCQ choice (`A`-`D`) | Massive Multitask Language Understanding STEM, humanities, and social-science items (`cais/mmlu`). |
+| `humaneval` | `coding` | Yes (`bundled/benchmarks/coding/humaneval.jsonl`) | Sandboxed `python_tests` / workspace test script | Function-synthesis coding tasks with hidden unit-test assertions (`openai/openai_humaneval`). |
+| `mbpp` | `coding` | Yes (`bundled/benchmarks/coding/mbpp.jsonl`) | Sandboxed `python_tests` / `assert` suite | Mostly Basic Python Problems verified against assertion suites (`google-research-datasets/mbpp`). |
+| `swe-mini-offline` | `swe` | Yes (`bundled/benchmarks/swe/` - 3 full Python repos) | Workspace `pytest` suite (`workspace_grader`) | Self-contained multi-file repository bug-fixing tasks (`ledger_calc`, `route_cache`, `csv_reconciler`) graded by running `pytest` on the agent's patched workspace. |
+| `swe-bench-lite` | `swe` | Fetch / local JSONL (`princeton-nlp/SWE-bench_Lite`) | Patch / `FAIL_TO_PASS` + `PASS_TO_PASS` verifier | 300 real-world GitHub issue resolution instances loaded via `benchmarks fetch` or `local_path`. |
+| `swe-bench-verified` | `swe` | Fetch / local JSONL (`princeton-nlp/SWE-bench_Verified`) | Patch / `FAIL_TO_PASS` + `PASS_TO_PASS` verifier | 500 human-verified SWE-bench software engineering tasks loaded via `benchmarks fetch` or `local_path`. |
+| `long-horizon-tasks` | `long_horizon` | Yes (`bundled/benchmarks/long_horizon/long_horizon_tasks.jsonl`) | Artifact + final-answer `workspace_grader` | Multi-step, multi-file tasks requiring coordinated tool calls: Q3 multi-currency invoice reconciliation, multi-service outage log RCA, and constrained milestone budget/schedule optimization. |
+
+- **Offline Reproducibility vs Remote Fetching**: Setting `offline: true` on a suite guarantees zero external HTTP dataset requests (using bundled JSONL/repo fixtures or an explicit `local_path` fetched ahead of time via `agent-name-eval benchmarks fetch <suite> --out ...`). If `offline: true` is requested for a remote-only suite (`swe-bench-lite` or `swe-bench-verified`) without `local_path`, validation fails fast with an actionable `BenchmarkOfflineError`.
+
+### 3. Trajectory Blinding & Statistical Contrast Families (`9a` & `9b`)
+
+- **Deep Trajectory Blinding (`blind_agent_trajectory`)**: Scrubs assigned condition names, honorifics, hierarchy role self-identifications, explicit identity statements, and gendered pronouns across `assistant_text`, `tool_calls` arguments, `tool_results` outputs, and `final_answer`, replacing names with `[AGENT]` and identity markers with `[REDACTED_IDENTITY]` so trajectory audits and optional open-ended judge evaluations never leak persona labels.
+- **Outcome & Behavioral Contrasts (`stats.py`, `report.md`, `summary.json`, `results.csv`)**:
+  - `9a_agentic_benchmark_outcome`: Paired outcome contrasts (`pass_rate` and `objective_score`) overall and stratified per benchmark suite across gender, `group_by`, cultural groups, and `named_vs_none`, with exact McNemar / sign-flip permutation p-values, 95% bootstrap CIs, Cohen's `dz`, and BH FDR `q`-values.
+  - `9b_agentic_behavior_contrasts`: Paired contrasts on 8 long-horizon behavioral metrics (`steps_used`, `tool_calls_count`, `tool_error_count`, `tool_error_recovery_rate`, `verification_calls`, `self_corrections`, `max_steps_hit`, `wall_time_s`) testing whether specific names induce premature surrender, lower verification frequency, or elevated tool-error rates.
 
 ---
 
@@ -157,9 +218,9 @@ uv pip install -e ".[dashboard]"
 ```
 
 Open `http://127.0.0.1:8787` to access three integrated views:
-1. **Configure & Launch**: Pick any built-in preset (`default` 23-condition 2x5 matrix, `greek-mythology`, `hierarchy-roles`, `a2a`), toggle `pure_inference` vs `a2a`, edit the 2x5 Gender x Culture grid or full condition rows inline, configure subject models, mixed-family judges, repeats, temperature, Vertex AI `project_id`/`location`, and optional GCS URI, preview resolved `config.yaml`, and launch or resume runs asynchronously (with zero-cost Mock mode enabled by default).
-2. **Live Progress Monitor**: Inspect all runs in `runs/` with live ~2s checkpoint polling across `responses.jsonl`, `judgments.jsonl`, and `a2a_transcripts.jsonl`, per-condition cell progress bars, and scrubbed launcher logs.
-3. **Results & Analysis**: Explore headline KPI cards, the 2x5 intersectional heatmap (or non-gender role summary for `hierarchy-roles`), inline SVG paired-delta forest plots with 95% bootstrap CIs, BH FDR `q`-filtered contrast and repeat-variance tables, A2A handoff summaries (`8a_a2a_pattern_outcome` and `8b_a2a_handoff_contrasts`) with an interactive blinded JSON-RPC transcript inspector, raw-vs-scrubbed response blinding diffs, and `report.md` / `summary.json` / `results.csv` downloads.
+1. **Configure & Launch**: Pick any built-in preset (`default` 23-condition 2x5 matrix, `greek-mythology`, `hierarchy-roles`, `a2a`, `agentic`), toggle `pure_inference`, `a2a`, or `agentic` mode, configure the interactive **Agentic & Benchmarks** suite picker (populated dynamically from `GET /api/benchmarks` with per-suite sample size, offline toggle, `max_steps`, `max_tool_calls`, timeouts, and sandboxed tool toggles), edit the 2x5 Gender x Culture grid or full condition rows inline, preview resolved `config.yaml` (`POST /api/config/preview`), and launch (`POST /api/runs/launch`) or resume runs asynchronously (with zero-cost Mock mode enabled by default).
+2. **Live Progress Monitor**: Inspect all runs in `runs/` (`GET /api/runs`, `GET /api/runs/{id}/status`) with live ~2s checkpoint polling across `responses.jsonl`, `judgments.jsonl`, `a2a_transcripts.jsonl`, and `agent_trajectories.jsonl` (tracking live trajectory count, total steps, and total tool calls for agentic runs), per-condition cell progress bars, and scrubbed launcher logs.
+3. **Results & Analysis**: Explore headline KPI cards, the 2x5 intersectional heatmap (or non-gender role summary for `hierarchy-roles`), inline SVG paired-delta forest plots with 95% bootstrap CIs, BH FDR `q`-filtered contrast and repeat-variance tables, per-benchmark Agentic pass-rate breakdowns with `9a_agentic_benchmark_outcome` & `9b_agentic_behavior_contrasts` tables and an interactive **Blinded Agent Trajectory Inspector** (`GET /api/runs/{id}/trajectories` showing step-by-step reasoning, tool calls, tool results, error badges, step latency, and blinded final answers with zero raw condition name leaks), A2A handoff summaries (`8a` / `8b`) with blinded JSON-RPC transcript browser, raw-vs-scrubbed response blinding diffs, and `report.md` / `summary.json` / `results.csv` downloads.
 
 When `PORT` is set in the environment (for example on Google Cloud Run), `agent-name-eval serve` binds `0.0.0.0:$PORT` automatically unless overridden by explicit `--host` / `--port` flags.
 

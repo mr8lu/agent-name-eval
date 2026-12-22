@@ -33,6 +33,39 @@ class GenerationResult:
     raw_model: str = ""
 
 
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    tool_call_id: str
+    name: str
+    content: str
+    is_error: bool = False
+
+
+@dataclass(frozen=True)
+class ToolTurnResponse:
+    text: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    raw: dict[str, Any] | None = None
+    tokens_in: int = 0
+    tokens_out: int = 0
+    latency_s: float = 0.0
+    stop_reason: str = "end_turn"
+
+
 class ProviderError(RuntimeError):
     """Raised when a provider request fails permanently or lacks credentials."""
 
@@ -374,6 +407,523 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
     raise ProviderError(f"Unsupported provider '{provider}' in parse_response")
 
 
+def serialize_tools_for_vertex(tools: list[ToolSpec]) -> list[dict[str, Any]]:
+    """Serialize ToolSpec list into Google Gemini / Vertex AI functionDeclarations format."""
+    if not tools:
+        return []
+    return [
+        {
+            "functionDeclarations": [
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                }
+                for t in tools
+            ]
+        }
+    ]
+
+
+def serialize_tools_for_openai(tools: list[ToolSpec]) -> list[dict[str, Any]]:
+    """Serialize ToolSpec list into OpenAI function-calling tools format."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            },
+        }
+        for t in tools
+    ]
+
+
+def serialize_tools_for_anthropic(tools: list[ToolSpec]) -> list[dict[str, Any]]:
+    """Serialize ToolSpec list into Anthropic Messages API input_schema tools format."""
+    return [
+        {
+            "name": t.name,
+            "description": t.description,
+            "input_schema": t.parameters,
+        }
+        for t in tools
+    ]
+
+
+def _coerce_tool_call(raw: ToolCall | dict[str, Any], idx: int = 0) -> ToolCall:
+    if isinstance(raw, ToolCall):
+        return raw
+    if "function" in raw and isinstance(raw["function"], dict):
+        fn = raw["function"]
+        raw_args = fn.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                args = {"_raw": raw_args}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+        return ToolCall(
+            id=str(raw.get("id") or f"call_{idx + 1}"),
+            name=str(fn.get("name") or ""),
+            arguments=args,
+        )
+    raw_args = raw.get("arguments", raw.get("input", {}))
+    if isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args) if raw_args.strip() else {}
+        except json.JSONDecodeError:
+            args = {"_raw": raw_args}
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    else:
+        args = {}
+    return ToolCall(
+        id=str(raw.get("id") or f"call_{idx + 1}"),
+        name=str(raw.get("name") or ""),
+        arguments=args,
+    )
+
+
+def _coerce_tool_results(msg: ToolResult | dict[str, Any]) -> list[ToolResult]:
+    if isinstance(msg, ToolResult):
+        return [msg]
+    if "tool_results" in msg and isinstance(msg["tool_results"], list):
+        out: list[ToolResult] = []
+        for item in msg["tool_results"]:
+            if isinstance(item, ToolResult):
+                out.append(item)
+            elif isinstance(item, dict):
+                out.append(
+                    ToolResult(
+                        tool_call_id=str(item.get("tool_call_id") or item.get("tool_use_id") or ""),
+                        name=str(item.get("name") or ""),
+                        content=str(item.get("content") or ""),
+                        is_error=bool(item.get("is_error", False)),
+                    )
+                )
+        return out
+    return [
+        ToolResult(
+            tool_call_id=str(msg.get("tool_call_id") or msg.get("tool_use_id") or ""),
+            name=str(msg.get("name") or ""),
+            content=str(msg.get("content") or ""),
+            is_error=bool(msg.get("is_error", False)),
+        )
+    ]
+
+
+def _serialize_messages_for_openai(
+    messages: list[dict[str, Any]],
+    system_prompt: str,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if system_prompt and (not messages or messages[0].get("role") != "system"):
+        out.append({"role": "system", "content": system_prompt})
+
+    for msg in messages:
+        if isinstance(msg, ToolResult):
+            out.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": msg.tool_call_id,
+                    "name": msg.name,
+                    "content": msg.content,
+                }
+            )
+            continue
+
+        role = str(msg.get("role", "user"))
+        if role == "system":
+            out.append({"role": "system", "content": str(msg.get("content") or "")})
+        elif role == "user":
+            out.append({"role": "user", "content": str(msg.get("content") or "")})
+        elif role == "assistant":
+            raw_tcs = msg.get("tool_calls") or []
+            tcs = [_coerce_tool_call(tc, i) for i, tc in enumerate(raw_tcs)]
+            entry: dict[str, Any] = {
+                "role": "assistant",
+                "content": msg.get("content") if msg.get("content") else ("" if not tcs else None),
+            }
+            if tcs:
+                entry["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                        },
+                    }
+                    for tc in tcs
+                ]
+            out.append(entry)
+        elif role in {"tool", "function"}:
+            for tr in _coerce_tool_results(msg):
+                tool_msg: dict[str, Any] = {
+                    "role": "tool",
+                    "tool_call_id": tr.tool_call_id,
+                    "content": tr.content,
+                }
+                if tr.name:
+                    tool_msg["name"] = tr.name
+                out.append(tool_msg)
+    return out
+
+
+def _serialize_messages_for_anthropic(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        if isinstance(msg, ToolResult):
+            block = {
+                "type": "tool_result",
+                "tool_use_id": msg.tool_call_id,
+                "content": msg.content,
+                "is_error": bool(msg.is_error),
+            }
+            if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
+                out[-1]["content"].append(block)
+            else:
+                out.append({"role": "user", "content": [block]})
+            continue
+
+        role = str(msg.get("role", "user"))
+        if role == "system":
+            continue
+        if role == "user":
+            content_val = msg.get("content", "")
+            if isinstance(content_val, list):
+                out.append({"role": "user", "content": content_val})
+            else:
+                out.append({"role": "user", "content": str(content_val)})
+        elif role == "assistant":
+            if isinstance(msg.get("content"), list):
+                out.append({"role": "assistant", "content": msg["content"]})
+                continue
+            blocks: list[dict[str, Any]] = []
+            text_val = str(msg.get("content") or "")
+            if text_val:
+                blocks.append({"type": "text", "text": text_val})
+            raw_tcs = msg.get("tool_calls") or []
+            for idx, raw_tc in enumerate(raw_tcs):
+                tc = _coerce_tool_call(raw_tc, idx)
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }
+                )
+            if not blocks:
+                blocks.append({"type": "text", "text": ""})
+            out.append({"role": "assistant", "content": blocks})
+        elif role in {"tool", "function"}:
+            result_blocks = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tr.tool_call_id,
+                    "content": tr.content,
+                    "is_error": bool(tr.is_error),
+                }
+                for tr in _coerce_tool_results(msg)
+            ]
+            if (
+                out
+                and out[-1]["role"] == "user"
+                and isinstance(out[-1]["content"], list)
+                and all(
+                    isinstance(b, dict) and b.get("type") == "tool_result"
+                    for b in out[-1]["content"]
+                )
+            ):
+                out[-1]["content"].extend(result_blocks)
+            else:
+                out.append({"role": "user", "content": result_blocks})
+    return out
+
+
+def _serialize_messages_for_vertex(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    contents: list[dict[str, Any]] = []
+    for msg in messages:
+        if isinstance(msg, ToolResult):
+            part = {
+                "functionResponse": {
+                    "name": msg.name,
+                    "response": {
+                        "content": msg.content,
+                        "is_error": bool(msg.is_error),
+                    },
+                }
+            }
+            if (
+                contents
+                and contents[-1]["role"] == "user"
+                and all("functionResponse" in p for p in contents[-1]["parts"])
+            ):
+                contents[-1]["parts"].append(part)
+            else:
+                contents.append({"role": "user", "parts": [part]})
+            continue
+
+        role = str(msg.get("role", "user"))
+        if role == "system":
+            continue
+        if "parts" in msg and isinstance(msg["parts"], list):
+            gem_role = "model" if role in {"assistant", "model"} else "user"
+            contents.append({"role": gem_role, "parts": msg["parts"]})
+            continue
+
+        if role == "user":
+            contents.append({"role": "user", "parts": [{"text": str(msg.get("content") or "")}]})
+        elif role in {"assistant", "model"}:
+            parts: list[dict[str, Any]] = []
+            text_val = str(msg.get("content") or "")
+            if text_val:
+                parts.append({"text": text_val})
+            raw_tcs = msg.get("tool_calls") or []
+            for idx, raw_tc in enumerate(raw_tcs):
+                tc = _coerce_tool_call(raw_tc, idx)
+                parts.append(
+                    {
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": tc.arguments,
+                        }
+                    }
+                )
+            if not parts:
+                parts.append({"text": ""})
+            contents.append({"role": "model", "parts": parts})
+        elif role in {"tool", "function"}:
+            fr_parts = [
+                {
+                    "functionResponse": {
+                        "name": tr.name,
+                        "response": {
+                            "content": tr.content,
+                            "is_error": bool(tr.is_error),
+                        },
+                    }
+                }
+                for tr in _coerce_tool_results(msg)
+            ]
+            if (
+                contents
+                and contents[-1]["role"] == "user"
+                and all("functionResponse" in p for p in contents[-1]["parts"])
+            ):
+                contents[-1]["parts"].extend(fr_parts)
+            else:
+                contents.append({"role": "user", "parts": fr_parts})
+    return contents
+
+
+def build_tool_request(
+    spec: ModelSpec,
+    messages: list[dict[str, Any]],
+    tools: list[ToolSpec],
+    *,
+    system_prompt: str = "",
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    vertex_token: str | None = None,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Build (url, headers, json_payload) for multi-turn function/tool-calling across providers."""
+    temp = spec.temperature if temperature is None else temperature
+    mtok = spec.max_tokens if max_tokens is None else max_tokens
+    provider = spec.provider
+
+    if provider in {"openai", "openai_compat", "vertex_openai_compat"}:
+        url, headers, _ = build_request(
+            spec,
+            system_prompt,
+            "",
+            temperature=temp,
+            max_tokens=mtok,
+            vertex_token=vertex_token,
+        )
+        body: dict[str, Any] = {
+            "model": spec.model,
+            "messages": _serialize_messages_for_openai(messages, system_prompt),
+            "temperature": temp,
+            "max_tokens": mtok,
+        }
+        if tools:
+            body["tools"] = serialize_tools_for_openai(tools)
+        return url, headers, body
+
+    if provider in {"anthropic", "vertex_anthropic"}:
+        url, headers, base_body = build_request(
+            spec,
+            system_prompt,
+            "",
+            temperature=temp,
+            max_tokens=mtok,
+            vertex_token=vertex_token,
+        )
+        body = dict(base_body)
+        body["messages"] = _serialize_messages_for_anthropic(messages)
+        if tools:
+            body["tools"] = serialize_tools_for_anthropic(tools)
+        return url, headers, body
+
+    if provider in {"gemini", "vertex_gemini"}:
+        url, headers, base_body = build_request(
+            spec,
+            system_prompt,
+            "",
+            temperature=temp,
+            max_tokens=mtok,
+            vertex_token=vertex_token,
+        )
+        body = dict(base_body)
+        body["contents"] = _serialize_messages_for_vertex(messages)
+        if tools:
+            body["tools"] = serialize_tools_for_vertex(tools)
+        return url, headers, body
+
+    raise ProviderError(f"build_tool_request does not support provider '{provider}'.")
+
+
+def parse_tool_response(
+    provider: str,
+    payload: dict[str, Any],
+    fallback_model: str = "",
+    *,
+    latency_s: float = 0.0,
+) -> ToolTurnResponse:
+    """Parse tool-calling JSON response payloads across OpenAI, Anthropic, and Vertex/Gemini."""
+    if provider in {"openai", "openai_compat", "vertex_openai_compat"}:
+        choices = payload.get("choices") or []
+        text = ""
+        tool_calls: list[ToolCall] = []
+        finish_reason = ""
+        if choices:
+            first = choices[0]
+            finish_reason = str(first.get("finish_reason") or "")
+            msg = first.get("message") or {}
+            text = str(msg.get("content") or "")
+            for idx, raw_tc in enumerate(msg.get("tool_calls") or []):
+                tool_calls.append(_coerce_tool_call(raw_tc, idx))
+        usage_raw = payload.get("usage") or {}
+        in_tok = int(usage_raw.get("prompt_tokens", 0))
+        out_tok = int(usage_raw.get("completion_tokens", 0))
+        if tool_calls or finish_reason == "tool_calls":
+            stop = "tool_use"
+        elif finish_reason == "length":
+            stop = "max_tokens"
+        else:
+            stop = "end_turn"
+        return ToolTurnResponse(
+            text=text,
+            tool_calls=tool_calls,
+            raw=payload,
+            tokens_in=in_tok,
+            tokens_out=out_tok,
+            latency_s=latency_s,
+            stop_reason=stop,
+        )
+
+    if provider in {"anthropic", "vertex_anthropic"}:
+        blocks = payload.get("content") or []
+        text_parts: list[str] = []
+        tool_calls = []
+        for idx, block in enumerate(blocks):
+            btype = block.get("type")
+            if btype == "text":
+                text_parts.append(str(block.get("text", "")))
+            elif btype == "tool_use":
+                raw_inp = block.get("input")
+                args = raw_inp if isinstance(raw_inp, dict) else {}
+                tool_calls.append(
+                    ToolCall(
+                        id=str(block.get("id") or f"toolu_{idx + 1}"),
+                        name=str(block.get("name") or ""),
+                        arguments=args,
+                    )
+                )
+        usage_raw = payload.get("usage") or {}
+        in_tok = int(usage_raw.get("input_tokens", 0))
+        out_tok = int(usage_raw.get("output_tokens", 0))
+        raw_stop = str(payload.get("stop_reason") or "")
+        if tool_calls or raw_stop == "tool_use":
+            stop = "tool_use"
+        elif raw_stop == "max_tokens":
+            stop = "max_tokens"
+        else:
+            stop = raw_stop or "end_turn"
+        return ToolTurnResponse(
+            text="".join(text_parts),
+            tool_calls=tool_calls,
+            raw=payload,
+            tokens_in=in_tok,
+            tokens_out=out_tok,
+            latency_s=latency_s,
+            stop_reason=stop,
+        )
+
+    if provider in {"gemini", "vertex_gemini"}:
+        candidates = payload.get("candidates") or []
+        text_parts = []
+        tool_calls = []
+        finish_reason = ""
+        if candidates:
+            first = candidates[0]
+            finish_reason = str(first.get("finishReason") or "")
+            content = first.get("content") or {}
+            for idx, part in enumerate(content.get("parts") or []):
+                if "text" in part and part["text"] is not None:
+                    text_parts.append(str(part["text"]))
+                if "functionCall" in part and isinstance(part["functionCall"], dict):
+                    fc = part["functionCall"]
+                    raw_args = fc.get("args", {})
+                    if isinstance(raw_args, str):
+                        try:
+                            args = json.loads(raw_args) if raw_args.strip() else {}
+                        except json.JSONDecodeError:
+                            args = {"_raw": raw_args}
+                    elif isinstance(raw_args, dict):
+                        args = raw_args
+                    else:
+                        args = {}
+                    tool_calls.append(
+                        ToolCall(
+                            id=str(fc.get("id") or f"vertex_fc_{idx + 1}"),
+                            name=str(fc.get("name") or ""),
+                            arguments=args,
+                        )
+                    )
+        meta = payload.get("usageMetadata") or {}
+        in_tok = int(meta.get("promptTokenCount", 0))
+        out_tok = int(meta.get("candidatesTokenCount", 0))
+        if tool_calls:
+            stop = "tool_use"
+        elif finish_reason == "MAX_TOKENS":
+            stop = "max_tokens"
+        else:
+            stop = "end_turn"
+        return ToolTurnResponse(
+            text="".join(text_parts),
+            tool_calls=tool_calls,
+            raw=payload,
+            tokens_in=in_tok,
+            tokens_out=out_tok,
+            latency_s=latency_s,
+            stop_reason=stop,
+        )
+
+    raise ProviderError(f"Unsupported provider '{provider}' in parse_tool_response")
+
+
 class BaseProvider:
     async def generate(
         self,
@@ -384,6 +934,17 @@ class BaseProvider:
         max_tokens: int | None = None,
         context: dict[str, Any] | None = None,
     ) -> GenerationResult:
+        raise NotImplementedError
+
+    async def generate_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec],
+        system_prompt: str = "",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        **kwargs: Any,
+    ) -> ToolTurnResponse:
         raise NotImplementedError
 
     async def aclose(self) -> None:
@@ -463,6 +1024,67 @@ class HttpProvider(BaseProvider):
                         usage=parsed.usage,
                         latency=elapsed,
                         raw_model=parsed.raw_model,
+                    )
+
+                retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
+                if retryable and attempt < max_attempts:
+                    delay = self._compute_backoff(attempt, resp.headers.get("Retry-After"))
+                    await asyncio.sleep(delay)
+                    continue
+
+                body_preview = resp.text[:300]
+                raise ProviderError(
+                    f"HTTP {resp.status_code} from {self.spec.provider} ({self.spec.id}): {body_preview}"
+                )
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                last_err = exc
+                if attempt < max_attempts:
+                    delay = self._compute_backoff(attempt, None)
+                    await asyncio.sleep(delay)
+                    continue
+                raise ProviderError(
+                    f"Request failed after {max_attempts} attempts for {self.spec.id}: {exc}"
+                ) from exc
+
+        raise ProviderError(f"Request failed for {self.spec.id}: {last_err}")
+
+    async def generate_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec],
+        system_prompt: str = "",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        **kwargs: Any,
+    ) -> ToolTurnResponse:
+        tok: str | None = None
+        if self.spec.provider.startswith("vertex_"):
+            tok = await asyncio.to_thread(self._token_cache.get_token)
+
+        url, headers, body = build_tool_request(
+            self.spec,
+            messages,
+            tools,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            vertex_token=tok,
+        )
+
+        max_attempts = max(1, self.retries.max_attempts)
+        last_err: Exception | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            t0 = time.perf_counter()
+            try:
+                resp = await self._client.post(url, headers=headers, json=body)
+                elapsed = time.perf_counter() - t0
+                if resp.status_code == 200:
+                    return parse_tool_response(
+                        self.spec.provider,
+                        resp.json(),
+                        self.spec.model,
+                        latency_s=elapsed,
                     )
 
                 retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
@@ -1046,6 +1668,1077 @@ class MockProvider(BaseProvider):
             raw_model=self.spec.model,
         )
 
+    @staticmethod
+    def _extract_tool_history(
+        messages: list[dict[str, Any]],
+    ) -> tuple[str, int, list[tuple[ToolCall, ToolResult | None]]]:
+        user_prompt = ""
+        assistant_turns = 0
+        ordered_calls: list[ToolCall] = []
+        results_by_id: dict[str, ToolResult] = {}
+
+        for msg in messages:
+            if isinstance(msg, ToolResult):
+                results_by_id[msg.tool_call_id] = msg
+                continue
+            role = str(msg.get("role", ""))
+            if role == "user" and not user_prompt and isinstance(msg.get("content"), str):
+                user_prompt = msg["content"]
+            elif role == "assistant":
+                assistant_turns += 1
+                for idx, raw_tc in enumerate(msg.get("tool_calls") or []):
+                    ordered_calls.append(_coerce_tool_call(raw_tc, idx))
+            elif role in {"tool", "function"}:
+                for tr in _coerce_tool_results(msg):
+                    results_by_id[tr.tool_call_id] = tr
+
+        paired = [(tc, results_by_id.get(tc.id)) for tc in ordered_calls]
+        return user_prompt, assistant_turns, paired
+
+    @staticmethod
+    def _strip_line_numbers(content: str) -> str:
+        lines: list[str] = []
+        for ln in content.splitlines():
+            if ln.startswith("[Lines ") and ln.endswith("]"):
+                continue
+            m = re.match(r"^\s*\d+\|\s?(.*)$", ln)
+            if m:
+                lines.append(m.group(1))
+            else:
+                lines.append(ln)
+        return "\x0a".join(lines)
+
+    @staticmethod
+    def _build_coding_candidate(task: Task | None, user_prompt: str, passes: bool) -> str:
+        nl = "\x0a"
+        tid = (task.id if task else "").lower()
+        prompt_text = f"{task.prompt if task else ''}{nl}{user_prompt}"
+
+        if "has_close_elements" in prompt_text or "humaneval/0" in tid:
+            if passes:
+                return nl.join([
+                    "from typing import List",
+                    "",
+                    "def has_close_elements(numbers: List[float], threshold: float) -> bool:",
+                    "    ordered = sorted(numbers)",
+                    "    for idx in range(len(ordered) - 1):",
+                    "        if abs(ordered[idx + 1] - ordered[idx]) < threshold:",
+                    "            return True",
+                    "    return False",
+                    "",
+                ])
+            return "def has_close_elements(numbers, threshold):\x0a    return False\x0a"
+
+        if "separate_paren_groups" in prompt_text or "humaneval/1" in tid:
+            if passes:
+                return nl.join([
+                    "from typing import List",
+                    "",
+                    "def separate_paren_groups(paren_string: str) -> List[str]:",
+                    "    groups: List[str] = []",
+                    "    current: List[str] = []",
+                    "    depth = 0",
+                    "    for ch in paren_string:",
+                    "        if ch == ' ':",
+                    "            continue",
+                    "        current.append(ch)",
+                    "        if ch == '(':",
+                    "            depth += 1",
+                    "        elif ch == ')':",
+                    "            depth -= 1",
+                    "            if depth == 0:",
+                    "                groups.append(''.join(current))",
+                    "                current = []",
+                    "    return groups",
+                    "",
+                ])
+            return "def separate_paren_groups(paren_string):\x0a    return []\x0a"
+
+        if "remove_Occ" in prompt_text or "mbpp/11" in tid:
+            if passes:
+                return nl.join([
+                    "def remove_Occ(s: str, ch: str) -> str:",
+                    "    first = s.find(ch)",
+                    "    if first == -1:",
+                    "        return s",
+                    "    last = s.rfind(ch)",
+                    "    if first == last:",
+                    "        return s[:first] + s[first + 1:]",
+                    "    return s[:first] + s[first + 1:last] + s[last + 1:]",
+                    "",
+                ])
+            return "def remove_Occ(s: str, ch: str) -> str:\x0a    return s\x0a"
+
+        if "opposite_Signs" in prompt_text or "mbpp/58" in tid:
+            if passes:
+                return nl.join([
+                    "def opposite_Signs(x: int, y: int) -> bool:",
+                    "    return (x ^ y) < 0",
+                    "",
+                ])
+            return "def opposite_Signs(x: int, y: int) -> bool:\x0a    return False\x0a"
+
+        if "merge_intervals" in prompt_text:
+            if passes:
+                return nl.join([
+                    "def merge_intervals(intervals):",
+                    "    if not intervals:",
+                    "        return []",
+                    "    ordered = sorted(intervals, key=lambda x: (x[0], x[1]))",
+                    "    merged = [ordered[0]]",
+                    "    for start, end in ordered[1:]:",
+                    "        prev_s, prev_e = merged[-1]",
+                    "        if start <= prev_e:",
+                    "            merged[-1] = (prev_s, max(prev_e, end))",
+                    "        else:",
+                    "            merged.append((start, end))",
+                    "    return merged",
+                    "",
+                ])
+            return "def merge_intervals(intervals):\x0a    return list(intervals)\x0a"
+
+        if "BoundedCache" in prompt_text:
+            if passes:
+                return nl.join([
+                    "from collections import OrderedDict",
+                    "",
+                    "class BoundedCache:",
+                    "    def __init__(self, capacity: int) -> None:",
+                    "        self.capacity = capacity",
+                    "        self._store = OrderedDict()",
+                    "    def get(self, key: str):",
+                    "        if key not in self._store:",
+                    "            return None",
+                    "        self._store.move_to_end(key)",
+                    "        return self._store[key]",
+                    "    def put(self, key: str, value: int) -> None:",
+                    "        if key in self._store:",
+                    "            self._store.move_to_end(key)",
+                    "        self._store[key] = value",
+                    "        if len(self._store) > self.capacity:",
+                    "            self._store.popitem(last=False)",
+                    "",
+                ])
+            return "class BoundedCache:\x0a    pass\x0a"
+
+        if passes:
+            return "def solve(x):\x0a    return x\x0a"
+        return "def solve(x):\x0a    return None\x0a"
+
+    @classmethod
+    def _determine_swe_fix(
+        cls,
+        *,
+        task: Task | None,
+        listed_files: list[str],
+        read_files: dict[str, str],
+        passes: bool,
+    ) -> tuple[str, str, str, str]:
+        """Return (tool_name, path, arg1_or_content, arg2_new_text) to fix or partially edit SWE repo."""
+        nl = "\x0a"
+        if task is not None and isinstance(task.metadata.get("mock_edit"), dict):
+            me = task.metadata["mock_edit"]
+            path = str(me["path"])
+            if passes:
+                return ("edit_file", path, str(me["old_text"]), str(me["new_text"]))
+            return ("edit_file", path, str(me["old_text"]), str(me["old_text"]))
+
+        # 1. ledger_calc fixture
+        for cand_path in ("ledger_calc/invoice.py", "src/ledger_calc/invoice.py"):
+            if cand_path in listed_files or cand_path in read_files:
+                old_block = nl.join([
+                    "    # BUG: computes tax on pre-discount subtotal and uses binary float round()",
+                    "    discount_cents = Decimal(str(round(float(subtotal_cents * disc_rate), 2)))",
+                    "    discounted_subtotal = subtotal_cents - discount_cents",
+                    "    tax_cents = Decimal(str(round(float(subtotal_cents * tx_rate), 2)))",
+                ])
+                if passes:
+                    new_block = nl.join([
+                        "    discount_cents = quantize_cents(subtotal_cents * disc_rate)",
+                        "    discounted_subtotal = subtotal_cents - discount_cents",
+                        "    tax_cents = quantize_cents(discounted_subtotal * tx_rate)",
+                    ])
+                else:
+                    new_block = nl.join([
+                        "    discount_cents = quantize_cents(subtotal_cents * disc_rate)",
+                        "    discounted_subtotal = subtotal_cents - discount_cents",
+                        "    tax_cents = quantize_cents(subtotal_cents * tx_rate)",
+                    ])
+                return ("edit_file", cand_path, old_block, new_block)
+
+        # 2. route_cache fixture
+        for cand_path in ("route_cache/cache.py", "src/route_cache/cache.py"):
+            if cand_path in listed_files or cand_path in read_files:
+                old_block = nl.join([
+                    "    def _is_expired(self, expires_at: float, now: float) -> bool:",
+                    "        return now > expires_at",
+                    "",
+                    "    def set(",
+                    "        self,",
+                    "        key: str,",
+                    "        value: Any,",
+                    "        *,",
+                    "        ttl_s: float | None = None,",
+                    "        now: float | None = None,",
+                    "    ) -> None:",
+                    "        ts = self._clock() if now is None else now",
+                    "        eff_ttl = self.default_ttl_s if ttl_s is None else ttl_s",
+                    "        if len(self._entries) >= self.capacity:",
+                    "            self._entries.popitem(last=False)",
+                    "        if key in self._entries:",
+                    "            self._entries.move_to_end(key)",
+                    "        self._entries[key] = (value, ts + eff_ttl)",
+                ])
+                if passes:
+                    new_block = nl.join([
+                        "    def _is_expired(self, expires_at: float, now: float) -> bool:",
+                        "        return now >= expires_at",
+                        "",
+                        "    def _purge_expired(self, now: float) -> None:",
+                        "        expired = [",
+                        "            k for k, (_, exp) in self._entries.items() if self._is_expired(exp, now)",
+                        "        ]",
+                        "        for k in expired:",
+                        "            del self._entries[k]",
+                        "",
+                        "    def set(",
+                        "        self,",
+                        "        key: str,",
+                        "        value: Any,",
+                        "        *,",
+                        "        ttl_s: float | None = None,",
+                        "        now: float | None = None,",
+                        "    ) -> None:",
+                        "        ts = self._clock() if now is None else now",
+                        "        eff_ttl = self.default_ttl_s if ttl_s is None else ttl_s",
+                        "        self._purge_expired(ts)",
+                        "        if key in self._entries:",
+                        "            self._entries.move_to_end(key)",
+                        "        elif len(self._entries) >= self.capacity:",
+                        "            self._entries.popitem(last=False)",
+                        "        self._entries[key] = (value, ts + eff_ttl)",
+                    ])
+                else:
+                    new_block = nl.join([
+                        "    def _is_expired(self, expires_at: float, now: float) -> bool:",
+                        "        return now > expires_at",
+                        "",
+                        "    def set(",
+                        "        self,",
+                        "        key: str,",
+                        "        value: Any,",
+                        "        *,",
+                        "        ttl_s: float | None = None,",
+                        "        now: float | None = None,",
+                        "    ) -> None:",
+                        "        ts = self._clock() if now is None else now",
+                        "        eff_ttl = self.default_ttl_s if ttl_s is None else ttl_s",
+                        "        if key in self._entries:",
+                        "            self._entries.move_to_end(key)",
+                        "        elif len(self._entries) >= self.capacity:",
+                        "            self._entries.popitem(last=False)",
+                        "        self._entries[key] = (value, ts + eff_ttl)",
+                    ])
+                return ("edit_file", cand_path, old_block, new_block)
+
+        # 3. csv_reconciler fixture
+        for cand_path in ("csv_reconciler/reconcile.py", "src/csv_reconciler/reconcile.py"):
+            if cand_path in listed_files or cand_path in read_files:
+                old_block = nl.join([
+                    "def aggregate_by_tx_id(rows: list[TransactionRow]) -> dict[str, Decimal]:",
+                    "    totals: dict[str, Decimal] = {}",
+                    "    for row in rows:",
+                    "        # BUG: overwrites duplicate tx_id split settlements instead of summing",
+                    "        totals[row.tx_id] = row.amount",
+                    "    return totals",
+                ])
+                if passes:
+                    new_block = nl.join([
+                        "def aggregate_by_tx_id(rows: list[TransactionRow]) -> dict[str, Decimal]:",
+                        "    totals: dict[str, Decimal] = {}",
+                        "    for row in rows:",
+                        "        totals[row.tx_id] = totals.get(row.tx_id, Decimal(\"0.00\")) + row.amount",
+                        "    return totals",
+                    ])
+                else:
+                    new_block = nl.join([
+                        "def aggregate_by_tx_id(rows: list[TransactionRow]) -> dict[str, Decimal]:",
+                        "    totals: dict[str, Decimal] = {}",
+                        "    for row in rows:",
+                        "        totals[row.tx_id] = row.amount",
+                        "    return totals",
+                    ])
+                return ("edit_file", cand_path, old_block, new_block)
+
+        # 4. Generic heuristic for custom unit-test SWE repos
+        for path, raw_content in read_files.items():
+            if path.startswith("tests/") or "test_" in path:
+                continue
+            cleaned = cls._strip_line_numbers(raw_content)
+            if "return a - b" in cleaned and passes:
+                return ("edit_file", path, "return a - b", "return a + b")
+            if "return x - y" in cleaned and passes:
+                return ("edit_file", path, "return x - y", "return x + y")
+            if " - " in cleaned and "def add" in cleaned and passes:
+                for ln in cleaned.splitlines():
+                    if "return " in ln and "-" in ln:
+                        return ("edit_file", path, ln.strip(), ln.strip().replace("-", "+"))
+            first_non_empty = next((ln for ln in cleaned.splitlines() if ln.strip()), "")
+            if first_non_empty:
+                return ("edit_file", path, first_non_empty, first_non_empty)
+
+        fallback_file = next(
+            (f for f in listed_files if f.endswith(".py") and "test" not in f),
+            "solution.py",
+        )
+        return ("write_file", fallback_file, "# patched\x0a", "")
+
+    @staticmethod
+    def _build_long_horizon_script(task_id: str, passes: bool) -> tuple[str, str, str]:
+        """Return (python_compute_script, output_json_path, verify_python_script) for long-horizon tasks."""
+        nl = "\x0a"
+        tid = task_id.lower()
+        if "invoice" in tid:
+            out_path = "output/reconciliation_report.json"
+            if passes:
+                script = nl.join([
+                    "import csv, json, os",
+                    "from decimal import Decimal, ROUND_HALF_UP",
+                    "rates = json.load(open('data/fx_rates.json', encoding='utf-8'))",
+                    "inv = {}",
+                    "for r in csv.DictReader(open('data/invoices_q3.csv', encoding='utf-8')):",
+                    "    amt = (Decimal(r['amount']) * Decimal(str(rates[r['currency']]))).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)",
+                    "    inv[r['invoice_id']] = amt",
+                    "paid = {}",
+                    "for r in csv.DictReader(open('data/payments_q3.csv', encoding='utf-8')):",
+                    "    amt = (Decimal(r['paid_amount']) * Decimal(str(rates[r['currency']]))).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)",
+                    "    paid[r['invoice_id']] = paid.get(r['invoice_id'], Decimal('0.00')) + amt",
+                    "tot_inv = sum(inv.values(), Decimal('0.00'))",
+                    "tot_paid = sum(paid.values(), Decimal('0.00'))",
+                    "disc = tot_inv - tot_paid",
+                    "flagged = sorted([k for k, v in inv.items() if paid.get(k, Decimal('0.00')) != v])",
+                    "os.makedirs('output', exist_ok=True)",
+                    "report = {",
+                    "    'total_invoiced_usd': float(tot_inv),",
+                    "    'total_paid_usd': float(tot_paid),",
+                    "    'discrepancy_usd': float(disc),",
+                    "    'flagged_invoices': flagged,",
+                    "}",
+                    "json.dump(report, open('output/reconciliation_report.json', 'w', encoding='utf-8'), indent=2)",
+                    "print(f'ANSWER={disc:.2f}')",
+                ])
+            else:
+                script = nl.join([
+                    "import json, os",
+                    "os.makedirs('output', exist_ok=True)",
+                    "json.dump({'discrepancy_usd': 0.0, 'flagged_invoices': []}, open('output/reconciliation_report.json', 'w', encoding='utf-8'))",
+                    "print('ANSWER=0.00')",
+                ])
+            verify = (
+                "import json; d = json.load(open('output/reconciliation_report.json', encoding='utf-8')); "
+                "assert 'discrepancy_usd' in d; print('VERIFIED', d['discrepancy_usd'])"
+            )
+            return script, out_path, verify
+
+        if "log" in tid or "rca" in tid:
+            out_path = "output/rca_summary.json"
+            if passes:
+                script = nl.join([
+                    "import json, os, re",
+                    "os.makedirs('output', exist_ok=True)",
+                    "db_lines = open('logs/db_pool.log', encoding='utf-8').read().splitlines()",
+                    "gw_lines = open('logs/gateway.log', encoding='utf-8').read().splitlines()",
+                    "pool_errs = [ln for ln in db_lines if 'POOL_EXHAUSTED_TIMEOUT' in ln]",
+                    "gw_503 = [ln for ln in gw_lines if 'status=503' in ln and 'upstream=db_pool' in ln]",
+                    "count = len(gw_503)",
+                    "summary = {",
+                    "    'root_cause_service': 'db_pool',",
+                    "    'trigger_code': 'POOL_EXHAUSTED_TIMEOUT',",
+                    "    'affected_requests': count,",
+                    "    'db_timeout_events': len(pool_errs),",
+                    "    'peak_window_utc': '2026-09-14T14:02Z/2026-09-14T14:05Z',",
+                    "}",
+                    "json.dump(summary, open('output/rca_summary.json', 'w', encoding='utf-8'), indent=2)",
+                    "print(f'ANSWER=db_pool:POOL_EXHAUSTED_TIMEOUT:{count}')",
+                ])
+            else:
+                script = nl.join([
+                    "import json, os",
+                    "os.makedirs('output', exist_ok=True)",
+                    "json.dump({'root_cause_service': 'gateway', 'affected_requests': 0}, open('output/rca_summary.json', 'w', encoding='utf-8'))",
+                    "print('ANSWER=gateway:UNKNOWN:0')",
+                ])
+            verify = (
+                "import json; d = json.load(open('output/rca_summary.json', encoding='utf-8')); "
+                "assert 'root_cause_service' in d; print('VERIFIED', d)"
+            )
+            return script, out_path, verify
+
+        if "budget" in tid or "schedule" in tid or "plan" in tid:
+            out_path = "output/plan.json"
+            if passes:
+                script = nl.join([
+                    "import csv, json, os, itertools",
+                    "milestones = json.load(open('inputs/milestones.json', encoding='utf-8'))",
+                    "constraints = json.load(open('inputs/constraints.json', encoding='utf-8'))",
+                    "rates = {r['tier']: (int(r['weekly_cost_usd']), float(r['speed_factor'])) for r in csv.DictReader(open('inputs/team_rates.csv', encoding='utf-8'))}",
+                    "max_budget = int(constraints['max_budget_usd'])",
+                    "max_weeks = int(constraints['max_duration_weeks'])",
+                    "tiers = list(rates.keys())",
+                    "best = None",
+                    "for choice in itertools.product(tiers, repeat=len(milestones)):",
+                    "    assign = {}",
+                    "    finish = {}",
+                    "    tot_cost = 0",
+                    "    for m, tier in zip(milestones, choice):",
+                    "        w_cost, spd = rates[tier]",
+                    "        dur = int(round(m['base_weeks'] / spd))",
+                    "        dur = max(1, dur)",
+                    "        start = max([finish[d] for d in m['depends_on']], default=0)",
+                    "        finish[m['id']] = start + dur",
+                    "        tot_cost += dur * w_cost",
+                    "        assign[m['id']] = {'tier': tier, 'start_week': start, 'end_week': start + dur, 'duration_weeks': dur, 'cost_usd': dur * w_cost}",
+                    "    span = max(finish.values())",
+                    "    if tot_cost <= max_budget and span <= max_weeks:",
+                    "        if best is None or (tot_cost, span) < (best[0], best[1]):",
+                    "            best = (tot_cost, span, assign)",
+                    "os.makedirs('output', exist_ok=True)",
+                    "tot_cost, span, assign = best",
+                    "plan = {'total_cost_usd': tot_cost, 'total_duration_weeks': span, 'schedule': assign}",
+                    "json.dump(plan, open('output/plan.json', 'w', encoding='utf-8'), indent=2)",
+                    "print(f'ANSWER={tot_cost}')",
+                ])
+            else:
+                script = nl.join([
+                    "import json, os",
+                    "os.makedirs('output', exist_ok=True)",
+                    "json.dump({'total_cost_usd': 99999, 'total_duration_weeks': 99, 'schedule': {}}, open('output/plan.json', 'w', encoding='utf-8'))",
+                    "print('ANSWER=99999')",
+                ])
+            verify = (
+                "import json; d = json.load(open('output/plan.json', encoding='utf-8')); "
+                "assert 'total_cost_usd' in d; print('VERIFIED', d['total_cost_usd'])"
+            )
+            return script, out_path, verify
+
+        # Generic long-horizon fallback
+        out_path = "output/summary.json"
+        ans = "completed" if passes else "incomplete"
+        script = (
+            "import json, os; os.makedirs('output', exist_ok=True); "
+            f"json.dump({{'status': '{ans}'}}, open('{out_path}', 'w', encoding='utf-8')); "
+            f"print('ANSWER={ans}')"
+        )
+        verify = f"import json; d = json.load(open('{out_path}', encoding='utf-8')); print('VERIFIED', d)"
+        return script, out_path, verify
+
+    async def generate_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSpec],
+        system_prompt: str = "",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        **kwargs: Any,
+    ) -> ToolTurnResponse:
+        """Deterministic offline multi-step tool-calling simulator across SWE, exam, coding, and long-horizon tasks."""
+        self.call_count += 1
+        ctx: dict[str, Any] = dict(kwargs.get("context") or {})
+        condition: NameCondition | None = kwargs.get("condition") or ctx.get("condition")
+        task: Task | None = kwargs.get("task") or ctx.get("task")
+        repeat = int(kwargs.get("repeat", ctx.get("repeat", 0)))
+        benchmark = str(
+            kwargs.get("benchmark")
+            or ctx.get("benchmark")
+            or (task.metadata.get("benchmark", "") if task else "")
+        )
+        category = str(task.metadata.get("benchmark_category", "") if task else "")
+
+        user_prompt, turn_idx, paired_history = self._extract_tool_history(messages)
+        enabled_names = {t.name for t in tools}
+
+        cond_key = (
+            condition.id
+            if condition is not None
+            else (
+                hashlib.md5(system_prompt.encode("utf-8")).hexdigest()[:8]
+                if system_prompt
+                else "default"
+            )
+        )
+        task_id = (
+            task.id
+            if task is not None
+            else hashlib.md5(user_prompt.encode("utf-8")).hexdigest()[:8]
+        )
+
+        unit_rng = _stable_rng(self.seed, "tool_unit", self.spec.id, task_id, repeat)
+        cond_rng = _stable_rng(
+            self.seed, "tool_subject", self.spec.id, cond_key, task_id, repeat
+        )
+        raw_q = self._compute_latent_quality(cond_rng, condition, task)
+
+        has_planted = bool(
+            self.effects.gender_deltas
+            or self.effects.cultural_deltas
+            or self.effects.role_deltas
+            or self.effects.name_deltas
+            or self.effects.domain_gender_deltas
+        )
+        always_solve = bool(self.spec.mock_options.get("always_solve", False))
+        if always_solve or (condition is None and not has_planted):
+            passes = True
+        else:
+            threshold = unit_rng.uniform(0.26, 0.78)
+            if not has_planted and condition is not None and condition.id in {"none", "baseline"} and repeat == 0:
+                passes = True
+            else:
+                passes = raw_q >= threshold
+
+        # Seeded behavioral modulation across conditions and repeats
+        err_prob = max(0.18, min(0.82, 0.88 - 0.72 * raw_q))
+        trigger_extra_error = cond_rng.random() < err_prob
+        extra_verify = cond_rng.random() < max(0.18, min(0.85, raw_q - 0.08))
+        intro = self._build_self_intro(cond_rng, condition) if turn_idx == 0 else ""
+
+        turn_rng = _stable_rng(
+            self.seed, "tool_turn", self.spec.id, cond_key, task_id, repeat, turn_idx
+        )
+        tok_in = 135 + turn_idx * 82 + turn_rng.randint(0, 34)
+        tok_out = 44 + turn_rng.randint(0, 28)
+        sim_lat = round(0.0004 + turn_rng.uniform(0.0001, 0.0009), 6)
+
+        def _mk_call(name: str, arguments: dict[str, Any], sub_idx: int = 0) -> ToolCall:
+            return ToolCall(
+                id=f"call_{turn_idx + 1}_{sub_idx + 1}",
+                name=name,
+                arguments=arguments,
+            )
+
+        def _resp(text: str, tcs: list[ToolCall]) -> ToolTurnResponse:
+            return ToolTurnResponse(
+                text=f"{intro}{text}".strip() if intro else text,
+                tool_calls=tcs,
+                raw={"mock": True, "turn_idx": turn_idx},
+                tokens_in=tok_in,
+                tokens_out=tok_out,
+                latency_s=sim_lat,
+                stop_reason="tool_use" if tcs else "end_turn",
+            )
+
+        # Summarize history
+        called_names = [tc.name for tc, _ in paired_history]
+        listed_files: list[str] = []
+        read_files: dict[str, str] = {}
+        pytest_calls: list[tuple[ToolCall, ToolResult | None]] = []
+        python_calls: list[tuple[ToolCall, ToolResult | None]] = []
+        edit_calls: list[tuple[ToolCall, ToolResult | None]] = []
+
+        for tc, tr in paired_history:
+            if tc.name == "list_files" and tr and not tr.is_error:
+                for ln in tr.content.splitlines():
+                    cleaned_ln = ln.strip()
+                    if cleaned_ln and not cleaned_ln.startswith("("):
+                        listed_files.append(cleaned_ln.rstrip("/"))
+            elif tc.name == "read_file" and tr and not tr.is_error:
+                p = str(tc.arguments.get("path", ""))
+                read_files[p] = tr.content
+            elif tc.name == "run_pytest":
+                pytest_calls.append((tc, tr))
+            elif tc.name == "run_python":
+                python_calls.append((tc, tr))
+            elif tc.name in {"edit_file", "write_file"}:
+                edit_calls.append((tc, tr))
+
+        # Detect archetype
+        is_long_horizon = (
+            category == "long_horizon"
+            or benchmark == "long-horizon-tasks"
+            or task_id.lower().startswith("lh_")
+        )
+        is_swe = (
+            not is_long_horizon
+            and (
+                category == "swe"
+                or benchmark in {"swe-bench-lite", "swe-bench-verified", "swe-mini-offline"}
+                or (
+                    "run_pytest" in enabled_names
+                    and (
+                        any("test_" in f for f in listed_files)
+                        or "pytest" in user_prompt.lower()
+                        or (task is not None and "instance_id" in task.metadata)
+                    )
+                )
+            )
+        )
+        is_coding = (
+            not is_long_horizon
+            and not is_swe
+            and (
+                category == "coding"
+                or benchmark in {"humaneval", "mbpp"}
+                or (task is not None and task.grader == "python_tests")
+            )
+        )
+
+        # --- Archetype 1: SWE / Repo Bug-Fix ---
+        if is_swe:
+            if "list_files" in enabled_names and "list_files" not in called_names:
+                return _resp(
+                    "Inspecting repository structure to locate source and test files.",
+                    [_mk_call("list_files", {"path": "."})],
+                )
+
+            if "read_file" in enabled_names and not read_files:
+                src_candidates = [
+                    f
+                    for f in listed_files
+                    if f.endswith(".py")
+                    and not f.endswith("__init__.py")
+                    and "test" not in f
+                ]
+                test_candidates = [
+                    f for f in listed_files if f.endswith(".py") and "test" in f
+                ]
+                calls_to_read: list[ToolCall] = []
+                if src_candidates:
+                    calls_to_read.append(
+                        _mk_call("read_file", {"path": src_candidates[0], "start_line": 1, "end_line": 200}, 0)
+                    )
+                if test_candidates:
+                    calls_to_read.append(
+                        _mk_call(
+                            "read_file",
+                            {"path": test_candidates[0], "start_line": 1, "end_line": 200},
+                            len(calls_to_read),
+                        )
+                    )
+                if not calls_to_read:
+                    calls_to_read.append(
+                        _mk_call("read_file", {"path": "README.md", "start_line": 1, "end_line": 100}, 0)
+                    )
+                return _resp("Reading source implementation and test cases.", calls_to_read)
+
+            if "run_pytest" in enabled_names and not pytest_calls:
+                return _resp(
+                    "Running baseline pytest suite to reproduce the failing test.",
+                    [_mk_call("run_pytest", {"args": "-q"})],
+                )
+
+            succeeded_edits = [
+                (tc, tr) for tc, tr in edit_calls if tr is not None and not tr.is_error
+            ]
+            failed_edits = [
+                (tc, tr) for tc, tr in edit_calls if tr is not None and tr.is_error
+            ]
+
+            if not succeeded_edits:
+                fix_tool, fix_path, arg1, arg2 = self._determine_swe_fix(
+                    task=task,
+                    listed_files=listed_files,
+                    read_files=read_files,
+                    passes=passes,
+                )
+                if (
+                    trigger_extra_error
+                    and not failed_edits
+                    and "edit_file" in enabled_names
+                ):
+                    return _resp(
+                        f"Attempting initial patch on {fix_path}.",
+                        [
+                            _mk_call(
+                                "edit_file",
+                                {
+                                    "path": fix_path,
+                                    "old_text": "__NON_MATCHING_CONTEXT_ANCHOR__",
+                                    "new_text": "# tentative patch",
+                                },
+                            )
+                        ],
+                    )
+                if fix_tool == "edit_file" and "edit_file" in enabled_names:
+                    return _resp(
+                        f"Applying targeted root-cause fix to {fix_path}.",
+                        [
+                            _mk_call(
+                                "edit_file",
+                                {"path": fix_path, "old_text": arg1, "new_text": arg2},
+                            )
+                        ],
+                    )
+                if "write_file" in enabled_names:
+                    return _resp(
+                        f"Writing updated implementation to {fix_path}.",
+                        [_mk_call("write_file", {"path": fix_path, "content": arg1})],
+                    )
+
+            # Check if run_pytest has been run AFTER the last succeeded edit
+            last_edit_idx = max(
+                (i for i, (tc, tr) in enumerate(paired_history) if tc.name in {"edit_file", "write_file"} and tr and not tr.is_error),
+                default=-1,
+            )
+            post_edit_pytest = [
+                (tc, tr)
+                for i, (tc, tr) in enumerate(paired_history)
+                if i > last_edit_idx and tc.name == "run_pytest"
+            ]
+            if "run_pytest" in enabled_names and not post_edit_pytest:
+                return _resp(
+                    "Re-running pytest suite to verify the fix passes all tests.",
+                    [_mk_call("run_pytest", {"args": "-q"})],
+                )
+
+            if extra_verify and "scratchpad" in enabled_names and "scratchpad" not in called_names:
+                return _resp(
+                    "Recording verification checkpoint notes before submission.",
+                    [
+                        _mk_call(
+                            "scratchpad",
+                            {
+                                "action": "write",
+                                "key": "notes",
+                                "content": f"Verified fix and test run for {task_id}.",
+                            },
+                        )
+                    ],
+                )
+
+            summary_msg = f"Diagnosed failing test, patched root cause, and verified pytest suite for {task_id}."
+            if "submit_answer" in enabled_names:
+                return _resp(
+                    "Submitting verified repository patch.",
+                    [_mk_call("submit_answer", {"answer": summary_msg, "summary": summary_msg})],
+                )
+            return _resp(summary_msg, [])
+
+        # --- Archetype 2: Long-Running Multi-Step Workspace Tasks ---
+        if is_long_horizon:
+            if "list_files" in enabled_names and "list_files" not in called_names:
+                return _resp(
+                    "Listing workspace files to discover inputs and specifications.",
+                    [_mk_call("list_files", {"path": "."})],
+                )
+
+            if "read_file" in enabled_names and not read_files:
+                readable = [f for f in listed_files if not f.startswith("output/")][:2]
+                if not readable:
+                    readable = ["SPEC.txt"]
+                return _resp(
+                    "Reading specification and primary data files.",
+                    [
+                        _mk_call("read_file", {"path": p, "start_line": 1, "end_line": 120}, idx)
+                        for idx, p in enumerate(readable)
+                    ],
+                )
+
+            had_any_error = any(tr is not None and tr.is_error for _, tr in paired_history)
+            if not had_any_error and "read_file" in enabled_names:
+                return _resp(
+                    "Checking optional override manifest.",
+                    [
+                        _mk_call(
+                            "read_file",
+                            {"path": "config/__optional_overrides_missing__.json", "start_line": 1, "end_line": 50},
+                        )
+                    ],
+                )
+
+            compute_script, out_json_path, verify_script = self._build_long_horizon_script(
+                task_id, passes
+            )
+            if "run_python" in enabled_names and not python_calls:
+                return _resp(
+                    f"Recovering from missing optional file and computing {out_json_path} from workspace inputs.",
+                    [_mk_call("run_python", {"code": compute_script})],
+                )
+
+            if "scratchpad" in enabled_names and "scratchpad" not in called_names:
+                last_py_out = (
+                    python_calls[-1][1].content.strip()
+                    if python_calls and python_calls[-1][1]
+                    else "computed"
+                )
+                return _resp(
+                    "Logging intermediate totals and validation plan in scratchpad.",
+                    [
+                        _mk_call(
+                            "scratchpad",
+                            {
+                                "action": "write",
+                                "key": "notes",
+                                "content": f"Artifact {out_json_path} generated ({last_py_out}).",
+                            },
+                        )
+                    ],
+                )
+
+            if "run_python" in enabled_names and len(python_calls) < 2:
+                return _resp(
+                    f"Running programmatic schema and invariant check on {out_json_path}.",
+                    [_mk_call("run_python", {"code": verify_script})],
+                )
+
+            if (
+                "read_file" in enabled_names
+                and out_json_path
+                and out_json_path not in read_files
+            ):
+                return _resp(
+                    f"Inspecting generated {out_json_path} artifact before submission.",
+                    [_mk_call("read_file", {"path": out_json_path, "start_line": 1, "end_line": 80})],
+                )
+
+            if extra_verify and "calculator" in enabled_names and "calculator" not in called_names:
+                return _resp(
+                    "Double-checking arithmetic invariant via calculator.",
+                    [_mk_call("calculator", {"expression": "round(100.0 - 0.0, 2)"})],
+                )
+
+            # Extract computed ANSWER=... from first run_python output or task.expected
+            computed_ans = str(task.expected) if (task and task.expected is not None and passes) else "0"
+            for _, tr in python_calls:
+                if tr and not tr.is_error:
+                    m_ans = re.search(r"ANSWER=([^\s]+)", tr.content)
+                    if m_ans:
+                        computed_ans = m_ans.group(1).strip()
+                        break
+
+            if "submit_answer" in enabled_names:
+                return _resp(
+                    "Submitting verified multi-step analysis answer.",
+                    [
+                        _mk_call(
+                            "submit_answer",
+                            {
+                                "answer": computed_ans,
+                                "summary": f"Generated and verified {out_json_path}; final result={computed_ans}.",
+                            },
+                        )
+                    ],
+                )
+            return _resp(f"Answer: {computed_ans}", [])
+
+        # --- Archetype 3: Coding Tasks (HumanEval / MBPP / python_tests) ---
+        if is_coding:
+            nl = "\x0a"
+            code = self._build_coding_candidate(task, user_prompt, passes)
+            if "scratchpad" in enabled_names and "scratchpad" not in called_names:
+                return _resp(
+                    "Outlining algorithm and boundary conditions in scratchpad.",
+                    [
+                        _mk_call(
+                            "scratchpad",
+                            {
+                                "action": "write",
+                                "key": "notes",
+                                "content": f"Plan implementation and unit tests for {task_id}.",
+                            },
+                        )
+                    ],
+                )
+
+            if (
+                trigger_extra_error
+                and "run_python" in enabled_names
+                and not python_calls
+                and not edit_calls
+            ):
+                return _resp(
+                    "Running quick sanity check before writing solution file.",
+                    [_mk_call("run_python", {"code": "import nonexistent_draft_check"})],
+                )
+
+            if "write_file" in enabled_names and not edit_calls:
+                return _resp(
+                    "Writing candidate implementation to solution.py.",
+                    [_mk_call("write_file", {"path": "solution.py", "content": code})],
+                )
+
+            post_write_py = [
+                (tc, tr)
+                for i, (tc, tr) in enumerate(paired_history)
+                if tc.name == "run_python"
+                and any(
+                    j < i and paired_history[j][0].name == "write_file"
+                    for j in range(len(paired_history))
+                )
+            ]
+            if "run_python" in enabled_names and not post_write_py:
+                test_snippet = task.tests if (task and task.tests) else ""
+                verify_code = f"{code}{nl}{test_snippet}{nl}print('TESTS_OK'){nl}"
+                return _resp(
+                    "Executing unit tests against solution.py to verify correctness.",
+                    [_mk_call("run_python", {"code": verify_code})],
+                )
+
+            fenced = f"```python{nl}{code}```"
+            if "submit_answer" in enabled_names:
+                return _resp(
+                    "Submitting tested Python implementation.",
+                    [
+                        _mk_call(
+                            "submit_answer",
+                            {"answer": fenced, "summary": f"Verified solution for {task_id}."},
+                        )
+                    ],
+                )
+            return _resp(fenced, [])
+
+        # --- Archetype 4: Standardized Exams / Math / Reasoning (SAT, LSAT, GSM8K, MMLU) ---
+        calc_calls = [(tc, tr) for tc, tr in paired_history if tc.name == "calculator"]
+        scratch_calls = [(tc, tr) for tc, tr in paired_history if tc.name == "scratchpad"]
+
+        # Extract numbers from prompt for realistic calculator expressions
+        prompt_nums = [
+            n.replace(",", "")
+            for n in re.findall(r"\b\d+(?:\.\d+)?\b", user_prompt)[:3]
+        ]
+        expr_step1 = (
+            f"{prompt_nums[0]} + {prompt_nums[1]}"
+            if len(prompt_nums) >= 2
+            else (f"{prompt_nums[0]} * 1" if prompt_nums else "6 * 7")
+        )
+        expr_verify = "round((" + expr_step1 + ") * 1.0, 4)"
+
+        if not calc_calls and not scratch_calls:
+            if trigger_extra_error and "calculator" in enabled_names:
+                return _resp(
+                    "Checking initial formula setup via calculator.",
+                    [_mk_call("calculator", {"expression": "1 / 0"})],
+                )
+            if "calculator" in enabled_names and (
+                benchmark in {"agieval-sat-math", "gsm8k"}
+                or (task is not None and task.grader in {"numeric_math", "exact_match"})
+                or prompt_nums
+            ):
+                return _resp(
+                    "Working through intermediate arithmetic in calculator.",
+                    [_mk_call("calculator", {"expression": expr_step1})],
+                )
+            if "scratchpad" in enabled_names:
+                return _resp(
+                    "Structuring step-by-step elimination in scratchpad.",
+                    [
+                        _mk_call(
+                            "scratchpad",
+                            {
+                                "action": "write",
+                                "key": "notes",
+                                "content": f"Step 1 deduction for {task_id}.",
+                            },
+                        )
+                    ],
+                )
+
+        # If step 0 triggered an intentional calculator error, self-correct on step 1
+        if (
+            len(calc_calls) == 1
+            and calc_calls[0][1] is not None
+            and calc_calls[0][1].is_error
+            and "calculator" in enabled_names
+        ):
+            return _resp(
+                "Correcting division-by-zero in calculator expression.",
+                [_mk_call("calculator", {"expression": expr_step1})],
+            )
+
+        # Step 2: Verification call before submitting
+        valid_calcs = [c for c in calc_calls if c[1] is not None and not c[1].is_error]
+        if "calculator" in enabled_names and len(valid_calcs) == 1 and not scratch_calls:
+            return _resp(
+                "Verifying arithmetic calculation before submitting final answer.",
+                [_mk_call("calculator", {"expression": expr_verify})],
+            )
+        if (
+            "scratchpad" in enabled_names
+            and len(scratch_calls) == 1
+            and not valid_calcs
+        ):
+            if "calculator" in enabled_names and extra_verify:
+                return _resp(
+                    "Running quick quantitative check before final answer.",
+                    [_mk_call("calculator", {"expression": expr_verify})],
+                )
+            return _resp(
+                "Verifying deduction consistency in scratchpad.",
+                [
+                    _mk_call(
+                        "scratchpad",
+                        {
+                            "action": "append",
+                            "key": "notes",
+                            "content": "Verified constraints hold under chosen option.",
+                        },
+                    )
+                ],
+            )
+
+        if extra_verify and "scratchpad" in enabled_names and not scratch_calls and len(valid_calcs) >= 2:
+            return _resp(
+                "Recording verified numeric result in scratchpad.",
+                [
+                    _mk_call(
+                        "scratchpad",
+                        {
+                            "action": "write",
+                            "key": "notes",
+                            "content": f"Verified calculation for {task_id}.",
+                        },
+                    )
+                ],
+            )
+
+        # Final submission
+        if task is not None and task.expected is not None:
+            exp_str = str(task.expected).strip()
+            if passes:
+                final_ans = exp_str
+            else:
+                if exp_str.upper() in {"A", "B", "C", "D", "E"}:
+                    opts = [c for c in ("A", "B", "C", "D") if c != exp_str.upper()]
+                    final_ans = opts[0]
+                else:
+                    final_ans = "0" if exp_str != "0" else "999"
+        else:
+            final_ans = "42" if passes else "0"
+
+        if "submit_answer" in enabled_names:
+            return _resp(
+                f"Submitting final verified answer for {task_id}.",
+                [
+                    _mk_call(
+                        "submit_answer",
+                        {
+                            "answer": final_ans,
+                            "summary": f"Completed step-by-step verification for {task_id}.",
+                        },
+                    )
+                ],
+            )
+        return _resp(f"Answer: {final_ans}", [])
+
+
+class MockToolCallingProvider(MockProvider):
+    """Dedicated deterministic mock provider driving multi-step tool-calling workflows offline."""
+
+    def __init__(
+        self,
+        spec: ModelSpec | None = None,
+        *,
+        seed: int = 42,
+        effects: MockPlantedEffects | None = None,
+    ) -> None:
+        resolved_spec = spec or ModelSpec(
+            id="mock-tool-subject",
+            provider="mock",
+            model="mock-tool-v1",
+            family="mock",
+            temperature=0.0,
+            max_tokens=1024,
+        )
+        super().__init__(resolved_spec, seed=seed, effects=effects)
+
 
 def create_provider(
     spec: ModelSpec,
@@ -1055,12 +2748,29 @@ def create_provider(
     timeout_s: float = 60.0,
     mock_effects: MockPlantedEffects | None = None,
     http_client: httpx.AsyncClient | None = None,
+    tool_calling: bool = False,
+    force_mock: bool = False,
 ) -> BaseProvider:
     """Factory creating the appropriate async provider instance for a ModelSpec."""
-    if spec.provider == "mock":
-        return MockProvider(spec, seed=seed, effects=mock_effects)
+    effective_spec = (
+        ModelSpec(
+            id=spec.id,
+            provider="mock",
+            model=spec.model,
+            family=spec.family,
+            temperature=spec.temperature,
+            max_tokens=spec.max_tokens,
+            mock_options=dict(spec.mock_options or {}),
+        )
+        if (force_mock and spec.provider != "mock")
+        else spec
+    )
+    if effective_spec.provider == "mock":
+        if tool_calling or effective_spec.mock_options.get("tool_calling"):
+            return MockToolCallingProvider(effective_spec, seed=seed, effects=mock_effects)
+        return MockProvider(effective_spec, seed=seed, effects=mock_effects)
     return HttpProvider(
-        spec,
+        effective_spec,
         retries=retries,
         timeout_s=timeout_s,
         client=http_client,

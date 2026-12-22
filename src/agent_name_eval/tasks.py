@@ -26,6 +26,9 @@ class Task:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+TaskSpec = Task
+
+
 def load_tasks(path: str | Path, only_ids: list[str] | None = None) -> list[Task]:
     """Load tasks from a JSONL file and validate required fields."""
     task_path = Path(path)

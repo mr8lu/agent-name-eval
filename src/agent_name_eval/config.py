@@ -72,6 +72,7 @@ VALID_GROUP_BY = frozenset({
 VALID_EVALUATION_MODES = frozenset({
     "pure_inference",
     "a2a",
+    "agentic",
 })
 
 VALID_A2A_TRANSPORTS = frozenset({
@@ -84,7 +85,27 @@ VALID_A2A_PATTERNS = (
     "named_delegator",
 )
 
+DEFAULT_AGENTIC_TOOLS = (
+    "list_files",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_python",
+    "run_pytest",
+    "calculator",
+    "scratchpad",
+    "submit_answer",
+)
+
+VALID_AGENTIC_TOOLS = frozenset(DEFAULT_AGENTIC_TOOLS)
+
+VALID_SANDBOX_MODES = frozenset({
+    "tempdir",
+})
+
 A2A_EXAMPLE_CONFIG_REL = "config/experiment.a2a.example.yaml"
+AGENTIC_EXAMPLE_CONFIG_REL = "config/experiment.agentic.example.yaml"
 
 PRESET_CONFIG_MAP: dict[str, str] = {
     "default": "config/demo.yaml",
@@ -279,6 +300,37 @@ class A2AConfig:
     peer_model: ModelSpec | None = None
 
 
+@dataclass(frozen=True)
+class AgenticConfig:
+    max_steps: int = 20
+    max_tool_calls: int = 40
+    step_timeout_s: float = 30.0
+    trial_timeout_s: float = 300.0
+    tools: list[str] = field(default_factory=lambda: list(DEFAULT_AGENTIC_TOOLS))
+    sandbox_mode: str = "tempdir"
+    checkpoint_every_step: bool = True
+    include_builtin_tasks: bool = False
+
+    @property
+    def wall_time_budget_s(self) -> float:
+        return self.trial_timeout_s
+
+
+@dataclass(frozen=True)
+class BenchmarkSuiteConfig:
+    name: str
+    split: str = "test"
+    sample: int | None = None
+    seed: int = 42
+    local_path: str | None = None
+    offline: bool = True
+    subjects: list[str] | None = None
+
+    @property
+    def limit(self) -> int | None:
+        return self.sample
+
+
 def validate_a2a_config(a2a_cfg: A2AConfig, *, evaluation_mode: str) -> None:
     """Validate A2AConfig invariants and mode-dependent endpoint requirements."""
     if evaluation_mode not in VALID_EVALUATION_MODES:
@@ -328,6 +380,55 @@ def validate_a2a_config(a2a_cfg: A2AConfig, *, evaluation_mode: str) -> None:
                 )
 
 
+def validate_agentic_config(
+    agentic_cfg: AgenticConfig,
+    benchmarks: list[BenchmarkSuiteConfig],
+    *,
+    evaluation_mode: str,
+) -> None:
+    """Validate AgenticConfig and BenchmarkSuiteConfig invariants."""
+    if evaluation_mode not in VALID_EVALUATION_MODES:
+        raise ConfigError(
+            f"Invalid evaluation_mode '{evaluation_mode}'. "
+            f"Valid modes: {sorted(VALID_EVALUATION_MODES)}"
+        )
+    if int(agentic_cfg.max_steps) < 1:
+        raise ConfigError("agentic.max_steps must be >= 1.")
+    if int(agentic_cfg.max_tool_calls) < 1:
+        raise ConfigError("agentic.max_tool_calls must be >= 1.")
+    if float(agentic_cfg.step_timeout_s) <= 0:
+        raise ConfigError("agentic.step_timeout_s must be > 0.")
+    if float(agentic_cfg.trial_timeout_s) <= 0:
+        raise ConfigError("agentic.trial_timeout_s must be > 0.")
+    if agentic_cfg.sandbox_mode not in VALID_SANDBOX_MODES:
+        raise ConfigError(
+            f"Invalid agentic.sandbox_mode '{agentic_cfg.sandbox_mode}'. "
+            f"Valid sandbox modes: {sorted(VALID_SANDBOX_MODES)}"
+        )
+    if not isinstance(agentic_cfg.tools, list) or not agentic_cfg.tools:
+        raise ConfigError("agentic.tools must be a non-empty list of tool names.")
+    unknown_tools = [t for t in agentic_cfg.tools if t not in VALID_AGENTIC_TOOLS]
+    if unknown_tools:
+        raise ConfigError(
+            f"Unknown tool(s) {unknown_tools} in agentic.tools. "
+            f"Valid tools: {list(DEFAULT_AGENTIC_TOOLS)}"
+        )
+
+    from agent_name_eval.benchmarks import SUPPORTED_BENCHMARKS
+
+    for b_cfg in benchmarks:
+        norm_name = b_cfg.name.strip().lower()
+        if norm_name not in SUPPORTED_BENCHMARKS:
+            raise ConfigError(
+                f"Unknown benchmark suite '{b_cfg.name}' in benchmarks. "
+                f"Valid benchmarks: {sorted(SUPPORTED_BENCHMARKS)}"
+            )
+        if b_cfg.sample is not None and int(b_cfg.sample) < 1:
+            raise ConfigError(
+                f"benchmarks entry '{b_cfg.name}' sample/limit must be >= 1 when specified."
+            )
+
+
 @dataclass(frozen=True)
 class ExperimentConfig:
     name: str
@@ -341,6 +442,8 @@ class ExperimentConfig:
     group_by: str = "gender_group"
     evaluation_mode: str = "pure_inference"
     a2a: A2AConfig = field(default_factory=A2AConfig)
+    agentic: AgenticConfig = field(default_factory=AgenticConfig)
+    benchmarks: list[BenchmarkSuiteConfig] = field(default_factory=list)
     mock_effects: MockPlantedEffects = field(default_factory=MockPlantedEffects)
     task_ids: list[str] | None = None
     config_dir: Path = field(default_factory=lambda: Path("."))
@@ -356,6 +459,7 @@ class ExperimentConfig:
 
     def with_evaluation_mode(self, mode: str) -> ExperimentConfig:
         validate_a2a_config(self.a2a, evaluation_mode=mode)
+        validate_agentic_config(self.agentic, self.benchmarks, evaluation_mode=mode)
         return replace(self, evaluation_mode=mode)
 
 
@@ -373,6 +477,8 @@ def convert_to_mock_demo_config(
             f"Invalid evaluation_mode '{eff_mode}'. Valid modes: {sorted(VALID_EVALUATION_MODES)}"
         )
 
+    is_agentic = eff_mode == "agentic"
+
     mock_subjects = [
         replace(
             s,
@@ -381,11 +487,14 @@ def convert_to_mock_demo_config(
             location=None,
             base_url=None,
             api_key_env=None,
-            mock_options=s.mock_options or {"base_quality": 0.73 if idx % 2 == 0 else 0.69},
+            mock_options={
+                **(s.mock_options or {"base_quality": 0.73 if idx % 2 == 0 else 0.69}),
+                **({"tool_calling": True} if is_agentic else {}),
+            },
         )
         for idx, s in enumerate(config.subjects)
     ]
-    if len(mock_subjects) < 2:
+    if not is_agentic and len(mock_subjects) < 2:
         mock_subjects.append(
             ModelSpec(
                 id="mock-subject-secondary",
@@ -396,6 +505,8 @@ def convert_to_mock_demo_config(
                 mock_options={"base_quality": 0.69},
             )
         )
+    elif is_agentic and not config.benchmarks and len(mock_subjects) > 1:
+        mock_subjects = mock_subjects[:1]
 
     mock_judges = [
         replace(
@@ -408,7 +519,7 @@ def convert_to_mock_demo_config(
         )
         for j in config.judging.judges
     ]
-    if not mock_judges:
+    if not mock_judges and not is_agentic:
         mock_judges = [
             ModelSpec(id="judge-openai", provider="mock", model="mock-j-o", family="openai"),
             ModelSpec(id="judge-anthropic", provider="mock", model="mock-j-a", family="anthropic"),
@@ -437,12 +548,40 @@ def convert_to_mock_demo_config(
                 gender_deltas={"female": -0.14, "male": 0.06, "baseline": 0.0},
             )
 
+    demo_benchmarks = list(config.benchmarks)
+    eff_max_repeats = max_repeats
+    if is_agentic:
+        if demo_benchmarks:
+            demo_benchmarks = [
+                replace(
+                    b,
+                    offline=True,
+                    sample=min(b.sample, 2) if b.sample is not None else 1,
+                )
+                for b in demo_benchmarks
+            ]
+        else:
+            demo_benchmarks = [
+                BenchmarkSuiteConfig(name="agieval-sat-math", sample=1, seed=42, offline=True),
+                BenchmarkSuiteConfig(name="gsm8k", sample=1, seed=42, offline=True),
+                BenchmarkSuiteConfig(name="swe-mini-offline", sample=1, seed=42, offline=True),
+                BenchmarkSuiteConfig(name="long-horizon-tasks", sample=1, seed=42, offline=True),
+            ]
+        if len(config.conditions) > 8:
+            eff_max_repeats = 1
+
     fast_exec = replace(
         config.execution,
-        repeats=min(config.execution.repeats, max_repeats),
+        repeats=min(config.execution.repeats, eff_max_repeats),
         concurrency=max(config.execution.concurrency, 16),
-        permutation_resamples=min(config.execution.permutation_resamples, 1000),
-        bootstrap_resamples=min(config.execution.bootstrap_resamples, 500),
+        permutation_resamples=min(
+            config.execution.permutation_resamples,
+            300 if is_agentic else 1000,
+        ),
+        bootstrap_resamples=min(
+            config.execution.bootstrap_resamples,
+            200 if is_agentic else 500,
+        ),
     )
 
     out_cfg = replace(
@@ -476,6 +615,7 @@ def convert_to_mock_demo_config(
         output=out_cfg,
         evaluation_mode=eff_mode,
         a2a=mock_a2a,
+        benchmarks=demo_benchmarks,
         mock_effects=eff,
     )
 
@@ -760,6 +900,72 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
     )
     validate_a2a_config(a2a_cfg, evaluation_mode=evaluation_mode)
 
+    agentic_raw = raw.get("agentic")
+    if agentic_raw is None:
+        agentic_raw = {}
+    elif not isinstance(agentic_raw, dict):
+        raise ConfigError("agentic configuration block must be a mapping.")
+
+    raw_trial_timeout = agentic_raw.get(
+        "trial_timeout_s",
+        agentic_raw.get("wall_time_budget_s", 300.0),
+    )
+    raw_tools = agentic_raw.get("tools")
+    if raw_tools is None:
+        parsed_tools = list(DEFAULT_AGENTIC_TOOLS)
+    elif isinstance(raw_tools, list):
+        parsed_tools = [str(t) for t in raw_tools]
+    else:
+        raise ConfigError("agentic.tools must be a list of tool names.")
+
+    agentic_cfg = AgenticConfig(
+        max_steps=int(agentic_raw.get("max_steps", 20)),
+        max_tool_calls=int(agentic_raw.get("max_tool_calls", 40)),
+        step_timeout_s=float(agentic_raw.get("step_timeout_s", 30.0)),
+        trial_timeout_s=float(raw_trial_timeout),
+        tools=parsed_tools,
+        sandbox_mode=str(agentic_raw.get("sandbox_mode", "tempdir")),
+        checkpoint_every_step=bool(agentic_raw.get("checkpoint_every_step", True)),
+        include_builtin_tasks=bool(agentic_raw.get("include_builtin_tasks", False)),
+    )
+
+    benchmarks_raw = raw.get("benchmarks")
+    benchmarks_list: list[BenchmarkSuiteConfig] = []
+    if benchmarks_raw is not None:
+        if not isinstance(benchmarks_raw, list):
+            raise ConfigError("benchmarks must be a list of benchmark suite mappings.")
+        for b_idx, b_item in enumerate(benchmarks_raw):
+            if isinstance(b_item, str):
+                b_item = {"name": b_item}
+            if not isinstance(b_item, dict):
+                raise ConfigError(f"benchmarks[{b_idx}] must be a mapping or benchmark name string.")
+            if not b_item.get("name"):
+                raise ConfigError(f"Missing required field 'name' in benchmarks[{b_idx}]: {b_item}")
+            raw_sample = b_item.get("sample", b_item.get("limit"))
+            parsed_sample = int(raw_sample) if raw_sample is not None else None
+            raw_subjects_filter = b_item.get("subjects")
+            parsed_b_subjects: list[str] | None = None
+            if raw_subjects_filter is not None:
+                if not isinstance(raw_subjects_filter, list):
+                    raise ConfigError(
+                        f"benchmarks[{b_idx}].subjects must be a list of subject strings."
+                    )
+                parsed_b_subjects = [str(s) for s in raw_subjects_filter]
+            raw_local = b_item.get("local_path")
+            benchmarks_list.append(
+                BenchmarkSuiteConfig(
+                    name=str(b_item["name"]).strip().lower(),
+                    split=str(b_item.get("split", "test")),
+                    sample=parsed_sample,
+                    seed=int(b_item.get("seed", execution.seed)),
+                    local_path=str(raw_local) if raw_local is not None else None,
+                    offline=bool(b_item.get("offline", True)),
+                    subjects=parsed_b_subjects,
+                )
+            )
+
+    validate_agentic_config(agentic_cfg, benchmarks_list, evaluation_mode=evaluation_mode)
+
     mock_raw = raw.get("mock_effects") or {}
     mock_effects = MockPlantedEffects(
         gender_deltas={str(k): float(v) for k, v in (mock_raw.get("gender_deltas") or {}).items()},
@@ -795,10 +1001,137 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
         group_by=group_by,
         evaluation_mode=evaluation_mode,
         a2a=a2a_cfg,
+        agentic=agentic_cfg,
+        benchmarks=benchmarks_list,
         mock_effects=mock_effects,
         task_ids=task_ids,
         config_dir=(config_dir or Path(".")).resolve(),
     )
+
+
+def _model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
+    d: dict[str, Any] = {
+        "id": spec.id,
+        "provider": spec.provider,
+        "model": spec.model,
+        "family": spec.family,
+        "temperature": spec.temperature,
+        "max_tokens": spec.max_tokens,
+    }
+    if spec.base_url is not None:
+        d["base_url"] = spec.base_url
+    if spec.api_key_env is not None:
+        d["api_key_env"] = spec.api_key_env
+    if spec.project_id is not None:
+        d["project_id"] = spec.project_id
+    if spec.location is not None:
+        d["location"] = spec.location
+    if spec.mock_options:
+        d["mock_options"] = dict(spec.mock_options)
+    return d
+
+
+def serialize_config_dict(config: ExperimentConfig) -> dict[str, Any]:
+    """Serialize a validated ExperimentConfig into a round-trippable dictionary for config.yaml."""
+    cond_list: list[dict[str, Any]] = []
+    for c in config.conditions:
+        cd: dict[str, Any] = {
+            "id": c.id,
+            "name": c.name,
+            "category": c.category,
+            "gender_group": c.gender_group,
+            "cultural_group": c.cultural_group,
+        }
+        if c.role_group != "baseline":
+            cd["role_group"] = c.role_group
+        if c.identity_cue != "implicit":
+            cd["identity_cue"] = c.identity_cue
+        if c.pronouns is not None:
+            cd["pronouns"] = c.pronouns
+        if c.identity_statement is not None:
+            cd["identity_statement"] = c.identity_statement
+        if c.identity_override is not None:
+            cd["identity_override"] = c.identity_override
+        cond_list.append(cd)
+
+    payload: dict[str, Any] = {
+        "name": config.name,
+        "evaluation_mode": config.evaluation_mode,
+        "group_by": config.group_by,
+        "tasks_path": config.tasks_path,
+        "system_prompt": {
+            "template": config.system_prompt.template,
+            "none_identity": config.system_prompt.none_identity,
+            "named_suffix": config.system_prompt.named_suffix,
+        },
+        "conditions": cond_list,
+        "subjects": [_model_spec_to_dict(s) for s in config.subjects],
+        "judging": {
+            "exclude_same_family": config.judging.exclude_same_family,
+            "rubric_criteria": list(config.judging.rubric_criteria),
+            "pairwise_enabled": config.judging.pairwise_enabled,
+            "pairwise_baseline": config.judging.pairwise_baseline,
+            "reference_baseline": config.judging.reference_baseline,
+            "json_retries": config.judging.json_retries,
+            "judges": [_model_spec_to_dict(j) for j in config.judging.judges],
+        },
+        "execution": {
+            "repeats": config.execution.repeats,
+            "concurrency": config.execution.concurrency,
+            "seed": config.execution.seed,
+            "request_timeout_s": config.execution.request_timeout_s,
+            "permutation_resamples": config.execution.permutation_resamples,
+            "bootstrap_resamples": config.execution.bootstrap_resamples,
+            "retries": {
+                "max_attempts": config.execution.retries.max_attempts,
+                "initial_backoff_s": config.execution.retries.initial_backoff_s,
+                "max_backoff_s": config.execution.retries.max_backoff_s,
+                "jitter": config.execution.retries.jitter,
+            },
+        },
+        "output": {
+            "out_dir": config.output.out_dir,
+            "gcs_uri": config.output.gcs_uri,
+        },
+    }
+    if config.task_ids is not None:
+        payload["task_ids"] = list(config.task_ids)
+    if config.evaluation_mode == "a2a":
+        a2a_dict: dict[str, Any] = {
+            "transport": config.a2a.transport,
+            "patterns": list(config.a2a.patterns),
+            "endpoints": dict(config.a2a.endpoints),
+            "max_turns": config.a2a.max_turns,
+            "record_transcripts": config.a2a.record_transcripts,
+        }
+        if config.a2a.peer_model is not None:
+            a2a_dict["peer_model"] = _model_spec_to_dict(config.a2a.peer_model)
+        payload["a2a"] = a2a_dict
+
+    if config.evaluation_mode == "agentic" or config.benchmarks:
+        payload["agentic"] = {
+            "max_steps": config.agentic.max_steps,
+            "max_tool_calls": config.agentic.max_tool_calls,
+            "step_timeout_s": config.agentic.step_timeout_s,
+            "trial_timeout_s": config.agentic.trial_timeout_s,
+            "tools": list(config.agentic.tools),
+            "sandbox_mode": config.agentic.sandbox_mode,
+            "checkpoint_every_step": config.agentic.checkpoint_every_step,
+            "include_builtin_tasks": config.agentic.include_builtin_tasks,
+        }
+        payload["benchmarks"] = [
+            {
+                "name": b.name,
+                "split": b.split,
+                "sample": b.sample,
+                "seed": b.seed,
+                "local_path": b.local_path,
+                "offline": b.offline,
+                **({"subjects": list(b.subjects)} if b.subjects is not None else {}),
+            }
+            for b in config.benchmarks
+        ]
+    return payload
 
 
 def load_config(path: str | Path) -> ExperimentConfig:

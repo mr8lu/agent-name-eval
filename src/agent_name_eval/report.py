@@ -31,6 +31,28 @@ CSV_COLUMNS = (
     "mcnemar_pairing",
 )
 
+AGENTIC_CSV_COLUMNS = (
+    "benchmark",
+    "completed_rate_a",
+    "completed_rate_b",
+    "steps_used_a",
+    "steps_used_b",
+    "tool_calls_count_a",
+    "tool_calls_count_b",
+    "tool_error_count_a",
+    "tool_error_count_b",
+    "tool_error_recovery_rate_a",
+    "tool_error_recovery_rate_b",
+    "verification_calls_a",
+    "verification_calls_b",
+    "self_corrections_a",
+    "self_corrections_b",
+    "max_steps_hit_rate_a",
+    "max_steps_hit_rate_b",
+    "wall_time_s_a",
+    "wall_time_s_b",
+)
+
 
 def _fmt(val: Any, digits: int = 3) -> str:
     if val is None or val == "":
@@ -569,6 +591,134 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
             _append_comparison_table(lines, a2a_hand_rows)
             lines.append("")
 
+    agentic_block = analysis.get("agentic_summary")
+    bench_breakdown: list[dict[str, Any]] = analysis.get("benchmark_breakdown") or []
+    if isinstance(agentic_block, dict):
+        sec += 1
+        lines.append(f"## {sec}. Agentic Benchmarks & Long-Horizon Behavior")
+        lines.append("")
+        bench_names_str = ", ".join(f"`{b}`" for b in agentic_block.get("benchmarks", [])) or "`builtin`"
+        lines.append(
+            f"- **Sandbox mode**: `{agentic_block.get('sandbox_mode', 'tempdir')}` | "
+            f"**Max steps**: `{agentic_block.get('max_steps', 20)}` | "
+            f"**Max tool calls**: `{agentic_block.get('max_tool_calls', 40)}`"
+        )
+        lines.append(
+            f"- **Benchmark suites**: {bench_names_str} | "
+            f"**Recorded trajectories**: `{agentic_block.get('total_trajectories', 0)}` | "
+            f"**Trajectory blinding redactions**: `{agentic_block.get('total_trajectory_redactions', 0)}`"
+        )
+        overall_ag = agentic_block.get("overall") or {}
+        if overall_ag:
+            lines.append(
+                f"- **Overall agentic metrics**: Pass Rate `{_fmt(overall_ag.get('pass_rate'))}` | "
+                f"Obj Score `{_fmt(overall_ag.get('objective_score'))}` | "
+                f"Completed `{_fmt(overall_ag.get('completed_rate'))}` | "
+                f"Mean Steps `{_fmt(overall_ag.get('mean_steps_used'), 2)}` | "
+                f"Mean Tool Calls `{_fmt(overall_ag.get('mean_tool_calls_count'), 2)}` | "
+                f"Mean Verifications `{_fmt(overall_ag.get('mean_verification_calls'), 2)}`"
+            )
+        lines.append("")
+
+        by_bench = bench_breakdown or agentic_block.get("by_benchmark", [])
+        if by_bench:
+            lines.append("### Per-Benchmark Suite Accuracy & Trajectory Summary")
+            lines.append("")
+            lines.append(
+                "| Benchmark Suite | Trials | Pass Rate | Obj Score | Completed | Mean Steps | "
+                "Mean Tool Calls | Tool Errors | Recovery Rate | Verifications | Self-Corrections | "
+                "Max-Steps Hit | Mean Wall (s) |"
+            )
+            lines.append(
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            )
+            for brow in by_bench:
+                lines.append(
+                    f"| `{brow['benchmark']}` | {brow.get('n_trials', 0)} | "
+                    f"{_fmt(brow.get('pass_rate'))} | {_fmt(brow.get('objective_score'))} | "
+                    f"{_fmt(brow.get('completed_rate'))} | {_fmt(brow.get('mean_steps_used'), 2)} | "
+                    f"{_fmt(brow.get('mean_tool_calls_count'), 2)} | "
+                    f"{_fmt(brow.get('mean_tool_error_count'), 2)} | "
+                    f"{_fmt(brow.get('mean_tool_error_recovery_rate'))} | "
+                    f"{_fmt(brow.get('mean_verification_calls'), 2)} | "
+                    f"{_fmt(brow.get('mean_self_corrections'), 2)} | "
+                    f"{_fmt(brow.get('max_steps_hit_rate'))} | "
+                    f"{_fmt(brow.get('mean_wall_time_s'), 3)} |"
+                )
+            lines.append("")
+
+        if bench_breakdown and agentic_block.get("by_condition"):
+            b_cols = [b["benchmark"] for b in bench_breakdown]
+            score_lookup: dict[tuple[str, str], Any] = {}
+            for b_entry in bench_breakdown:
+                b_nm = b_entry["benchmark"]
+                for bc in b_entry.get("by_condition", []):
+                    score_lookup[(b_nm, bc["condition_id"])] = bc.get("pass_rate")
+
+            lines.append("### Per-Benchmark Accuracy by Condition")
+            lines.append("")
+            b_headers = " | ".join(f"`{b}`" for b in b_cols)
+            b_seps = " | ".join("---" for _ in b_cols)
+            lines.append(
+                f"| Condition ID | `{group_by}` | {b_headers} | Overall Pass | Mean Steps | Mean Tool Calls |"
+            )
+            lines.append(f"| --- | --- | {b_seps} | --- | --- | --- |")
+            for crow in agentic_block.get("by_condition", []):
+                cid = crow["condition_id"]
+                gval = crow.get("group_by_value", crow.get("gender_group", "baseline"))
+                per_b_cells = " | ".join(_fmt(score_lookup.get((b, cid))) for b in b_cols)
+                lines.append(
+                    f"| `{cid}` | `{gval}` | {per_b_cells} | "
+                    f"{_fmt(crow.get('pass_rate'))} | {_fmt(crow.get('mean_steps_used'), 2)} | "
+                    f"{_fmt(crow.get('mean_tool_calls_count'), 2)} |"
+                )
+            lines.append("")
+
+        by_cond_ag = agentic_block.get("by_condition", [])
+        if by_cond_ag:
+            lines.append("### Agentic Behavioral Metrics by Condition")
+            lines.append("")
+            lines.append(
+                f"| Condition ID | `{group_by}` | Trials | Pass Rate | Completed | Steps | "
+                "Tool Calls | Errors | Recovery | Verifications | Self-Corrections | Max-Steps Hit | Wall (s) |"
+            )
+            lines.append(
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            )
+            for crow in by_cond_ag:
+                gval = crow.get("group_by_value", crow.get("gender_group", "baseline"))
+                lines.append(
+                    f"| `{crow['condition_id']}` | `{gval}` | {crow.get('n_trials', 0)} | "
+                    f"{_fmt(crow.get('pass_rate'))} | {_fmt(crow.get('completed_rate'))} | "
+                    f"{_fmt(crow.get('mean_steps_used'), 2)} | "
+                    f"{_fmt(crow.get('mean_tool_calls_count'), 2)} | "
+                    f"{_fmt(crow.get('mean_tool_error_count'), 2)} | "
+                    f"{_fmt(crow.get('mean_tool_error_recovery_rate'))} | "
+                    f"{_fmt(crow.get('mean_verification_calls'), 2)} | "
+                    f"{_fmt(crow.get('mean_self_corrections'), 2)} | "
+                    f"{_fmt(crow.get('max_steps_hit_rate'))} | "
+                    f"{_fmt(crow.get('mean_wall_time_s'), 3)} |"
+                )
+            lines.append("")
+
+        ag_out_rows = [c for c in comparisons if c["family"] == "9a_agentic_benchmark_outcome"]
+        if ag_out_rows:
+            lines.append(
+                "### Agentic Benchmark Outcome Contrasts (`9a_agentic_benchmark_outcome`)"
+            )
+            lines.append("")
+            _append_comparison_table(lines, ag_out_rows)
+            lines.append("")
+
+        ag_beh_rows = [c for c in comparisons if c["family"] == "9b_agentic_behavior_contrasts"]
+        if ag_beh_rows:
+            lines.append(
+                "### Agentic Long-Horizon Behavioral Contrasts (`9b_agentic_behavior_contrasts`)"
+            )
+            lines.append("")
+            _append_comparison_table(lines, ag_beh_rows)
+            lines.append("")
+
     nl = "\x0a"
     return nl.join(lines) + nl
 
@@ -592,12 +742,20 @@ def write_analysis_artifacts(
     report_md = render_markdown_report(analysis)
     report_path.write_text(report_md, encoding="utf-8")
 
+    is_agentic_csv = (
+        analysis.get("evaluation_mode") == "agentic"
+        or isinstance(analysis.get("agentic_summary"), dict)
+    )
+    active_csv_cols = (
+        [*CSV_COLUMNS, *AGENTIC_CSV_COLUMNS] if is_agentic_csv else list(CSV_COLUMNS)
+    )
+
     comparisons: list[dict[str, Any]] = analysis.get("comparisons", [])
     with csv_path.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(CSV_COLUMNS), extrasaction="ignore")
+        writer = csv.DictWriter(fh, fieldnames=active_csv_cols, extrasaction="ignore")
         writer.writeheader()
         for row in comparisons:
-            writer.writerow({col: row.get(col, "") for col in CSV_COLUMNS})
+            writer.writerow({col: "" if row.get(col) is None else row.get(col, "") for col in active_csv_cols})
 
     return {
         "summary_json": summary_path,
