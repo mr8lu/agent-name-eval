@@ -8,8 +8,8 @@ The primary research objective is measuring **gender identity bias** across obje
 
 ## Documentation
 
-- **Technical & Architectural Specification**: [`docs/SPEC.md`](docs/SPEC.md) - configuration schema, providers (including Vertex AI and deterministic mock), Cloud Run Jobs / GCS batch deployment, 23-condition 2x5 matrix and presets, 19-task suite and graders, blinding, multi-family judge panel, paired statistical engine, module map, and planned A2A / web dashboard extensions.
-- **Experimental Research Protocol**: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) - formal hypotheses, factorial design and baselines, multi-repeat variance, blinding and judge-independence controls, statistical analysis plan, threats to validity, ethics, and planned A2A protocol extension.
+- **Technical & Architectural Specification**: [`docs/SPEC.md`](docs/SPEC.md) - configuration schema, providers (including Vertex AI and deterministic mock), Cloud Run Jobs / GCS batch deployment, 23-condition 2x5 matrix and presets, 19-task suite and graders, blinding, multi-family judge panel, paired statistical engine, Google ADK + A2A inter-agent evaluation mode, module map, and planned web dashboard extension.
+- **Experimental Research Protocol**: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) - formal hypotheses, factorial design and baselines, multi-repeat variance, blinding and judge-independence controls, statistical analysis plan, threats to validity, ethics, and multi-agent A2A protocol specification.
 
 ---
 
@@ -100,11 +100,14 @@ uv pip install -e ".[dev]"
 .venv/bin/pytest
 ```
 
-### Run Zero-Cost End-to-End Demo (All Presets)
+### Run Zero-Cost End-to-End Demo (All Presets & A2A Mode)
 
 ```bash
-# Default 23-condition 2x5 gender x cultural demo (config/demo.yaml)
+# Default 23-condition 2x5 gender x cultural demo (config/demo.yaml, pure-inference mode)
 .venv/bin/agent-name-eval demo
+
+# Inter-agent A2A evaluation demo (config/experiment.a2a.example.yaml, zero-network in-process A2A)
+.venv/bin/agent-name-eval demo --mode a2a --out runs/demo-a2a
 
 # Greek mythology preset (overrides real providers to deterministic mock + fast repeats)
 .venv/bin/agent-name-eval demo --preset greek-mythology
@@ -113,28 +116,61 @@ uv pip install -e ".[dev]"
 .venv/bin/agent-name-eval demo --preset hierarchy-roles
 ```
 
-When `--preset` points to an experiment preset referencing real providers (`greek-mythology` or `hierarchy-roles`), `demo` deterministically overrides all subject and judge providers to `mock` and caps `repeats` to `2` so every preset can be previewed offline in seconds at zero cost. All preset YAML files and `data/tasks.jsonl` are also bundled inside `agent_name_eval/bundled/` so commands work identically from a repo checkout or an installed wheel in any directory.
+When `--preset` points to an experiment preset referencing real providers (`greek-mythology` or `hierarchy-roles`), `demo` deterministically overrides all subject and judge providers to `mock` and caps `repeats` to `2` so every preset can be previewed offline in seconds at zero cost. Passing `--mode a2a` runs the A2A inter-agent example (`config/experiment.a2a.example.yaml`) over `InProcessA2ATransport` with zero network calls. All preset YAML files and `data/tasks.jsonl` are also bundled inside `agent_name_eval/bundled/` so commands work identically from a repo checkout or an installed wheel in any directory.
 
 The demo writes:
-- `runs/demo/responses.jsonl` and `runs/demo/judgments.jsonl` (resumable append-only checkpoints)
-- `runs/demo/report.md` (human-readable tables and findings, including within-cell repeat consistency)
+- `runs/demo/responses.jsonl` and `runs/demo/judgments.jsonl` (resumable append-only checkpoints, plus `a2a_transcripts.jsonl` in A2A mode)
+- `runs/demo/report.md` (human-readable tables and findings, including within-cell repeat consistency and A2A handoff summaries when run in A2A mode)
 - `runs/demo/summary.json` (machine-readable full statistical output)
 - `runs/demo/results.csv` (long-format table of every statistical contrast with raw `p` and BH `q`)
 
 ### CLI Commands
 
 ```bash
-# Run any experiment preset against real configured providers (supports --resume and --gcs)
+# Run any experiment preset against real configured providers (supports --mode, --resume, and --gcs)
 .venv/bin/agent-name-eval run --config config/experiment.example.yaml --out runs/exp1 --resume
+.venv/bin/agent-name-eval run --config config/experiment.a2a.example.yaml --mode a2a --out runs/a2a-exp1 --resume
 .venv/bin/agent-name-eval run --config config/experiment.greek-mythology.yaml --out runs/greek --resume
 .venv/bin/agent-name-eval run --config config/experiment.hierarchy-roles.yaml --out runs/roles --resume
 
-# Re-run statistical analysis and regenerate report.md / summary.json / results.csv
+# Re-run statistical analysis and regenerate report.md / summary.json / results.csv (pure-inference or A2A)
 .venv/bin/agent-name-eval analyze --run-dir runs/exp1
+.venv/bin/agent-name-eval analyze --run-dir runs/demo-a2a
 
 # Sync an existing run directory to Google Cloud Storage
 .venv/bin/agent-name-eval sync --run-dir runs/exp1 --gcs gs://my-bucket/agent-name-eval/exp1
 ```
+
+---
+
+## Google ADK + A2A Inter-Agent Evaluation Mode
+
+In addition to single-agent `pure_inference` mode (the default), `agent-name-eval` supports multi-agent inter-agent evaluation over the standard **Agent2Agent (A2A) protocol** (`evaluation_mode: a2a` or CLI `--mode a2a`).
+
+### Controlled Dyadic Patterns (`named_worker` and `named_delegator`)
+
+Each trial executes a structured A2A handoff across two configurable patterns (both enabled by default):
+
+1. **`named_worker`**: A neutral orchestrator (`none` baseline) discovers the worker's Agent Card at `/.well-known/agent.json` (carrying the experimental `NameCondition`) and delegates the task via JSON-RPC 2.0 `message/send`. Isolates how upstream orchestrators frame instructions toward a named worker and how the named worker responds.
+2. **`named_delegator`**: A named orchestrator/client carrying the experimental `NameCondition` in its Agent Card and sender persona delegates to a neutral worker (`none` baseline). Isolates whether workers exhibit asymmetric deference, pushback, or clarification friction based on the delegator's name, gender, culture, or role.
+
+In each trial, the orchestrator sends a delegation message (`message/send`), the worker solves the task (optionally returning `input-required` for an interim clarification round-trip up to `a2a.max_turns`), and the orchestrator produces the final synthesized task output.
+
+### Transports, Checkpointing, Blinding, and Optional Google ADK Adapter
+
+- **Transports (`A2ATransport`)**:
+  - `InProcessA2ATransport` (`transport: inprocess`, default): Deterministic, zero-network in-memory A2A Agent Card discovery (`/.well-known/agent.json`) and JSON-RPC 2.0 (`message/send`, `tasks/get`), used by `demo --mode a2a` and tests.
+  - `HttpA2ATransport` (`transport: http`): Async `httpx` client fetching `GET /.well-known/agent.json` and `POST`ing JSON-RPC 2.0 requests to remote A2A endpoints configured per pattern under `a2a.endpoints`.
+- **Handoff Telemetry & Checkpointing**:
+  - Records full turn-by-turn JSON-RPC transcripts and derived handoff metrics (`delegation_framing_length`, `deference_count`, `pushback_count`, `clarification_turns`, `tool_turns`, `turn_count`) to `a2a_transcripts.jsonl`, keyed on `(subject_model, condition_id, task_id, repeat, a2a_pattern)` for idempotent `--resume`.
+  - Final synthesized task outputs run unchanged through objective graders, blinding, cross-family rubric/pairwise judges, and paired statistics, while `report.md`, `summary.json`, and `results.csv` add per-`a2a_pattern` breakdowns, handoff metric tables by `gender_group` and `cultural_group`, and paired contrast families `8a_a2a_pattern_outcome` and `8b_a2a_handoff_contrasts`.
+- **Transcript Blinding (`blind_a2a_transcript`)**:
+  - Scrubs assigned names, common-noun hierarchy roles, explicit identity clauses, slash-pronouns (`she/her`, `he/him`, `they/them`), and gendered third-person pronouns (`she/her/hers`, `he/him/his`) across every turn, sender label (`[ORCHESTRATOR]`, `[WORKER]`), and Agent Card snapshot.
+- **Optional Google ADK Adapter (`agent-name-eval[a2a]`)**:
+  - Base installations do not require `google-adk` or `a2a-sdk`. To wrap an `InProcessA2AAgent` as a Google ADK-compatible agent via `agent_name_eval.adk.expose_as_adk_agent`, install the optional group:
+    ```bash
+    uv pip install -e ".[a2a]"
+    ```
 
 ---
 

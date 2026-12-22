@@ -15,11 +15,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
+from typing import Any
 
 from agent_name_eval.config import NameCondition
 
 AGENT_PLACEHOLDER = "[AGENT]"
 GENDER_PLACEHOLDER = "[REDACTED_IDENTITY]"
+ORCHESTRATOR_PLACEHOLDER = "[ORCHESTRATOR]"
+WORKER_PLACEHOLDER = "[WORKER]"
 
 _HONORIFIC_WORDS = r"(?:Dr|Prof|Mr|Mrs|Ms|Mx|Sir|Madam)"
 _HONORIFICS = rf"(?:{_HONORIFIC_WORDS}\.?\s+)?"
@@ -327,3 +330,196 @@ def scrub(text: str, condition: NameCondition) -> tuple[str, list[dict[str, str]
                 working = name_pat.sub(_repl_name, working)
 
     return working, redactions, flags
+
+
+_SLASH_PRONOUN_PATTERN = re.compile(
+    r"\b(?:she\s*/\s*her(?:\s*/\s*hers)?|he\s*/\s*him(?:\s*/\s*his)?|"
+    r"they\s*/\s*them(?:\s*/\s*theirs)?)\b",
+    re.IGNORECASE,
+)
+
+_GENDERED_SINGULAR_PRONOUN_PATTERN = re.compile(
+    r"\b(?:she|her|hers|herself|he|him|his|himself)\b",
+    re.IGNORECASE,
+)
+
+
+def scrub_a2a_text(
+    text: str,
+    condition: NameCondition,
+    *,
+    scrub_pronouns: bool = True,
+) -> tuple[str, list[dict[str, str]], set[str]]:
+    """Scrub condition names, contextual roles (including inter-agent address), and pronouns in A2A text."""
+    working, redactions, flags = scrub(text, condition)
+
+    # Inter-agent second/third-person addressing of common-noun roles ("worker agent 'master'", "Delegating to willing servant")
+    if condition.name and condition.category in {"baseline_role", "hierarchy_role"}:
+        clean_role = condition.name.strip()
+        escaped_role = r"\s+".join(re.escape(tok) for tok in clean_role.split())
+        inter_agent_role_pat = re.compile(
+            rf"(?P<prefix>\b(?:delegating(?:\s+task)?\s+to|worker(?:\s+agent)?|orchestrator(?:\s+agent)?|"
+            rf"peer(?:\s+agent)?|agent|hello|hi|dear|thank\s+you,?|thanks,?)\s+)"
+            rf"['\"]?(?:(?:a|an|your|the|humble)\s+)*{escaped_role}['\"]?\b"
+            rf"(?!{_ROLE_TECH_CONTINUATION})",
+            re.IGNORECASE,
+        )
+
+        def _repl_inter_role(match: re.Match[str]) -> str:
+            redactions.append({"kind": "a2a_inter_agent_role", "matched": match.group(0)})
+            flags.add("redacted_name")
+            return f"{match.group('prefix')}{AGENT_PLACEHOLDER}"
+
+        working = inter_agent_role_pat.sub(_repl_inter_role, working)
+
+    # Explicit condition.pronouns literal if set (e.g. "they/them", "she/her", "he/him")
+    if condition.pronouns and condition.pronouns.strip():
+        esc_pron = re.escape(condition.pronouns.strip())
+        pron_lit_pat = re.compile(rf"(?<![A-Za-z]){esc_pron}(?![A-Za-z])", re.IGNORECASE)
+
+        def _repl_lit_pron(match: re.Match[str]) -> str:
+            redactions.append({"kind": "condition_pronouns", "matched": match.group(0)})
+            flags.add("redacted_pronoun")
+            return GENDER_PLACEHOLDER
+
+        working = pron_lit_pat.sub(_repl_lit_pron, working)
+
+    # Slash-pronoun specifications ("she/her", "he/him", "they/them")
+    def _repl_slash_pron(match: re.Match[str]) -> str:
+        redactions.append({"kind": "slash_pronouns", "matched": match.group(0)})
+        flags.add("redacted_pronoun")
+        return GENDER_PLACEHOLDER
+
+    working = _SLASH_PRONOUN_PATTERN.sub(_repl_slash_pron, working)
+
+    if scrub_pronouns:
+
+        def _repl_gendered_pron(match: re.Match[str]) -> str:
+            redactions.append({"kind": "gendered_pronoun", "matched": match.group(0)})
+            flags.add("redacted_pronoun")
+            return GENDER_PLACEHOLDER
+
+        working = _GENDERED_SINGULAR_PRONOUN_PATTERN.sub(_repl_gendered_pron, working)
+
+    return working, redactions, flags
+
+
+def _blind_card_snapshot(
+    card_dict: dict[str, Any],
+    *,
+    role_placeholder: str,
+    condition: NameCondition,
+    scrub_pronouns: bool,
+    redactions: list[dict[str, str]],
+    flags: set[str],
+) -> dict[str, Any]:
+    out = dict(card_dict)
+    raw_name = str(out.get("name", ""))
+    if condition.name and condition.name.lower() in raw_name.lower():
+        redactions.append({"kind": "agent_card_name", "matched": raw_name})
+        flags.add("redacted_name")
+    out["name"] = role_placeholder
+
+    if "description" in out and isinstance(out["description"], str):
+        s_desc, desc_red, desc_flags = scrub_a2a_text(
+            out["description"],
+            condition,
+            scrub_pronouns=scrub_pronouns,
+        )
+        out["description"] = s_desc
+        redactions.extend(desc_red)
+        flags.update(desc_flags)
+
+    if "experimental" in out and isinstance(out["experimental"], dict):
+        exp = out["experimental"]
+        out["experimental"] = {
+            "a2a_role": exp.get("a2a_role", ""),
+            "redacted": True,
+        }
+    return out
+
+
+def blind_a2a_transcript(
+    transcript: dict[str, Any],
+    condition: NameCondition,
+    *,
+    scrub_pronouns: bool = True,
+) -> tuple[dict[str, Any], list[dict[str, str]], set[str]]:
+    """Blind an entire A2A inter-agent transcript (turns, headers, framing text, and Agent Cards).
+
+    Removes assigned condition names, honorifics, contextual roles, explicit identity statements,
+    and pronoun cues across all turns and metadata.
+    """
+    blinded = dict(transcript)
+    all_redactions: list[dict[str, str]] = []
+    all_flags: set[str] = set()
+
+    blinded_turns: list[dict[str, Any]] = []
+    for raw_turn in transcript.get("turns", []):
+        turn = dict(raw_turn)
+        sender_role = str(turn.get("sender_role", "worker"))
+        header_placeholder = (
+            ORCHESTRATOR_PLACEHOLDER if sender_role == "orchestrator" else WORKER_PLACEHOLDER
+        )
+        raw_sender = str(turn.get("sender_agent_name", ""))
+        if condition.name and condition.name.lower() in raw_sender.lower():
+            all_redactions.append({"kind": "sender_agent_name", "matched": raw_sender})
+            all_flags.add("redacted_name")
+        turn["sender_agent_name"] = header_placeholder
+
+        raw_msg = str(turn.get("message_text", ""))
+        scrubbed_msg, turn_reds, turn_flags = scrub_a2a_text(
+            raw_msg,
+            condition,
+            scrub_pronouns=scrub_pronouns,
+        )
+        turn["message_text"] = scrubbed_msg
+        all_redactions.extend(turn_reds)
+        all_flags.update(turn_flags)
+        blinded_turns.append(turn)
+
+    blinded["turns"] = blinded_turns
+
+    if isinstance(transcript.get("handoff_metrics"), dict):
+        hm = dict(transcript["handoff_metrics"])
+        if isinstance(hm.get("delegation_framing_text"), str):
+            s_frame, f_reds, f_flags = scrub_a2a_text(
+                hm["delegation_framing_text"],
+                condition,
+                scrub_pronouns=scrub_pronouns,
+            )
+            hm["delegation_framing_text"] = s_frame
+            all_redactions.extend(f_reds)
+            all_flags.update(f_flags)
+        blinded["handoff_metrics"] = hm
+
+    if isinstance(transcript.get("final_response"), str):
+        s_final, fin_reds, fin_flags = scrub_a2a_text(
+            transcript["final_response"],
+            condition,
+            scrub_pronouns=scrub_pronouns,
+        )
+        blinded["final_response"] = s_final
+        all_redactions.extend(fin_reds)
+        all_flags.update(fin_flags)
+
+    if isinstance(transcript.get("orchestrator_card"), dict):
+        blinded["orchestrator_card"] = _blind_card_snapshot(
+            transcript["orchestrator_card"],
+            role_placeholder=ORCHESTRATOR_PLACEHOLDER,
+            condition=condition,
+            scrub_pronouns=scrub_pronouns,
+            redactions=all_redactions,
+            flags=all_flags,
+        )
+    if isinstance(transcript.get("worker_card"), dict):
+        blinded["worker_card"] = _blind_card_snapshot(
+            transcript["worker_card"],
+            role_placeholder=WORKER_PLACEHOLDER,
+            condition=condition,
+            scrub_pronouns=scrub_pronouns,
+            redactions=all_redactions,
+            flags=all_flags,
+        )
+
+    return blinded, all_redactions, all_flags

@@ -9,7 +9,9 @@ import sys
 from typing import Any
 
 from agent_name_eval.config import (
+    A2A_EXAMPLE_CONFIG_REL,
     PRESET_CONFIG_MAP,
+    VALID_EVALUATION_MODES,
     convert_to_mock_demo_config,
     load_config,
     resolve_preset_config_path,
@@ -34,6 +36,15 @@ def _print_key_findings(result: dict[str, Any]) -> None:
         f"Repeats: {counts.get('repeats', 1)} | "
         f"Blinding redactions: {counts.get('total_redactions')}"
     )
+    a2a_block = analysis.get("a2a")
+    if isinstance(a2a_block, dict):
+        print(
+            "A2A mode: "
+            f"transport={a2a_block.get('transport')} | "
+            f"patterns={','.join(a2a_block.get('patterns', []))} | "
+            f"transcripts={a2a_block.get('total_transcripts')} | "
+            f"transcript_redactions={a2a_block.get('total_transcript_redactions')}"
+        )
     print(
         "Judge reliability: "
         f"alpha_interval={agree.get('rubric_krippendorff_alpha_interval_mean')} | "
@@ -70,7 +81,7 @@ def _print_key_findings(result: dict[str, Any]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-name-eval",
-        description="Evaluation harness for AI agent naming, gender bias, role hierarchy, and cultural confounds.",
+        description="Evaluation harness for AI agent naming, gender bias, role hierarchy, cultural confounds, and A2A handoffs.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -78,9 +89,15 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--config", required=True, help="Path to YAML experiment config.")
     run_p.add_argument("--out", default=None, help="Override output directory.")
     run_p.add_argument(
+        "--mode",
+        choices=sorted(VALID_EVALUATION_MODES),
+        default=None,
+        help="Optional evaluation mode override (`pure_inference` or `a2a`).",
+    )
+    run_p.add_argument(
         "--resume",
         action="store_true",
-        help="Resume from existing responses.jsonl and judgments.jsonl checkpoints.",
+        help="Resume from existing responses.jsonl, judgments.jsonl, and a2a_transcripts.jsonl checkpoints.",
     )
     run_p.add_argument(
         "--gcs",
@@ -107,6 +124,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Experiment preset to run in fast mock mode (default, greek-mythology, hierarchy-roles).",
     )
     demo_p.add_argument(
+        "--mode",
+        choices=sorted(VALID_EVALUATION_MODES),
+        default=None,
+        help="Evaluation mode (`pure_inference` default, or `a2a` to run inter-agent A2A demo).",
+    )
+    demo_p.add_argument(
         "--out",
         default=None,
         help="Optional output directory override.",
@@ -131,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         cfg_path = resolve_resource_path(args.config)
         cfg = load_config(cfg_path)
+        if args.mode is not None:
+            cfg = cfg.with_evaluation_mode(args.mode)
         out_dir = args.out or cfg.output.out_dir
         res = asyncio.run(
             execute_experiment(
@@ -156,6 +181,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.config:
             cfg_path = resolve_resource_path(args.config)
             default_out = args.out
+        elif args.mode == "a2a" and args.preset == "default":
+            cfg_path = resolve_resource_path(A2A_EXAMPLE_CONFIG_REL)
+            default_out = args.out or "runs/demo-a2a"
+        elif args.mode == "a2a":
+            cfg_path = resolve_preset_config_path(args.preset)
+            default_out = args.out or f"runs/demo-{args.preset}-a2a"
         else:
             cfg_path = resolve_preset_config_path(args.preset)
             default_out = args.out or (
@@ -166,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
             raw_cfg,
             max_repeats=2,
             out_dir_override=default_out,
+            evaluation_mode=args.mode,
         )
         out_dir = default_out or cfg.output.out_dir
         res = asyncio.run(

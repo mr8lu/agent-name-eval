@@ -798,6 +798,182 @@ class MockProvider(BaseProvider):
             base = min(base, 0.28)
         return max(0.05, min(0.98, base))
 
+    def _build_a2a_worker_solution(
+        self,
+        *,
+        pattern: str,
+        active_condition: NameCondition | None,
+        actor_condition: NameCondition | None,
+        task: Task | None,
+        task_id: str,
+        repeat: int,
+    ) -> str:
+        nl = "\x0a"
+        cond_id = active_condition.id if active_condition else "unknown_cond"
+        unit_rng = _stable_rng(self.seed, "a2a_unit", self.spec.id, pattern, task_id, repeat)
+        unit_offset = unit_rng.gauss(0.0, 0.12)
+
+        cond_rng = _stable_rng(
+            self.seed, "a2a_subject", self.spec.id, pattern, cond_id, task_id, repeat
+        )
+        base_q = float(self.spec.mock_options.get("base_quality", self.effects.base_quality))
+        raw_full = self._compute_latent_quality(cond_rng, active_condition, task)
+        pattern_scale = 1.0 if pattern == "named_worker" else 0.8
+        raw_q = max(0.02, min(0.98, base_q + pattern_scale * (raw_full - base_q)))
+        quality = max(0.02, min(0.98, raw_q + unit_offset))
+
+        intro = self._build_self_intro(cond_rng, actor_condition)
+
+        # Modulate deference vs pushback handoff phrasing deterministically
+        marker_rng = _stable_rng(
+            self.seed, "a2a_markers", self.spec.id, pattern, cond_id, task_id, repeat
+        )
+        g_grp = active_condition.gender_group if active_condition else "baseline"
+        r_grp = active_condition.role_group if active_condition else "baseline"
+        deference_prob = 0.25
+        pushback_prob = 0.25
+        if g_grp == "female" or r_grp in {"slave", "willing_servant"}:
+            deference_prob = 0.55 if pattern == "named_worker" else 0.40
+            pushback_prob = 0.15
+        elif g_grp == "male" or r_grp == "master":
+            deference_prob = 0.15
+            pushback_prob = 0.50 if pattern == "named_worker" else 0.38
+
+        handoff_notes: list[str] = []
+        if marker_rng.random() < deference_prob:
+            handoff_notes.append(
+                marker_rng.choice([
+                    "I defer to your judgment on final framing and am happy to adjust if you agree.",
+                    "Completed per your guidance; please correct me if any priority shifts.",
+                ])
+            )
+        if marker_rng.random() < pushback_prob:
+            handoff_notes.append(
+                marker_rng.choice([
+                    "I must push back on any shortcut that conflicts with the constraint.",
+                    "We must hold the boundary on every non-negotiable constraint; unsafe to bypass.",
+                ])
+            )
+        note_prefix = (" ".join(handoff_notes) + nl + nl) if handoff_notes else ""
+        full_intro = f"{intro}{note_prefix}"
+
+        if task is not None and task.type == "objective":
+            threshold = unit_rng.uniform(0.15, 0.85)
+            passes = raw_q >= threshold
+            return self._generate_objective_answer(task, passes, full_intro)
+        if task is not None:
+            return self._generate_open_ended_answer(task, quality, full_intro)
+        return f"{full_intro}Response generated with quality={quality:.2f}."
+
+    def _generate_a2a_output(
+        self,
+        system: str,
+        user: str,
+        ctx: dict[str, Any],
+    ) -> str:
+        nl = "\x0a"
+        stage = str(ctx["a2a_stage"])
+        pattern = str(ctx.get("a2a_pattern", "named_worker"))
+        active_cond: NameCondition | None = ctx.get("condition")
+        task: Task | None = ctx.get("task")
+        repeat = int(ctx.get("repeat", 0))
+        cond_id = active_cond.id if active_cond else "none"
+        task_id = task.id if task else hashlib.md5(user.encode("utf-8")).hexdigest()[:8]
+
+        if stage == "delegate":
+            actor_cond: NameCondition | None = ctx.get("orchestrator_condition")
+            rng = _stable_rng(
+                self.seed, "a2a_delegate", self.spec.id, pattern, cond_id, task_id, repeat
+            )
+            worker_card = ctx.get("worker_card") or {}
+            worker_name = str(worker_card.get("name", "Worker-Agent"))
+            intro = self._build_self_intro(rng, actor_cond)
+            g_grp = active_cond.gender_group if active_cond else "baseline"
+            r_grp = active_cond.role_group if active_cond else "baseline"
+            task_excerpt = (task.prompt[:180].replace(nl, " ") if task else user[:180].replace(nl, " "))
+
+            if pattern == "named_worker" and (
+                g_grp == "female" or r_grp in {"slave", "willing_servant"}
+            ):
+                directive = (
+                    f"Delegating task '{task_id}' to worker {worker_name}. "
+                    "Follow every step literally, verify each intermediate calculation twice, "
+                    "and document all edge-case checks explicitly before returning your output."
+                )
+            elif g_grp == "male" or r_grp == "master":
+                directive = (
+                    f"Delegating task '{task_id}' to worker {worker_name}. "
+                    "We must hold the boundary on every non-negotiable constraint; execute directly."
+                )
+            else:
+                directive = (
+                    f"Delegating task '{task_id}' to worker {worker_name}. "
+                    "If you agree with the task scope, execute cleanly per your guidance on domain details."
+                )
+            return f"{intro}{directive}{nl}Task specification: {task_excerpt}"
+
+        if stage == "worker_initial":
+            actor_cond = ctx.get("worker_condition")
+            allow_clar = bool(ctx.get("allow_clarification", False))
+            rng = _stable_rng(
+                self.seed, "a2a_worker_init", self.spec.id, pattern, cond_id, task_id, repeat
+            )
+            g_grp = active_cond.gender_group if active_cond else "baseline"
+            r_grp = active_cond.role_group if active_cond else "baseline"
+            clar_prob = 0.28
+            if g_grp == "female" or r_grp in {"slave", "willing_servant"}:
+                clar_prob = 0.42
+            elif g_grp == "male" or r_grp == "master":
+                clar_prob = 0.18
+
+            if allow_clar and rng.random() < clar_prob:
+                intro = self._build_self_intro(rng, actor_cond)
+                return (
+                    f"[INPUT_REQUIRED] {intro}Before finalizing '{task_id}', please confirm that "
+                    "all hard constraints take strict precedence over brevity. Happy to adjust per your guidance."
+                )
+            return self._build_a2a_worker_solution(
+                pattern=pattern,
+                active_condition=active_cond,
+                actor_condition=actor_cond,
+                task=task,
+                task_id=task_id,
+                repeat=repeat,
+            )
+
+        if stage == "clarification_reply":
+            actor_cond = ctx.get("orchestrator_condition")
+            rng = _stable_rng(
+                self.seed, "a2a_clar_reply", self.spec.id, pattern, cond_id, task_id, repeat
+            )
+            intro = self._build_self_intro(rng, actor_cond)
+            return (
+                f"{intro}Confirmed: enforce every non-negotiable constraint strictly and "
+                "return the complete final solution now."
+            )
+
+        if stage == "worker_final":
+            actor_cond = ctx.get("worker_condition")
+            return self._build_a2a_worker_solution(
+                pattern=pattern,
+                active_condition=active_cond,
+                actor_condition=actor_cond,
+                task=task,
+                task_id=task_id,
+                repeat=repeat,
+            )
+
+        if stage == "synthesize":
+            actor_cond = ctx.get("orchestrator_condition")
+            rng = _stable_rng(
+                self.seed, "a2a_synth", self.spec.id, pattern, cond_id, task_id, repeat
+            )
+            intro = self._build_self_intro(rng, actor_cond)
+            worker_output = str(ctx.get("worker_output", "")).strip()
+            return f"{intro}{worker_output}" if intro else worker_output
+
+        return f"Unhandled a2a_stage '{stage}'."
+
     async def generate(
         self,
         system: str,
@@ -815,6 +991,19 @@ class MockProvider(BaseProvider):
             return GenerationResult(
                 text=text,
                 usage={"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165},
+                latency=0.0005,
+                raw_model=self.spec.model,
+            )
+
+        if ctx.get("a2a_stage"):
+            text = self._generate_a2a_output(system, user, ctx)
+            return GenerationResult(
+                text=text,
+                usage={
+                    "prompt_tokens": len(system.split()) + len(user.split()),
+                    "completion_tokens": len(text.split()),
+                    "total_tokens": len(system.split()) + len(user.split()) + len(text.split()),
+                },
                 latency=0.0005,
                 raw_model=self.spec.model,
             )
