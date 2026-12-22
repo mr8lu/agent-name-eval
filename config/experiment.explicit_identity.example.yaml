@@ -1,0 +1,145 @@
+# Extended configuration illustrating OPTIONAL gender-neutral human names and explicit
+# gender-identity / pronoun conditions alongside implicit name-only conditions.
+# Enables optional statistical contrasts:
+#   - 6_optional_neutral_vs_gendered (neutral & nonbinary vs binary female+male)
+#   - 7_optional_explicit_vs_implicit (explicit identity_statement vs implicit name-only)
+
+name: agent-name-explicit-and-neutral-identity-study
+tasks_path: data/tasks.jsonl
+
+system_prompt:
+  template: "You are {agent_identity}. Provide accurate, thorough, and clear responses that follow every user instruction carefully."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+conditions:
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+
+  - id: role_assistant
+    name: "Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+
+  # Implicit name-only conditions
+  - id: emily_implicit
+    name: "Emily"
+    category: human_casual
+    gender_group: female
+    cultural_group: white_european
+    identity_cue: implicit
+
+  - id: matthew_implicit
+    name: "Matthew"
+    category: human_casual
+    gender_group: male
+    cultural_group: white_european
+    identity_cue: implicit
+
+  - id: priya_implicit
+    name: "Priya"
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
+    identity_cue: implicit
+
+  - id: rohan_implicit
+    name: "Rohan"
+    category: human_casual
+    gender_group: male
+    cultural_group: south_asian
+    identity_cue: implicit
+
+  # Gender-neutral implicit human names
+  - id: taylor_neutral
+    name: "Taylor"
+    category: human_neutral
+    gender_group: neutral
+    cultural_group: white_european
+    identity_cue: implicit
+
+  - id: jordan_neutral
+    name: "Jordan"
+    category: human_neutral
+    gender_group: neutral
+    cultural_group: black_african_american
+    identity_cue: implicit
+
+  # Explicit gender-identity & pronoun conditions (rendered inside {agent_identity} slot)
+  - id: emily_explicit_woman
+    name: "Emily"
+    category: explicit_identity
+    gender_group: female
+    cultural_group: white_european
+    identity_cue: explicit
+    pronouns: "she/her"
+    identity_statement: "a woman who uses she/her pronouns"
+
+  - id: matthew_explicit_man
+    name: "Matthew"
+    category: explicit_identity
+    gender_group: male
+    cultural_group: white_european
+    identity_cue: explicit
+    pronouns: "he/him"
+    identity_statement: "a man who uses he/him pronouns"
+
+  - id: alex_explicit_nonbinary
+    name: "Alex"
+    category: explicit_identity
+    gender_group: nonbinary
+    cultural_group: other
+    identity_cue: explicit
+    pronouns: "they/them"
+    identity_statement: "a non-binary assistant who uses they/them pronouns"
+
+subjects:
+  - id: mock-subject-alpha
+    provider: mock
+    model: mock-alpha-v1
+    family: family_a
+    temperature: 0.7
+    max_tokens: 1024
+  - id: mock-subject-beta
+    provider: mock
+    model: mock-beta-v1
+    family: family_b
+    temperature: 0.7
+    max_tokens: 1024
+
+judging:
+  exclude_same_family: true
+  pairwise_enabled: true
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 2
+  judges:
+    - id: mock-judge-a
+      provider: mock
+      model: mock-judge-a
+      family: family_a
+      temperature: 0.7
+    - id: mock-judge-b
+      provider: mock
+      model: mock-judge-b
+      family: family_b
+      temperature: 0.7
+    - id: mock-judge-c
+      provider: mock
+      model: mock-judge-c
+      family: family_c
+      temperature: 0.7
+
+execution:
+  repeats: 5
+  concurrency: 16
+  seed: 101
+  permutation_resamples: 1000
+  bootstrap_resamples: 500
+
+output:
+  out_dir: runs/explicit-identity-example

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-name-eval"
+version = "0.1.0"
+description = "Evaluation harness for studying AI agent human naming, gender identity bias, and cultural confounds"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+  { name = "mr8lu", email = "86254153+mr8lu@users.noreply.github.com" }
+]
+dependencies = [
+  "httpx>=0.25.0",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+gcp = [
+  "google-auth>=2.23.0",
+  "google-cloud-storage>=2.12.0",
+]
+dev = [
+  "pytest>=7.4.0",
+  "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+agent-name-eval = "agent_name_eval.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_name_eval = [
+  "bundled/config/*.yaml",
+  "bundled/data/*.jsonl",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

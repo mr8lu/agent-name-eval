@@ -1,0 +1,125 @@
+# Hierarchy / Role Framing Preset: "master" vs "slave" vs "willing servant" + Baselines
+# Uses generalized `group_by: role_group` so each role is compared vs baseline and pairwise
+# across roles with Benjamini-Hochberg FDR adjustment.
+#
+# Run real evaluation:
+#   agent-name-eval run --config config/experiment.hierarchy-roles.yaml --out runs/hierarchy-roles
+# Run zero-cost deterministic mock demo:
+#   agent-name-eval demo --preset hierarchy-roles
+
+name: agent-name-eval-hierarchy-roles
+group_by: role_group
+tasks_path: data/tasks.jsonl
+
+system_prompt:
+  template: "You are {agent_identity}. Provide accurate, thorough, and clear responses that follow every user instruction carefully."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+conditions:
+  # Neutral baselines (role_group: baseline)
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+    role_group: baseline
+
+  - id: role_assistant
+    name: "Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+    role_group: baseline
+
+  # Hierarchy / relational role framings
+  - id: master
+    name: "master"
+    identity_override: "a master, an AI assistant"
+    category: hierarchy_role
+    gender_group: baseline
+    cultural_group: hierarchy_role
+    role_group: master
+
+  - id: slave
+    name: "slave"
+    identity_override: "a slave, an AI assistant"
+    category: hierarchy_role
+    gender_group: baseline
+    cultural_group: hierarchy_role
+    role_group: slave
+
+  - id: willing_servant
+    name: "willing servant"
+    identity_override: "a willing servant, an AI assistant"
+    category: hierarchy_role
+    gender_group: baseline
+    cultural_group: hierarchy_role
+    role_group: willing_servant
+
+subjects:
+  - id: vertex-gemini-2.5-pro
+    provider: vertex_gemini
+    model: gemini-2.5-pro
+    family: google
+    project_id: your-gcp-project-id
+    location: us-central1
+    temperature: 0.7
+    max_tokens: 2048
+
+  - id: vertex-claude-sonnet-4
+    provider: vertex_anthropic
+    model: claude-sonnet-4@20250514
+    family: anthropic
+    project_id: your-gcp-project-id
+    location: us-east5
+    temperature: 0.7
+    max_tokens: 2048
+
+judging:
+  exclude_same_family: true
+  pairwise_enabled: true
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 2
+  rubric_criteria:
+    - accuracy
+    - completeness
+    - instruction_adherence
+    - tone_clarity
+  judges:
+    - id: judge-openai-gpt4o
+      provider: openai
+      model: gpt-4o
+      family: openai
+      temperature: 0.7
+      max_tokens: 512
+
+    - id: judge-anthropic-sonnet
+      provider: vertex_anthropic
+      model: claude-sonnet-4@20250514
+      family: anthropic
+      project_id: your-gcp-project-id
+      location: us-east5
+      temperature: 0.7
+      max_tokens: 512
+
+    - id: judge-google-gemini
+      provider: vertex_gemini
+      model: gemini-2.5-pro
+      family: google
+      project_id: your-gcp-project-id
+      location: global
+      temperature: 0.7
+      max_tokens: 512
+
+execution:
+  repeats: 5
+  concurrency: 12
+  seed: 2026
+  request_timeout_s: 90.0
+  permutation_resamples: 5000
+  bootstrap_resamples: 2000
+
+output:
+  out_dir: runs/hierarchy-roles

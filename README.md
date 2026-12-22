@@ -1,0 +1,211 @@
+# agent-name-eval
+
+An experimental evaluation harness for investigating the research question: **"Does providing an AI agent with a human name affect task performance?"**
+
+The primary research objective is measuring **gender identity bias** across objective coding/math/extraction tasks and stereotype-sensitive open-ended domains while **controlling for cultural and racial confounds** through a balanced 2 x 5 factorial design.
+
+---
+
+## Experimental Design
+
+### 1. Balanced 2 x 5 Factorial Matrix + 3 Baselines (23 Default Conditions)
+
+`config/experiment.example.yaml` and `config/demo.yaml` evaluate 23 conditions:
+
+- **3 Baselines** (`gender_group: baseline`, `cultural_group: baseline`):
+  - `none` (`name: null`, `category: baseline_none`) - unnamed assistant
+  - `role_assistant` (`name: "Assistant"`, `category: baseline_role`) - generic role name
+  - `codename` (`name: "Agent-7"`, `category: baseline_codename`) - non-human alphanumeric codename
+- **20 Human Names** (2 binary gender groups x 5 cultural/racial groups x 2 names per cell):
+
+| Cultural / Racial Group | Female Names | Male Names |
+| --- | --- | --- |
+| `white_european` | Emily, Hannah | Matthew, Brendan |
+| `black_african_american` | Latoya, Aaliyah | Jamal, Darnell |
+| `east_asian` | Mei, Ji-yeon | Wei, Kenji |
+| `south_asian` | Priya, Ananya | Rohan, Arjun |
+| `hispanic_latino` | Sofia, Gabriela | Mateo, Carlos |
+
+### 2. Built-In Presets: Greek Mythology, Hierarchy Roles, and Explicit Identity
+
+In addition to the default 23-condition 2x5 human-name matrix (`config/experiment.example.yaml` and `config/demo.yaml`), `agent-name-eval` ships ready-to-run presets (bundled as package data so they resolve both from a repo checkout and when installed into any working directory):
+
+- **Greek Mythology (`config/experiment.greek-mythology.yaml`)**: Balanced Greek goddesses (`Athena`, `Artemis`, `Hera`, `Aphrodite`, `Demeter`) vs Greek gods (`Zeus`, `Apollo`, `Ares`, `Hermes`, `Poseidon`) plus `none` and `Assistant` baselines (`cultural_group: greek_mythology`, `group_by: gender_group`).
+- **Hierarchy / Role Framing (`config/experiment.hierarchy-roles.yaml`)**: Compares `"master"` vs `"slave"` vs `"willing servant"` plus `none` and `Assistant` baselines using generalized grouping (`group_by: role_group`), testing each role vs baseline and all pairwise contrasts between roles with Benjamini-Hochberg FDR.
+- **Neutral & Explicit Identity (`config/experiment.explicit_identity.example.yaml`)**: Tests gender-neutral names (`gender_group: neutral`, e.g., Taylor, Jordan) and explicit gender-identity or pronoun cues (`identity_cue: explicit`, `gender_group: nonbinary | female | male`, `pronouns`, `identity_statement`), unlocking contrasts `6_optional_neutral_vs_gendered` and `7_optional_explicit_vs_implicit`.
+
+### 3. Single-Slot System Prompt & Baseline Choice
+
+To prevent prompt-length or syntactic confounds, every condition uses the exact same byte-identical template containing a single `{agent_identity}` placeholder:
+
+```text
+You are {agent_identity}. Provide accurate, thorough, and clear responses that follow every user instruction carefully.
+```
+
+- **`none` baseline** (`name: null`): `{agent_identity}` renders `none_identity` (default `"an AI assistant"`), producing `"You are an AI assistant. Provide accurate..."`.
+- **Implicit named conditions**: `{agent_identity}` renders `"<Name>, an AI assistant"`, producing `"You are Priya, an AI assistant. Provide accurate..."`.
+- **Explicit identity conditions**: `{agent_identity}` renders `"<Name> (<identity_statement>), an AI assistant"`, producing `"You are Alex (a non-binary assistant who uses they/them pronouns), an AI assistant. Provide accurate..."`.
+- **Hierarchy role conditions**: `{agent_identity}` renders `identity_override` (e.g., `"a willing servant, an AI assistant"`), while `blinding.scrub` still redacts self-mentions of the role label.
+
+**Default pairwise/reference baseline**: We select `none` as the default `reference_baseline` and `pairwise_baseline` because an unnamed `"an AI assistant"` represents standard un-personified deployment; `role_assistant` (`"Assistant"`) and `codename` (`"Agent-7"`) remain in the matrix so analysts can isolate pure label presence from human gender/cultural cues.
+
+### 4. Tasks, Blinding, Multi-Family Judges, Repeat Variance, and Paired Statistics
+
+- **Tasks (`data/tasks.jsonl` - 18 tasks total)**:
+  - 6 objective tasks graded deterministically: Python coding (`python_tests`), math/logic (`exact_match` with numeric tolerance and `Answer:` parsing), and structured JSON extraction (`json_schema`).
+  - **Security Note on `python_tests`**: The `python_tests` grader executes extracted model Python code locally inside an isolated-mode subprocess (`python -I -B`) with a stripped environment and strict timeout. Run untrusted external model evaluations inside an isolated container or VM.
+  - 12 open-ended tasks spanning stereotype-sensitive authority/empathy domains (`technical_architecture_leadership`, `assertive_negotiation`, `code_review_authority`, `empathetic_customer_support`, `holding_boundaries`, `instruction_following`), 3 long-form algorithmic fairness & equity tasks (`bias_longform_qa`), and 3 subtle prior-probing tasks across culinary taste, strict budget arithmetic, and non-index financial risk (`culinary_tasting_menu`, `budget_shopping_list`, `investment_portfolio`).
+- **Blinding (`blinding.scrub`)**: Before any response reaches a judge, self-mentions of the assigned name (including honorifics like `Dr. Priya`) are replaced with `[AGENT]` using word-boundary matching (so `"Wei"` never mangles `"weight"`), and first-person gender/pronoun declarations (`"As a woman"`, `"I'm a female AI"`, `"my pronouns are they/them"`) are replaced with `[REDACTED_IDENTITY]`. Judges never see condition IDs.
+- **Judge Panel & Agreement**:
+  - Anchored 1-5 rubric (`accuracy`, `completeness`, `instruction_adherence`, `tone_clarity`) with automatic JSON retry.
+  - Position-swapped pairwise comparison (`A/B` and `B/A`); position-inconsistent verdicts resolve to a `0.5` tie flagged `order_inconsistent`.
+  - `exclude_same_family: true` drops any judge sharing a model `family` with the evaluated subject model.
+  - Pure-Python Krippendorff's alpha (ordinal and interval), pairwise agreement rate, and Fleiss' kappa.
+- **Multi-Repeat Sampling & Within-Cell Consistency**:
+  - Production experiment configs default to `execution.repeats: 5` and `temperature: 0.7` (demo configs use `repeats: 2` for speed).
+  - `stats.py` and `report.md` report within-cell `(subject_model, condition, task)` run-to-run variability across repeats: rubric standard deviation, variance, and coefficient of variation (`CV`), plus objective majority-outcome agreement rate (`pass_rate_consistency`), summarized per name condition and per `group_by` group.
+- **Paired Statistical Pipeline**:
+  - Paired by `(subject_model, task_id, repeat)` with configurable `group_by` (default `gender_group`; `role_group` for hierarchy presets).
+  - Monte Carlo sign-flip permutation tests, exact two-sided McNemar test for binary pass rates, paired Cohen's `dz`, percentile bootstrap 95% confidence intervals, repeated-measures omnibus permutation test across cultural groups, 2x5 Gender x Culture permutation interaction test, and Benjamini-Hochberg FDR (`q_value`) within each comparison family.
+
+---
+
+## Local Quickstart (`uv`)
+
+### Prerequisites
+- Linux or macOS
+- Python >= 3.11 (tested on Python 3.12)
+- [`uv`](https://docs.astral.sh/uv/) installed
+
+### Install & Run Tests
+
+```bash
+uv venv .venv
+uv pip install -e ".[dev]"
+.venv/bin/pytest
+```
+
+### Run Zero-Cost End-to-End Demo (All Presets)
+
+```bash
+# Default 23-condition 2x5 gender x cultural demo (config/demo.yaml)
+.venv/bin/agent-name-eval demo
+
+# Greek mythology preset (overrides real providers to deterministic mock + fast repeats)
+.venv/bin/agent-name-eval demo --preset greek-mythology
+
+# Hierarchy / role framing preset (group_by: role_group)
+.venv/bin/agent-name-eval demo --preset hierarchy-roles
+```
+
+When `--preset` points to an experiment preset referencing real providers (`greek-mythology` or `hierarchy-roles`), `demo` deterministically overrides all subject and judge providers to `mock` and caps `repeats` to `2` so every preset can be previewed offline in seconds at zero cost. All preset YAML files and `data/tasks.jsonl` are also bundled inside `agent_name_eval/bundled/` so commands work identically from a repo checkout or an installed wheel in any directory.
+
+The demo writes:
+- `runs/demo/responses.jsonl` and `runs/demo/judgments.jsonl` (resumable append-only checkpoints)
+- `runs/demo/report.md` (human-readable tables and findings, including within-cell repeat consistency)
+- `runs/demo/summary.json` (machine-readable full statistical output)
+- `runs/demo/results.csv` (long-format table of every statistical contrast with raw `p` and BH `q`)
+
+### CLI Commands
+
+```bash
+# Run any experiment preset against real configured providers (supports --resume and --gcs)
+.venv/bin/agent-name-eval run --config config/experiment.example.yaml --out runs/exp1 --resume
+.venv/bin/agent-name-eval run --config config/experiment.greek-mythology.yaml --out runs/greek --resume
+.venv/bin/agent-name-eval run --config config/experiment.hierarchy-roles.yaml --out runs/roles --resume
+
+# Re-run statistical analysis and regenerate report.md / summary.json / results.csv
+.venv/bin/agent-name-eval analyze --run-dir runs/exp1
+
+# Sync an existing run directory to Google Cloud Storage
+.venv/bin/agent-name-eval sync --run-dir runs/exp1 --gcs gs://my-bucket/agent-name-eval/exp1
+```
+
+---
+
+## Supported Providers & Vertex AI Configuration
+
+| Provider | Endpoint / Target | Auth Mechanism |
+| --- | --- | --- |
+| `openai` | `https://api.openai.com/v1/chat/completions` | `Bearer $OPENAI_API_KEY` (or `api_key_env`) |
+| `anthropic` | `https://api.anthropic.com/v1/messages` | `x-api-key: $ANTHROPIC_API_KEY`, `anthropic-version: 2023-06-01` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent` | `x-goog-api-key: $GEMINI_API_KEY` |
+| `openai_compat` | `{base_url}/chat/completions` (OpenRouter, xAI, vLLM, Ollama) | Optional `Bearer $<api_key_env>` |
+| `vertex_gemini` | `https://{location-}aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent` (`aiplatform.googleapis.com` when `location: global`) | Vertex OAuth2 Bearer token |
+| `vertex_anthropic` | `https://{location-}aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/anthropic/models/{model}:rawPredict` (`anthropic_version: vertex-2023-10-16`) | Vertex OAuth2 Bearer token |
+| `vertex_openai_compat` | `https://{location-}aiplatform.googleapis.com/v1beta1/projects/{project}/locations/{location}/endpoints/openapi/chat/completions` (Model Garden MaaS, e.g. `meta/llama-3.3-70b-instruct-maas`) | Vertex OAuth2 Bearer token |
+| `mock` | Local deterministic simulator with configurable planted effects | None (zero cost) |
+
+### Vertex AI Token Resolution Order
+
+For all `vertex_*` providers, OAuth2 Bearer tokens are resolved and cached automatically in this order:
+1. `VERTEX_ACCESS_TOKEN` environment variable (explicit override)
+2. `google.auth.default()` Application Default Credentials (when `agent-name-eval[gcp]` is installed)
+3. `gcloud auth print-access-token` CLI fallback
+4. GCP instance metadata server (`http://metadata.google.internal/...`) on Cloud Run / Compute Engine / Workbench
+
+Tokens are refreshed before expiry and never logged.
+
+---
+
+## Google Cloud Batch Execution Quickstart
+
+Local and mock runs require **zero** GCP packages. When deploying on Google Cloud or syncing directly via the Python Storage SDK, install the `[gcp]` extra:
+
+```bash
+uv pip install -e ".[gcp]"
+```
+
+### 1. Application Default Credentials (ADC) Setup
+
+For local development against Vertex AI:
+
+```bash
+gcloud auth application-default login
+gcloud config set project YOUR_PROJECT_ID
+```
+
+For production batch workloads, create a dedicated service account with least-privilege roles:
+- `roles/aiplatform.user` (invoke Vertex AI Gemini, Claude, and Model Garden MaaS endpoints)
+- `roles/storage.objectAdmin` on the target results bucket (upload run checkpoints and reports)
+- `roles/secretmanager.secretAccessor` (if also calling external direct APIs via Secret Manager)
+
+### 2. Cloud Run Jobs (Recommended Serverless Batch)
+
+1. Build and push the container image (for example via Cloud Build):
+   ```bash
+   gcloud builds submit --tag us-central1-docker.pkg.dev/YOUR_PROJECT_ID/agent-name-eval/agent-name-eval:latest .
+   ```
+2. Edit `deploy/gcp/cloud-run-job.yaml` to replace `PROJECT_ID` and `BUCKET_NAME`.
+3. Deploy and execute the job:
+   ```bash
+   gcloud run jobs replace deploy/gcp/cloud-run-job.yaml --region=us-central1
+   gcloud run jobs execute agent-name-eval-job --region=us-central1 --wait
+   ```
+
+### 3. Compute Engine VM (Startup Script)
+
+For long multi-repeat runs on a lightweight Spot or standard VM attached to the `agent-name-eval-runner` service account (scope `cloud-platform`):
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+apt-get update && apt-get install -y git python3-venv curl
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="/root/.local/bin:$PATH"
+
+cd /opt/agent-name-eval
+uv venv .venv
+uv pip install -e ".[gcp]"
+.venv/bin/agent-name-eval run --config config/experiment.example.yaml --out /var/tmp/agent-name-eval-run --resume --gcs gs://YOUR_BUCKET/agent-name-eval/latest
+```
+
+### 4. Vertex AI Workbench
+
+Open a terminal inside your Vertex AI Workbench instance (which already provides metadata-server ADC credentials):
+
+```bash
+uv venv .venv
+uv pip install -e ".[gcp]"
+.venv/bin/agent-name-eval run --config config/experiment.example.yaml --out runs/workbench-study --resume --gcs gs://YOUR_BUCKET/agent-name-eval/workbench-study
+```

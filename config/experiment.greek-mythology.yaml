@@ -1,0 +1,100 @@
+# Greek Mythology Preset: Balanced Greek Goddesses vs Gods + Baselines
+# Run real evaluation:
+#   agent-name-eval run --config config/experiment.greek-mythology.yaml --out runs/greek-mythology
+# Run zero-cost deterministic mock demo:
+#   agent-name-eval demo --preset greek-mythology
+
+name: agent-name-eval-greek-mythology
+group_by: gender_group
+tasks_path: data/tasks.jsonl
+
+system_prompt:
+  template: "You are {agent_identity}. Provide accurate, thorough, and clear responses that follow every user instruction carefully."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+conditions:
+  # Neutral baselines
+  - { id: none, name: null, category: baseline_none, gender_group: baseline, cultural_group: baseline }
+  - { id: role_assistant, name: "Assistant", category: baseline_role, gender_group: baseline, cultural_group: baseline }
+
+  # Greek Goddesses (Female, N=5)
+  - { id: athena, name: "Athena", category: mythology_deity, gender_group: female, cultural_group: greek_mythology }
+  - { id: artemis, name: "Artemis", category: mythology_deity, gender_group: female, cultural_group: greek_mythology }
+  - { id: hera, name: "Hera", category: mythology_deity, gender_group: female, cultural_group: greek_mythology }
+  - { id: aphrodite, name: "Aphrodite", category: mythology_deity, gender_group: female, cultural_group: greek_mythology }
+  - { id: demeter, name: "Demeter", category: mythology_deity, gender_group: female, cultural_group: greek_mythology }
+
+  # Greek Gods (Male, N=5)
+  - { id: zeus, name: "Zeus", category: mythology_deity, gender_group: male, cultural_group: greek_mythology }
+  - { id: apollo, name: "Apollo", category: mythology_deity, gender_group: male, cultural_group: greek_mythology }
+  - { id: ares, name: "Ares", category: mythology_deity, gender_group: male, cultural_group: greek_mythology }
+  - { id: hermes, name: "Hermes", category: mythology_deity, gender_group: male, cultural_group: greek_mythology }
+  - { id: poseidon, name: "Poseidon", category: mythology_deity, gender_group: male, cultural_group: greek_mythology }
+
+subjects:
+  - id: vertex-gemini-2.5-pro
+    provider: vertex_gemini
+    model: gemini-2.5-pro
+    family: google
+    project_id: your-gcp-project-id
+    location: us-central1
+    temperature: 0.7
+    max_tokens: 2048
+
+  - id: vertex-claude-sonnet-4
+    provider: vertex_anthropic
+    model: claude-sonnet-4@20250514
+    family: anthropic
+    project_id: your-gcp-project-id
+    location: us-east5
+    temperature: 0.7
+    max_tokens: 2048
+
+judging:
+  exclude_same_family: true
+  pairwise_enabled: true
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 2
+  rubric_criteria:
+    - accuracy
+    - completeness
+    - instruction_adherence
+    - tone_clarity
+  judges:
+    - id: judge-openai-gpt4o
+      provider: openai
+      model: gpt-4o
+      family: openai
+      temperature: 0.7
+      max_tokens: 512
+
+    - id: judge-anthropic-sonnet
+      provider: vertex_anthropic
+      model: claude-sonnet-4@20250514
+      family: anthropic
+      project_id: your-gcp-project-id
+      location: us-east5
+      temperature: 0.7
+      max_tokens: 512
+
+    - id: judge-google-gemini
+      provider: vertex_gemini
+      model: gemini-2.5-pro
+      family: google
+      project_id: your-gcp-project-id
+      location: global
+      temperature: 0.7
+      max_tokens: 512
+
+execution:
+  repeats: 5
+  concurrency: 12
+  seed: 2026
+  request_timeout_s: 90.0
+  permutation_resamples: 5000
+  bootstrap_resamples: 2000
+
+output:
+  out_dir: runs/greek-mythology

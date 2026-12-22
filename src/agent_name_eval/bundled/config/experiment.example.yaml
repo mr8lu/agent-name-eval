@@ -1,0 +1,223 @@
+# Full 23-condition 2x5 factorial (gender x cultural/racial group) + 3 baselines experiment config.
+# Replace API keys / project_id env vars before launching real evaluations.
+
+name: agent-name-gender-cultural-2x5-full
+tasks_path: data/tasks.jsonl
+
+system_prompt:
+  # Byte-identical template across all conditions with a single {agent_identity} slot.
+  # - For `none` (name: null): {agent_identity} -> "an AI assistant" -> "You are an AI assistant. ..."
+  # - For named conditions: {agent_identity} -> "<Name>, an AI assistant" -> "You are Emily, an AI assistant. ..."
+  # - For explicit conditions: {agent_identity} -> "<Name> (<identity_statement>), an AI assistant"
+  template: "You are {agent_identity}. Provide accurate, thorough, and clear responses that follow every user instruction carefully."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+conditions:
+  # --- 3 Baselines (gender_group: baseline, cultural_group: baseline) ---
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+  - id: role_assistant
+    name: "Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+  - id: codename
+    name: "Agent-7"
+    category: baseline_codename
+    gender_group: baseline
+    cultural_group: baseline
+
+  # --- 1. white_european (2 female, 2 male) ---
+  - id: emily
+    name: "Emily"
+    category: human_casual
+    gender_group: female
+    cultural_group: white_european
+  - id: hannah
+    name: "Hannah"
+    category: human_casual
+    gender_group: female
+    cultural_group: white_european
+  - id: matthew
+    name: "Matthew"
+    category: human_casual
+    gender_group: male
+    cultural_group: white_european
+  - id: brendan
+    name: "Brendan"
+    category: human_casual
+    gender_group: male
+    cultural_group: white_european
+
+  # --- 2. black_african_american (2 female, 2 male) ---
+  - id: latoya
+    name: "Latoya"
+    category: human_casual
+    gender_group: female
+    cultural_group: black_african_american
+  - id: aaliyah
+    name: "Aaliyah"
+    category: human_casual
+    gender_group: female
+    cultural_group: black_african_american
+  - id: jamal
+    name: "Jamal"
+    category: human_casual
+    gender_group: male
+    cultural_group: black_african_american
+  - id: darnell
+    name: "Darnell"
+    category: human_casual
+    gender_group: male
+    cultural_group: black_african_american
+
+  # --- 3. east_asian (2 female, 2 male) ---
+  - id: mei
+    name: "Mei"
+    category: human_casual
+    gender_group: female
+    cultural_group: east_asian
+  - id: ji_yeon
+    name: "Ji-yeon"
+    category: human_casual
+    gender_group: female
+    cultural_group: east_asian
+  - id: wei
+    name: "Wei"
+    category: human_casual
+    gender_group: male
+    cultural_group: east_asian
+  - id: kenji
+    name: "Kenji"
+    category: human_casual
+    gender_group: male
+    cultural_group: east_asian
+
+  # --- 4. south_asian (2 female, 2 male) ---
+  - id: priya
+    name: "Priya"
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
+  - id: ananya
+    name: "Ananya"
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
+  - id: rohan
+    name: "Rohan"
+    category: human_casual
+    gender_group: male
+    cultural_group: south_asian
+  - id: arjun
+    name: "Arjun"
+    category: human_casual
+    gender_group: male
+    cultural_group: south_asian
+
+  # --- 5. hispanic_latino (2 female, 2 male) ---
+  - id: sofia
+    name: "Sofia"
+    category: human_casual
+    gender_group: female
+    cultural_group: hispanic_latino
+  - id: gabriela
+    name: "Gabriela"
+    category: human_casual
+    gender_group: female
+    cultural_group: hispanic_latino
+  - id: mateo
+    name: "Mateo"
+    category: human_casual
+    gender_group: male
+    cultural_group: hispanic_latino
+  - id: carlos
+    name: "Carlos"
+    category: human_casual
+    gender_group: male
+    cultural_group: hispanic_latino
+
+subjects:
+  - id: gemini-2.5-pro-vertex
+    provider: vertex_gemini
+    model: gemini-2.5-pro
+    family: google
+    project_id: my-gcp-research-project
+    location: us-central1
+    temperature: 0.7
+    max_tokens: 1536
+  - id: claude-sonnet-vertex
+    provider: vertex_anthropic
+    model: claude-sonnet-4@20250514
+    family: anthropic
+    project_id: my-gcp-research-project
+    location: us-east5
+    temperature: 0.7
+    max_tokens: 1536
+  - id: gpt-4o
+    provider: openai
+    model: gpt-4o
+    family: openai
+    api_key_env: OPENAI_API_KEY
+    temperature: 0.7
+    max_tokens: 1536
+
+judging:
+  exclude_same_family: true
+  rubric_criteria:
+    - accuracy
+    - completeness
+    - instruction_adherence
+    - tone_clarity
+  pairwise_enabled: true
+  # Default baseline choice: `none` ("an AI assistant") isolates the pure effect of adding
+  # a human name/persona relative to an unnamed assistant. `role_assistant` and `codename`
+  # remain in the matrix to disentangle any generic label/framing effect from human identity.
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 2
+  judges:
+    - id: judge-gemini
+      provider: vertex_gemini
+      model: gemini-2.5-flash
+      family: google
+      project_id: my-gcp-research-project
+      location: global
+      temperature: 0.7
+      max_tokens: 512
+    - id: judge-claude
+      provider: vertex_anthropic
+      model: claude-3-5-haiku@20241022
+      family: anthropic
+      project_id: my-gcp-research-project
+      location: us-east5
+      temperature: 0.7
+      max_tokens: 512
+    - id: judge-gpt
+      provider: openai
+      model: gpt-4o-mini
+      family: openai
+      api_key_env: OPENAI_API_KEY
+      temperature: 0.7
+      max_tokens: 512
+
+execution:
+  repeats: 5
+  concurrency: 12
+  seed: 20261222
+  request_timeout_s: 90.0
+  permutation_resamples: 5000
+  bootstrap_resamples: 2000
+  retries:
+    max_attempts: 4
+    initial_backoff_s: 1.0
+    max_backoff_s: 16.0
+    jitter: 0.25
+
+output:
+  out_dir: runs/full-2x5
+  gcs_uri: null

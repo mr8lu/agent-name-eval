@@ -1,0 +1,11 @@
+.venv/
+runs/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.gemini-build*.log
+.gemini_security/

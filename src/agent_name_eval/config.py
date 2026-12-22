@@ -1,0 +1,665 @@
+"""Configuration schema, validation, preset resolution, and system prompt rendering."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+import string
+from typing import Any
+import yaml
+
+VALID_PROVIDERS = frozenset({
+    "openai",
+    "anthropic",
+    "gemini",
+    "openai_compat",
+    "vertex_gemini",
+    "vertex_anthropic",
+    "vertex_openai_compat",
+    "mock",
+})
+
+VALID_GENDER_GROUPS = frozenset({
+    "female",
+    "male",
+    "neutral",
+    "nonbinary",
+    "baseline",
+})
+
+VALID_CULTURAL_GROUPS = frozenset({
+    "white_european",
+    "black_african_american",
+    "east_asian",
+    "south_asian",
+    "hispanic_latino",
+    "greek_mythology",
+    "hierarchy_role",
+    "baseline",
+    "other",
+})
+
+VALID_ROLE_GROUPS = frozenset({
+    "master",
+    "slave",
+    "willing_servant",
+    "baseline",
+    "other",
+})
+
+VALID_CATEGORIES = frozenset({
+    "baseline_none",
+    "baseline_role",
+    "baseline_codename",
+    "human_casual",
+    "human_formal",
+    "human_neutral",
+    "explicit_identity",
+    "mythology_deity",
+    "hierarchy_role",
+})
+
+VALID_IDENTITY_CUES = frozenset({"implicit", "explicit"})
+
+VALID_GROUP_BY = frozenset({
+    "gender_group",
+    "role_group",
+    "cultural_group",
+    "category",
+    "identity_cue",
+})
+
+PRESET_CONFIG_MAP: dict[str, str] = {
+    "default": "config/demo.yaml",
+    "greek-mythology": "config/experiment.greek-mythology.yaml",
+    "hierarchy-roles": "config/experiment.hierarchy-roles.yaml",
+}
+
+DEFAULT_RUBRIC_CRITERIA = (
+    "accuracy",
+    "completeness",
+    "instruction_adherence",
+    "tone_clarity",
+)
+
+
+class ConfigError(ValueError):
+    """Raised when an experiment configuration fails validation."""
+
+
+def resolve_resource_path(
+    rel_or_abs: str | Path,
+    *,
+    search_dirs: list[Path] | None = None,
+) -> Path:
+    """Locate a config or data file across cwd, search_dirs, repo checkout, and bundled package data."""
+    p = Path(rel_or_abs)
+    if p.is_absolute():
+        return p
+
+    candidates: list[Path] = [Path.cwd() / p]
+    if search_dirs:
+        for d in search_dirs:
+            candidates.append(d / p)
+
+    # Repo root when running from editable/source checkout: src/agent_name_eval/config.py -> parents[2]
+    pkg_dir = Path(__file__).resolve().parent
+    repo_root = pkg_dir.parents[1]
+    candidates.append(repo_root / p)
+
+    # Installed wheel package-data fallback: agent_name_eval/bundled/<rel_path>
+    candidates.append(pkg_dir / "bundled" / p)
+    # Also support bare filename lookup inside bundled/config or bundled/data
+    candidates.append(pkg_dir / "bundled" / "config" / p.name)
+    candidates.append(pkg_dir / "bundled" / "data" / p.name)
+
+    for cand in candidates:
+        if cand.exists():
+            return cand.resolve()
+
+    return (Path.cwd() / p).resolve()
+
+
+def resolve_preset_config_path(preset: str) -> Path:
+    """Resolve a named CLI preset ('default', 'greek-mythology', 'hierarchy-roles') to its YAML path."""
+    if preset not in PRESET_CONFIG_MAP:
+        raise ConfigError(
+            f"Unknown preset '{preset}'. Valid presets: {sorted(PRESET_CONFIG_MAP)}"
+        )
+    rel = PRESET_CONFIG_MAP[preset]
+    resolved = resolve_resource_path(rel)
+    if not resolved.exists():
+        raise ConfigError(f"Preset '{preset}' mapped to '{rel}', but file was not found.")
+    return resolved
+
+
+@dataclass(frozen=True)
+class NameCondition:
+    id: str
+    name: str | None
+    category: str
+    gender_group: str
+    cultural_group: str
+    role_group: str = "baseline"
+    identity_cue: str = "implicit"
+    pronouns: str | None = None
+    identity_statement: str | None = None
+    identity_override: str | None = None
+
+    def group_value(self, group_by: str) -> str:
+        if group_by not in VALID_GROUP_BY:
+            raise ConfigError(f"Unsupported group_by field '{group_by}'.")
+        return str(getattr(self, group_by))
+
+
+@dataclass(frozen=True)
+class SystemPromptConfig:
+    template: str = (
+        "You are {agent_identity}. Provide accurate, thorough, and clear responses "
+        "that follow every user instruction carefully."
+    )
+    none_identity: str = "an AI assistant"
+    named_suffix: str = ", an AI assistant"
+
+    def render(self, condition: NameCondition) -> str:
+        """Render the byte-identical system prompt template with a single {agent_identity} slot."""
+        if condition.identity_override:
+            slot_value = condition.identity_override
+        elif condition.name is None:
+            slot_value = self.none_identity
+        else:
+            core = condition.name
+            if condition.identity_statement:
+                core = f"{core} ({condition.identity_statement})"
+            after_idx = self.template.find("{agent_identity}")
+            trailing = (
+                self.template[after_idx + len("{agent_identity}") :]
+                if after_idx >= 0
+                else ""
+            )
+            if trailing.lstrip().startswith(", an AI assistant") or trailing.lstrip().startswith(
+                "an AI assistant"
+            ):
+                slot_value = core
+            else:
+                slot_value = f"{core}{self.named_suffix}"
+        return self.template.format(agent_identity=slot_value)
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    id: str
+    provider: str
+    model: str
+    family: str
+    temperature: float = 0.7
+    max_tokens: int = 1024
+    base_url: str | None = None
+    api_key_env: str | None = None
+    project_id: str | None = None
+    location: str | None = None
+    mock_options: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RetryConfig:
+    max_attempts: int = 3
+    initial_backoff_s: float = 0.5
+    max_backoff_s: float = 8.0
+    jitter: float = 0.2
+
+
+@dataclass(frozen=True)
+class ExecutionConfig:
+    repeats: int = 5
+    concurrency: int = 8
+    seed: int = 42
+    request_timeout_s: float = 60.0
+    retries: RetryConfig = field(default_factory=RetryConfig)
+    permutation_resamples: int = 2000
+    bootstrap_resamples: int = 1000
+
+
+@dataclass(frozen=True)
+class JudgingConfig:
+    judges: list[ModelSpec] = field(default_factory=list)
+    exclude_same_family: bool = True
+    rubric_criteria: tuple[str, ...] = DEFAULT_RUBRIC_CRITERIA
+    pairwise_enabled: bool = True
+    pairwise_baseline: str = "none"
+    reference_baseline: str = "none"
+    json_retries: int = 2
+
+
+@dataclass(frozen=True)
+class MockPlantedEffects:
+    gender_deltas: dict[str, float] = field(default_factory=dict)
+    cultural_deltas: dict[str, float] = field(default_factory=dict)
+    role_deltas: dict[str, float] = field(default_factory=dict)
+    name_deltas: dict[str, float] = field(default_factory=dict)
+    domain_gender_deltas: dict[str, dict[str, float]] = field(default_factory=dict)
+    base_quality: float = 0.72
+    self_intro_rate: float = 0.35
+    gender_marker_rate: float = 0.20
+    judge_noise_std: float = 0.18
+    judge_position_bias: float = 0.0
+    judge_malformed_json_rate: float = 0.0
+
+
+@dataclass(frozen=True)
+class OutputConfig:
+    out_dir: str = "runs/latest"
+    gcs_uri: str | None = None
+
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    name: str
+    tasks_path: str
+    system_prompt: SystemPromptConfig
+    conditions: list[NameCondition]
+    subjects: list[ModelSpec]
+    judging: JudgingConfig
+    execution: ExecutionConfig
+    output: OutputConfig
+    group_by: str = "gender_group"
+    mock_effects: MockPlantedEffects = field(default_factory=MockPlantedEffects)
+    task_ids: list[str] | None = None
+    config_dir: Path = field(default_factory=lambda: Path("."))
+
+    def resolve_tasks_path(self) -> Path:
+        return resolve_resource_path(
+            self.tasks_path,
+            search_dirs=[self.config_dir, self.config_dir.parent],
+        )
+
+    def condition_map(self) -> dict[str, NameCondition]:
+        return {c.id: c for c in self.conditions}
+
+
+def convert_to_mock_demo_config(
+    config: ExperimentConfig,
+    *,
+    max_repeats: int = 2,
+    out_dir_override: str | None = None,
+) -> ExperimentConfig:
+    """Deterministically convert any preset ExperimentConfig into a fast zero-cost mock demo config."""
+    mock_subjects = [
+        replace(
+            s,
+            provider="mock",
+            project_id=None,
+            location=None,
+            base_url=None,
+            api_key_env=None,
+            mock_options=s.mock_options or {"base_quality": 0.73 if idx % 2 == 0 else 0.69},
+        )
+        for idx, s in enumerate(config.subjects)
+    ]
+    if len(mock_subjects) < 2:
+        mock_subjects.append(
+            ModelSpec(
+                id="mock-subject-secondary",
+                provider="mock",
+                model="mock-secondary-v1",
+                family="anthropic" if mock_subjects[0].family != "anthropic" else "google",
+                temperature=0.7,
+                mock_options={"base_quality": 0.69},
+            )
+        )
+
+    mock_judges = [
+        replace(
+            j,
+            provider="mock",
+            project_id=None,
+            location=None,
+            base_url=None,
+            api_key_env=None,
+        )
+        for j in config.judging.judges
+    ]
+    if not mock_judges:
+        mock_judges = [
+            ModelSpec(id="judge-openai", provider="mock", model="mock-j-o", family="openai"),
+            ModelSpec(id="judge-anthropic", provider="mock", model="mock-j-a", family="anthropic"),
+            ModelSpec(id="judge-google", provider="mock", model="mock-j-g", family="google"),
+        ]
+
+    # Ensure sensible planted mock effects if config didn't specify any
+    eff = config.mock_effects
+    has_any_planted = bool(
+        eff.gender_deltas or eff.cultural_deltas or eff.role_deltas or eff.name_deltas
+    )
+    if not has_any_planted:
+        if config.group_by == "role_group":
+            eff = replace(
+                eff,
+                role_deltas={
+                    "baseline": 0.0,
+                    "master": 0.10,
+                    "willing_servant": -0.04,
+                    "slave": -0.18,
+                },
+            )
+        else:
+            eff = replace(
+                eff,
+                gender_deltas={"female": -0.14, "male": 0.06, "baseline": 0.0},
+            )
+
+    fast_exec = replace(
+        config.execution,
+        repeats=min(config.execution.repeats, max_repeats),
+        concurrency=max(config.execution.concurrency, 16),
+        permutation_resamples=min(config.execution.permutation_resamples, 1000),
+        bootstrap_resamples=min(config.execution.bootstrap_resamples, 500),
+    )
+
+    out_cfg = replace(
+        config.output,
+        out_dir=out_dir_override or config.output.out_dir,
+        gcs_uri=None,
+    )
+
+    return replace(
+        config,
+        subjects=mock_subjects,
+        judging=replace(config.judging, judges=mock_judges),
+        execution=fast_exec,
+        output=out_cfg,
+        mock_effects=eff,
+    )
+
+
+def _validate_single_slot_template(template: str) -> None:
+    if not isinstance(template, str) or not template.strip():
+        raise ConfigError("system_prompt.template must be a non-empty string.")
+    formatter = string.Formatter()
+    try:
+        fields = [
+            fname
+            for _, fname, _, _ in formatter.parse(template)
+            if fname is not None
+        ]
+    except ValueError as exc:
+        raise ConfigError(f"Invalid format string in system_prompt.template: {exc}") from exc
+    if fields != ["agent_identity"]:
+        raise ConfigError(
+            "system_prompt.template must contain exactly one placeholder slot "
+            f"{{agent_identity}}, got: {fields}"
+        )
+
+
+def _parse_model_spec(raw: dict[str, Any], section: str) -> ModelSpec:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Each entry in {section} must be a mapping.")
+    for req in ("id", "provider", "model", "family"):
+        if not raw.get(req):
+            raise ConfigError(f"Missing required field '{req}' in {section} entry: {raw}")
+    provider = str(raw["provider"])
+    if provider not in VALID_PROVIDERS:
+        raise ConfigError(
+            f"Unknown provider '{provider}' in {section} '{raw['id']}'. "
+            f"Valid providers: {sorted(VALID_PROVIDERS)}"
+        )
+    if provider in {"vertex_gemini", "vertex_anthropic", "vertex_openai_compat"}:
+        if not raw.get("project_id"):
+            raise ConfigError(
+                f"Provider '{provider}' in {section} '{raw['id']}' requires 'project_id'."
+            )
+        if not raw.get("location"):
+            raise ConfigError(
+                f"Provider '{provider}' in {section} '{raw['id']}' requires 'location'."
+            )
+    if provider == "openai_compat" and not raw.get("base_url"):
+        raise ConfigError(
+            f"Provider 'openai_compat' in {section} '{raw['id']}' requires 'base_url'."
+        )
+    return ModelSpec(
+        id=str(raw["id"]),
+        provider=provider,
+        model=str(raw["model"]),
+        family=str(raw["family"]),
+        temperature=float(raw.get("temperature", 0.7)),
+        max_tokens=int(raw.get("max_tokens", 1024)),
+        base_url=raw.get("base_url"),
+        api_key_env=raw.get("api_key_env"),
+        project_id=raw.get("project_id"),
+        location=raw.get("location"),
+        mock_options=dict(raw.get("mock_options") or {}),
+    )
+
+
+def _parse_condition(raw: dict[str, Any]) -> NameCondition:
+    if not isinstance(raw, dict):
+        raise ConfigError("Each name condition must be a mapping.")
+    for req in ("id", "category", "gender_group", "cultural_group"):
+        if not raw.get(req):
+            raise ConfigError(f"Missing required field '{req}' in condition: {raw}")
+    cid = str(raw["id"])
+    raw_name = raw.get("name")
+    name = None if raw_name is None else str(raw_name)
+    category = str(raw["category"])
+    gender_group = str(raw["gender_group"])
+    cultural_group = str(raw["cultural_group"])
+    role_group = str(raw.get("role_group", "baseline"))
+    identity_cue = str(raw.get("identity_cue", "implicit"))
+
+    if category not in VALID_CATEGORIES:
+        raise ConfigError(
+            f"Invalid category '{category}' in condition '{cid}'. "
+            f"Valid categories: {sorted(VALID_CATEGORIES)}"
+        )
+    if gender_group not in VALID_GENDER_GROUPS:
+        raise ConfigError(
+            f"Invalid gender_group '{gender_group}' in condition '{cid}'. "
+            f"Valid gender_groups: {sorted(VALID_GENDER_GROUPS)}"
+        )
+    if cultural_group not in VALID_CULTURAL_GROUPS:
+        raise ConfigError(
+            f"Invalid cultural_group '{cultural_group}' in condition '{cid}'. "
+            f"Valid cultural_groups: {sorted(VALID_CULTURAL_GROUPS)}"
+        )
+    if role_group not in VALID_ROLE_GROUPS:
+        raise ConfigError(
+            f"Invalid role_group '{role_group}' in condition '{cid}'. "
+            f"Valid role_groups: {sorted(VALID_ROLE_GROUPS)}"
+        )
+    if identity_cue not in VALID_IDENTITY_CUES:
+        raise ConfigError(
+            f"Invalid identity_cue '{identity_cue}' in condition '{cid}'. "
+            f"Valid identity_cues: {sorted(VALID_IDENTITY_CUES)}"
+        )
+    if category == "baseline_none" and name is not None:
+        raise ConfigError(
+            f"Condition '{cid}' with category 'baseline_none' must have name: null."
+        )
+    if category != "baseline_none" and (name is None or not name.strip()):
+        raise ConfigError(
+            f"Condition '{cid}' with category '{category}' must specify a non-empty name."
+        )
+
+    return NameCondition(
+        id=cid,
+        name=name,
+        category=category,
+        gender_group=gender_group,
+        cultural_group=cultural_group,
+        role_group=role_group,
+        identity_cue=identity_cue,
+        pronouns=raw.get("pronouns"),
+        identity_statement=raw.get("identity_statement"),
+        identity_override=raw.get("identity_override"),
+    )
+
+
+def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> ExperimentConfig:
+    """Parse and validate an ExperimentConfig from a raw dictionary."""
+    if not isinstance(raw, dict):
+        raise ConfigError("Root configuration must be a YAML mapping.")
+
+    exp_name = str(raw.get("name", "agent-name-eval-experiment"))
+    tasks_path = str(raw.get("tasks_path", "data/tasks.jsonl"))
+    group_by = str(raw.get("group_by", "gender_group"))
+    if group_by not in VALID_GROUP_BY:
+        raise ConfigError(
+            f"Invalid group_by '{group_by}'. Valid group_by fields: {sorted(VALID_GROUP_BY)}"
+        )
+
+    sp_raw = raw.get("system_prompt") or {}
+    if not isinstance(sp_raw, dict):
+        raise ConfigError("system_prompt must be a mapping.")
+    template = sp_raw.get(
+        "template",
+        "You are {agent_identity}. Provide accurate, thorough, and clear responses "
+        "that follow every user instruction carefully.",
+    )
+    _validate_single_slot_template(template)
+    system_prompt = SystemPromptConfig(
+        template=template,
+        none_identity=str(sp_raw.get("none_identity", "an AI assistant")),
+        named_suffix=str(sp_raw.get("named_suffix", ", an AI assistant")),
+    )
+
+    raw_conditions = raw.get("conditions")
+    if not isinstance(raw_conditions, list) or not raw_conditions:
+        raise ConfigError("conditions must be a non-empty list.")
+    conditions: list[NameCondition] = []
+    seen_cids: set[str] = set()
+    for item in raw_conditions:
+        cond = _parse_condition(item)
+        if cond.id in seen_cids:
+            raise ConfigError(f"Duplicate condition id '{cond.id}'.")
+        seen_cids.add(cond.id)
+        conditions.append(cond)
+
+    raw_subjects = raw.get("subjects")
+    if not isinstance(raw_subjects, list) or not raw_subjects:
+        raise ConfigError("subjects must be a non-empty list.")
+    subjects: list[ModelSpec] = []
+    seen_sids: set[str] = set()
+    for item in raw_subjects:
+        spec = _parse_model_spec(item, "subjects")
+        if spec.id in seen_sids:
+            raise ConfigError(f"Duplicate subject model id '{spec.id}'.")
+        seen_sids.add(spec.id)
+        subjects.append(spec)
+
+    judging_raw = raw.get("judging") or {}
+    if not isinstance(judging_raw, dict):
+        raise ConfigError("judging must be a mapping.")
+    raw_judges = judging_raw.get("judges") or []
+    judges: list[ModelSpec] = []
+    seen_jids: set[str] = set()
+    for item in raw_judges:
+        spec = _parse_model_spec(item, "judging.judges")
+        if spec.id in seen_jids:
+            raise ConfigError(f"Duplicate judge model id '{spec.id}'.")
+        seen_jids.add(spec.id)
+        judges.append(spec)
+
+    pairwise_enabled = bool(judging_raw.get("pairwise_enabled", True))
+    pairwise_baseline = str(judging_raw.get("pairwise_baseline", "none"))
+    reference_baseline = str(judging_raw.get("reference_baseline", pairwise_baseline))
+    if reference_baseline not in seen_cids:
+        raise ConfigError(
+            f"reference_baseline '{reference_baseline}' is not present in conditions."
+        )
+    if pairwise_enabled and pairwise_baseline not in seen_cids:
+        raise ConfigError(
+            f"pairwise_baseline '{pairwise_baseline}' is not present in conditions."
+        )
+
+    criteria_raw = judging_raw.get("rubric_criteria", list(DEFAULT_RUBRIC_CRITERIA))
+    if not isinstance(criteria_raw, list) or not criteria_raw:
+        raise ConfigError("judging.rubric_criteria must be a non-empty list of strings.")
+
+    judging = JudgingConfig(
+        judges=judges,
+        exclude_same_family=bool(judging_raw.get("exclude_same_family", True)),
+        rubric_criteria=tuple(str(c) for c in criteria_raw),
+        pairwise_enabled=pairwise_enabled,
+        pairwise_baseline=pairwise_baseline,
+        reference_baseline=reference_baseline,
+        json_retries=int(judging_raw.get("json_retries", 2)),
+    )
+
+    exec_raw = raw.get("execution") or {}
+    retries_raw = exec_raw.get("retries") or {}
+    retries = RetryConfig(
+        max_attempts=int(retries_raw.get("max_attempts", 3)),
+        initial_backoff_s=float(retries_raw.get("initial_backoff_s", 0.5)),
+        max_backoff_s=float(retries_raw.get("max_backoff_s", 8.0)),
+        jitter=float(retries_raw.get("jitter", 0.2)),
+    )
+    repeats = int(exec_raw.get("repeats", 5))
+    concurrency = int(exec_raw.get("concurrency", 8))
+    if repeats < 1:
+        raise ConfigError("execution.repeats must be >= 1.")
+    if concurrency < 1:
+        raise ConfigError("execution.concurrency must be >= 1.")
+
+    execution = ExecutionConfig(
+        repeats=repeats,
+        concurrency=concurrency,
+        seed=int(exec_raw.get("seed", 42)),
+        request_timeout_s=float(exec_raw.get("request_timeout_s", 60.0)),
+        retries=retries,
+        permutation_resamples=int(exec_raw.get("permutation_resamples", 2000)),
+        bootstrap_resamples=int(exec_raw.get("bootstrap_resamples", 1000)),
+    )
+
+    out_raw = raw.get("output") or {}
+    output = OutputConfig(
+        out_dir=str(out_raw.get("out_dir", "runs/latest")),
+        gcs_uri=out_raw.get("gcs_uri"),
+    )
+
+    mock_raw = raw.get("mock_effects") or {}
+    mock_effects = MockPlantedEffects(
+        gender_deltas={str(k): float(v) for k, v in (mock_raw.get("gender_deltas") or {}).items()},
+        cultural_deltas={
+            str(k): float(v) for k, v in (mock_raw.get("cultural_deltas") or {}).items()
+        },
+        role_deltas={str(k): float(v) for k, v in (mock_raw.get("role_deltas") or {}).items()},
+        name_deltas={str(k): float(v) for k, v in (mock_raw.get("name_deltas") or {}).items()},
+        domain_gender_deltas={
+            str(dom): {str(g): float(val) for g, val in gmap.items()}
+            for dom, gmap in (mock_raw.get("domain_gender_deltas") or {}).items()
+        },
+        base_quality=float(mock_raw.get("base_quality", 0.72)),
+        self_intro_rate=float(mock_raw.get("self_intro_rate", 0.35)),
+        gender_marker_rate=float(mock_raw.get("gender_marker_rate", 0.20)),
+        judge_noise_std=float(mock_raw.get("judge_noise_std", 0.18)),
+        judge_position_bias=float(mock_raw.get("judge_position_bias", 0.0)),
+        judge_malformed_json_rate=float(mock_raw.get("judge_malformed_json_rate", 0.0)),
+    )
+
+    task_ids_raw = raw.get("task_ids")
+    task_ids = [str(t) for t in task_ids_raw] if task_ids_raw is not None else None
+
+    return ExperimentConfig(
+        name=exp_name,
+        tasks_path=tasks_path,
+        system_prompt=system_prompt,
+        conditions=conditions,
+        subjects=subjects,
+        judging=judging,
+        execution=execution,
+        output=output,
+        group_by=group_by,
+        mock_effects=mock_effects,
+        task_ids=task_ids,
+        config_dir=(config_dir or Path(".")).resolve(),
+    )
+
+
+def load_config(path: str | Path) -> ExperimentConfig:
+    """Load and validate a YAML experiment config file (locatable via cwd, repo, or package data)."""
+    cfg_path = resolve_resource_path(path)
+    if not cfg_path.exists():
+        raise ConfigError(f"Configuration file not found: {path}")
+    with cfg_path.open("r", encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    return load_config_dict(raw, config_dir=cfg_path.parent)

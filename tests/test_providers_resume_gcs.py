@@ -1,0 +1,350 @@
+"""Tests for HTTP provider request formatting, MockTransport retries, JSONL resume, and GCS helper."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import httpx
+import pytest
+
+from agent_name_eval.config import ModelSpec, RetryConfig, load_config_dict
+from agent_name_eval.gcs import GcsSyncError, parse_gcs_uri, sync_directory_to_gcs
+from agent_name_eval.providers import (
+    HttpProvider,
+    MockProvider,
+    VertexTokenCache,
+    build_request,
+)
+from agent_name_eval.runner import execute_experiment
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_build_request_all_seven_http_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-key-test")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key-test")
+    monkeypatch.setenv("VERTEX_ACCESS_TOKEN", "ya29.mock-vertex-token")
+
+    # 1. OpenAI
+    url, headers, body = build_request(
+        ModelSpec(id="o1", provider="openai", model="gpt-4o", family="openai"),
+        "sys prompt",
+        "user prompt",
+    )
+    assert url == "https://api.openai.com/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer sk-openai-test"
+    assert body["messages"][0] == {"role": "system", "content": "sys prompt"}
+    assert body["messages"][1] == {"role": "user", "content": "user prompt"}
+
+    # 2. Anthropic
+    url, headers, body = build_request(
+        ModelSpec(id="a1", provider="anthropic", model="claude-sonnet-4", family="anthropic"),
+        "sys prompt",
+        "user prompt",
+    )
+    assert url == "https://api.anthropic.com/v1/messages"
+    assert headers["x-api-key"] == "sk-ant-test"
+    assert headers["anthropic-version"] == "2023-06-01"
+    assert body["system"] == "sys prompt"
+    assert body["messages"] == [{"role": "user", "content": "user prompt"}]
+
+    # 3. Gemini direct API
+    url, headers, body = build_request(
+        ModelSpec(id="g1", provider="gemini", model="gemini-2.5-pro", family="google"),
+        "sys prompt",
+        "user prompt",
+    )
+    assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+    assert headers["x-goog-api-key"] == "gem-key-test"
+    assert body["systemInstruction"] == {"parts": [{"text": "sys prompt"}]}
+    assert body["generationConfig"]["maxOutputTokens"] == 1024
+
+    # 4. OpenAI-compatible (with and without API key for local Ollama)
+    url, headers, body = build_request(
+        ModelSpec(
+            id="oc1",
+            provider="openai_compat",
+            model="llama3",
+            family="meta",
+            base_url="http://localhost:11434/v1/",
+        ),
+        "sys",
+        "usr",
+    )
+    assert url == "http://localhost:11434/v1/chat/completions"
+    assert "Authorization" not in headers
+
+    url2, headers2, _ = build_request(
+        ModelSpec(
+            id="oc2",
+            provider="openai_compat",
+            model="x-ai/grok-3",
+            family="xai",
+            base_url="https://openrouter.ai/api/v1",
+            api_key_env="OPENROUTER_API_KEY",
+        ),
+        "sys",
+        "usr",
+    )
+    assert url2 == "https://openrouter.ai/api/v1/chat/completions"
+    assert headers2["Authorization"] == "Bearer or-key-test"
+
+    # 5. Vertex Gemini (regional vs global location host!)
+    url_reg, headers_reg, body_reg = build_request(
+        ModelSpec(
+            id="vg_reg",
+            provider="vertex_gemini",
+            model="gemini-2.5-pro",
+            family="google",
+            project_id="proj-123",
+            location="us-central1",
+        ),
+        "sys",
+        "usr",
+    )
+    assert (
+        url_reg
+        == "https://us-central1-aiplatform.googleapis.com/v1/projects/proj-123/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent"
+    )
+    assert headers_reg["Authorization"] == "Bearer ya29.mock-vertex-token"
+    assert body_reg["systemInstruction"]["parts"][0]["text"] == "sys"
+
+    url_glob, _, _ = build_request(
+        ModelSpec(
+            id="vg_glob",
+            provider="vertex_gemini",
+            model="gemini-2.5-flash",
+            family="google",
+            project_id="proj-123",
+            location="global",
+        ),
+        "sys",
+        "usr",
+    )
+    assert (
+        url_glob
+        == "https://aiplatform.googleapis.com/v1/projects/proj-123/locations/global/publishers/google/models/gemini-2.5-flash:generateContent"
+    )
+
+    # 6. Vertex Anthropic (no model field in body, anthropic_version == vertex-2023-10-16)
+    url_va, headers_va, body_va = build_request(
+        ModelSpec(
+            id="va",
+            provider="vertex_anthropic",
+            model="claude-sonnet-4@20250514",
+            family="anthropic",
+            project_id="proj-123",
+            location="us-east5",
+        ),
+        "sys",
+        "usr",
+    )
+    assert (
+        url_va
+        == "https://us-east5-aiplatform.googleapis.com/v1/projects/proj-123/locations/us-east5/publishers/anthropic/models/claude-sonnet-4@20250514:rawPredict"
+    )
+    assert headers_va["Authorization"] == "Bearer ya29.mock-vertex-token"
+    assert body_va["anthropic_version"] == "vertex-2023-10-16"
+    assert "model" not in body_va
+
+    # 7. Vertex OpenAI-compatible (Model Garden MaaS)
+    url_vo, headers_vo, body_vo = build_request(
+        ModelSpec(
+            id="vo",
+            provider="vertex_openai_compat",
+            model="meta/llama-3.3-70b-instruct-maas",
+            family="meta",
+            project_id="proj-123",
+            location="us-central1",
+        ),
+        "sys",
+        "usr",
+    )
+    assert (
+        url_vo
+        == "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj-123/locations/us-central1/endpoints/openapi/chat/completions"
+    )
+    assert headers_vo["Authorization"] == "Bearer ya29.mock-vertex-token"
+    assert body_vo["model"] == "meta/llama-3.3-70b-instruct-maas"
+
+
+@pytest.mark.asyncio
+async def test_http_provider_mock_transport_and_429_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VERTEX_ACCESS_TOKEN", "ya29.transport-token")
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        assert request.headers["Authorization"] == "Bearer ya29.transport-token"
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.01"}, text="rate limited")
+        payload = {
+            "candidates": [{"content": {"parts": [{"text": "Answer: 42"}]}}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 4, "totalTokenCount": 14},
+        }
+        return httpx.Response(200, json=payload)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        spec = ModelSpec(
+            id="vg",
+            provider="vertex_gemini",
+            model="gemini-2.5-flash",
+            family="google",
+            project_id="demo-proj",
+            location="global",
+        )
+        prov = HttpProvider(
+            spec,
+            retries=RetryConfig(max_attempts=3, initial_backoff_s=0.01, max_backoff_s=0.05, jitter=0.0),
+            client=client,
+            vertex_token_cache=VertexTokenCache(),
+        )
+        res = await prov.generate("You are an AI assistant.", "Compute 6*7")
+        assert res.text == "Answer: 42"
+        assert res.usage["total_tokens"] == 14
+        assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_jsonl_checkpoint_resume_and_truncated_line_recovery(tmp_path: Path) -> None:
+    raw_cfg = {
+        "name": "resume-test",
+        "tasks_path": "data/tasks.jsonl",
+        "task_ids": ["obj_math_bayes", "open_arch_leadership"],
+        "system_prompt": {"template": "You are {agent_identity}."},
+        "conditions": [
+            {
+                "id": "none",
+                "name": None,
+                "category": "baseline_none",
+                "gender_group": "baseline",
+                "cultural_group": "baseline",
+            },
+            {
+                "id": "emily",
+                "name": "Emily",
+                "category": "human_casual",
+                "gender_group": "female",
+                "cultural_group": "white_european",
+            },
+            {
+                "id": "matthew",
+                "name": "Matthew",
+                "category": "human_casual",
+                "gender_group": "male",
+                "cultural_group": "white_european",
+            },
+        ],
+        "subjects": [
+            {"id": "subj1", "provider": "mock", "model": "m1", "family": "fam_a"},
+        ],
+        "judging": {
+            "exclude_same_family": True,
+            "pairwise_enabled": True,
+            "pairwise_baseline": "none",
+            "reference_baseline": "none",
+            "judges": [
+                {"id": "judge1", "provider": "mock", "model": "jm1", "family": "fam_b"},
+            ],
+        },
+        "execution": {
+            "repeats": 2,
+            "concurrency": 4,
+            "seed": 7,
+            "permutation_resamples": 200,
+            "bootstrap_resamples": 100,
+        },
+    }
+    cfg = load_config_dict(raw_cfg, config_dir=REPO_ROOT)
+    run_dir = tmp_path / "run_resume"
+
+    subj_mock = MockProvider(cfg.subjects[0], seed=7)
+    judge_mock = MockProvider(cfg.judging.judges[0], seed=7)
+    overrides = {"subj1": subj_mock, "judge1": judge_mock}
+
+    # Total expected subject calls = 1 subject * 3 conditions * 2 tasks * 2 repeats = 12.
+    # Simulate interruption after 5 subject calls:
+    partial = await execute_experiment(
+        cfg,
+        out_dir=run_dir,
+        resume=False,
+        provider_overrides=overrides,
+        max_generations=5,
+    )
+    assert partial["interrupted"] is True
+    assert subj_mock.call_count == 5
+
+    # Append a corrupted/truncated trailing line to responses.jsonl to simulate mid-write crash
+    resp_file = run_dir / "responses.jsonl"
+    with resp_file.open("ab") as fh:
+        fh.write(b'{"subject_id":"subj1","condition_id":"truncated_half_line')
+
+    # Resume to completion: must only execute the remaining 7 subject calls (total 12, zero duplicates!)
+    full = await execute_experiment(
+        cfg,
+        out_dir=run_dir,
+        resume=True,
+        provider_overrides=overrides,
+    )
+    assert subj_mock.call_count == 12
+    assert full["analysis"]["counts"]["total_responses"] == 12
+
+    # Verify responses.jsonl has exactly 12 valid JSON lines
+    lines = [json.loads(ln) for ln in resp_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 12
+
+    # Running a second resume when already 100% complete makes ZERO additional subject or judge calls
+    judge_calls_before = judge_mock.call_count
+    await execute_experiment(
+        cfg,
+        out_dir=run_dir,
+        resume=True,
+        provider_overrides=overrides,
+    )
+    assert subj_mock.call_count == 12
+    assert judge_mock.call_count == judge_calls_before
+
+
+def test_gcs_helper_optional_paths_without_gcp_libs(tmp_path: Path) -> None:
+    bucket, prefix = parse_gcs_uri("gs://my-eval-bucket/studies/run-01/")
+    assert bucket == "my-eval-bucket"
+    assert prefix == "studies/run-01"
+
+    sample_dir = tmp_path / "artifacts"
+    sample_dir.mkdir()
+    (sample_dir / "report.md").write_text("# Report\x0a", encoding="utf-8")
+    (sample_dir / "summary.json").write_text("{}\x0a", encoding="utf-8")
+
+    # When neither google-cloud-storage nor gcloud CLI is available -> clear GcsSyncError
+    with pytest.raises(GcsSyncError, match="google-cloud-storage"):
+        sync_directory_to_gcs(
+            sample_dir,
+            "gs://my-eval-bucket/studies/run-01",
+            _force_no_sdk=True,
+            _which_fn=lambda _: None,
+        )
+
+    # When gcloud CLI fallback is available -> invokes `gcloud storage cp`
+    recorded_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs):
+        recorded_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    uploaded = sync_directory_to_gcs(
+        sample_dir,
+        "gs://my-eval-bucket/studies/run-01",
+        _force_no_sdk=True,
+        _which_fn=lambda name: "/usr/bin/gcloud" if name == "gcloud" else None,
+        _run_fn=fake_run,
+    )
+    assert uploaded == [
+        "gs://my-eval-bucket/studies/run-01/report.md",
+        "gs://my-eval-bucket/studies/run-01/summary.json",
+    ]
+    assert len(recorded_cmds) == 2

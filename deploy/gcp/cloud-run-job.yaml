@@ -1,0 +1,48 @@
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: agent-name-eval-job
+  annotations:
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    spec:
+      taskCount: 1
+      template:
+        spec:
+          serviceAccountName: agent-name-eval-runner@PROJECT_ID.iam.gserviceaccount.com
+          maxRetries: 1
+          timeoutSeconds: 14400
+          containers:
+            - image: us-central1-docker.pkg.dev/PROJECT_ID/agent-name-eval/agent-name-eval:latest
+              args:
+                - "run"
+                - "--config"
+                - "config/experiment.example.yaml"
+                - "--out"
+                - "/tmp/runs/full-2x5"
+                - "--resume"
+                - "--gcs"
+                - "gs://BUCKET_NAME/agent-name-eval/runs/full-2x5"
+              env:
+                - name: GOOGLE_CLOUD_PROJECT
+                  value: "PROJECT_ID"
+                - name: OPENAI_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      key: latest
+                      name: openai-api-key
+                - name: ANTHROPIC_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      key: latest
+                      name: anthropic-api-key
+                - name: GEMINI_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      key: latest
+                      name: gemini-api-key
+              resources:
+                limits:
+                  cpu: "2"
+                  memory: "4Gi"
