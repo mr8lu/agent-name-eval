@@ -6,6 +6,13 @@ The primary research objective is measuring **gender identity bias** across obje
 
 ---
 
+## Documentation
+
+- **Technical & Architectural Specification**: [`docs/SPEC.md`](docs/SPEC.md) - configuration schema, providers (including Vertex AI and deterministic mock), Cloud Run Jobs / GCS batch deployment, 23-condition 2x5 matrix and presets, 19-task suite and graders, blinding, multi-family judge panel, paired statistical engine, module map, and planned A2A / web dashboard extensions.
+- **Experimental Research Protocol**: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) - formal hypotheses, factorial design and baselines, multi-repeat variance, blinding and judge-independence controls, statistical analysis plan, threats to validity, ethics, and planned A2A protocol extension.
+
+---
+
 ## Experimental Design
 
 ### 1. Balanced 2 x 5 Factorial Matrix + 3 Baselines (23 Default Conditions)
