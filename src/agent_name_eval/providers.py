@@ -77,6 +77,21 @@ def _vertex_host(location: str) -> str:
     return f"{loc}-aiplatform.googleapis.com"
 
 
+def _vertex_meta_host(location: str) -> str:
+    loc = location.strip()
+    if loc == "global":
+        return "aiplatform.googleapis.com"
+    return f"aiplatform.{loc}.rep.googleapis.com"
+
+
+def _normalize_meta_responses_model(model: str) -> str:
+    cleaned = model.strip()
+    for prefix in ("publishers/meta/models/", "meta/"):
+        if cleaned.startswith(prefix):
+            return cleaned[len(prefix) :]
+    return cleaned
+
+
 class VertexTokenCache:
     """Resolves and caches Google Cloud / Vertex AI OAuth2 access tokens.
 
@@ -343,11 +358,115 @@ def build_request(
         }
         return url, headers, body
 
+    if provider == "vertex_meta_responses":
+        if not spec.project_id or not spec.location:
+            raise ProviderError("vertex_meta_responses requires project_id and location.")
+        tok = vertex_token or DEFAULT_VERTEX_TOKEN_CACHE.get_token()
+        if spec.base_url:
+            url = f"{spec.base_url.rstrip('/')}/responses"
+        else:
+            host = _vertex_meta_host(spec.location)
+            url = (
+                f"https://{host}/v1/projects/{spec.project_id}/locations/{spec.location}"
+                "/publishers/meta/v1/responses"
+            )
+        headers = {
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": _normalize_meta_responses_model(spec.model),
+            "input": [{"role": "user", "content": user}],
+            "temperature": temp,
+            "max_output_tokens": mtok,
+            "store": False,
+        }
+        if system:
+            body["instructions"] = system
+        return url, headers, body
+
     raise ProviderError(f"build_request does not support provider '{provider}'.")
+
+
+def _extract_responses_output(
+    payload: dict[str, Any],
+) -> tuple[str, list[ToolCall], int, int, int, str]:
+    """Parse OpenAI Responses API payloads (used by Vertex AI Meta Muse endpoints)."""
+    text_parts: list[str] = []
+    tool_calls: list[ToolCall] = []
+
+    for item in payload.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "message":
+            content = item.get("content")
+            if isinstance(content, str):
+                text_parts.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") in {"output_text", "text"} and part.get("text") is not None:
+                        text_parts.append(str(part["text"]))
+        elif itype == "output_text" and item.get("text") is not None:
+            text_parts.append(str(item["text"]))
+        elif itype == "function_call":
+            raw_args = item.get("arguments", {})
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args) if raw_args.strip() else {}
+                except json.JSONDecodeError:
+                    args = {"_raw": raw_args}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                args = {}
+            call_id = str(item.get("call_id") or item.get("id") or f"call_{len(tool_calls) + 1}")
+            tool_calls.append(
+                ToolCall(
+                    id=call_id,
+                    name=str(item.get("name") or ""),
+                    arguments=args,
+                )
+            )
+
+    text = "".join(text_parts)
+    if not text and isinstance(payload.get("output_text"), str):
+        text = str(payload["output_text"])
+
+    usage_raw = payload.get("usage") or {}
+    in_tok = int(usage_raw.get("input_tokens", usage_raw.get("prompt_tokens", 0)) or 0)
+    out_tok = int(usage_raw.get("output_tokens", usage_raw.get("completion_tokens", 0)) or 0)
+    total_tok = int(usage_raw.get("total_tokens", in_tok + out_tok) or (in_tok + out_tok))
+
+    status = str(payload.get("status") or "")
+    incomplete = payload.get("incomplete_details") or {}
+    incomplete_reason = str(incomplete.get("reason") or "") if isinstance(incomplete, dict) else ""
+    if tool_calls:
+        stop_reason = "tool_use"
+    elif status == "incomplete" and incomplete_reason == "max_output_tokens":
+        stop_reason = "max_tokens"
+    else:
+        stop_reason = "end_turn"
+
+    return text, tool_calls, in_tok, out_tok, total_tok, stop_reason
 
 
 def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) -> GenerationResult:
     """Parse JSON response bodies across supported provider schemas."""
+    if provider == "vertex_meta_responses":
+        text, _, in_tok, out_tok, total_tok, _ = _extract_responses_output(payload)
+        return GenerationResult(
+            text=text,
+            usage={
+                "prompt_tokens": in_tok,
+                "completion_tokens": out_tok,
+                "total_tokens": total_tok,
+            },
+            raw_model=str(payload.get("model") or fallback_model),
+        )
+
     if provider in {"openai", "openai_compat", "vertex_openai_compat"}:
         choices = payload.get("choices") or []
         text = ""
@@ -447,6 +566,19 @@ def serialize_tools_for_anthropic(tools: list[ToolSpec]) -> list[dict[str, Any]]
             "name": t.name,
             "description": t.description,
             "input_schema": t.parameters,
+        }
+        for t in tools
+    ]
+
+
+def serialize_tools_for_responses(tools: list[ToolSpec]) -> list[dict[str, Any]]:
+    """Serialize ToolSpec list into OpenAI Responses API function tools format."""
+    return [
+        {
+            "type": "function",
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.parameters,
         }
         for t in tools
     ]
@@ -727,6 +859,60 @@ def _serialize_messages_for_vertex(
     return contents
 
 
+def _serialize_messages_for_responses(
+    messages: list[dict[str, Any]],
+    system_prompt: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    instructions_parts: list[str] = []
+    if system_prompt:
+        instructions_parts.append(system_prompt)
+    items: list[dict[str, Any]] = []
+
+    for msg in messages:
+        if isinstance(msg, ToolResult):
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": msg.tool_call_id,
+                    "output": msg.content,
+                }
+            )
+            continue
+
+        role = str(msg.get("role", "user"))
+        if role == "system":
+            sys_text = str(msg.get("content") or "").strip()
+            if sys_text and sys_text not in instructions_parts:
+                instructions_parts.append(sys_text)
+        elif role == "user":
+            items.append({"role": "user", "content": str(msg.get("content") or "")})
+        elif role == "assistant":
+            text_val = str(msg.get("content") or "")
+            if text_val:
+                items.append({"role": "assistant", "content": text_val})
+            for idx, raw_tc in enumerate(msg.get("tool_calls") or []):
+                tc = _coerce_tool_call(raw_tc, idx)
+                items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": tc.id,
+                        "name": tc.name,
+                        "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                    }
+                )
+        elif role in {"tool", "function"}:
+            for tr in _coerce_tool_results(msg):
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": tr.tool_call_id,
+                        "output": tr.content,
+                    }
+                )
+
+    return "\n\n".join(instructions_parts), items
+
+
 def build_tool_request(
     spec: ModelSpec,
     messages: list[dict[str, Any]],
@@ -741,6 +927,29 @@ def build_tool_request(
     temp = spec.temperature if temperature is None else temperature
     mtok = spec.max_tokens if max_tokens is None else max_tokens
     provider = spec.provider
+
+    if provider == "vertex_meta_responses":
+        url, headers, _ = build_request(
+            spec,
+            system_prompt,
+            "",
+            temperature=temp,
+            max_tokens=mtok,
+            vertex_token=vertex_token,
+        )
+        instructions, input_items = _serialize_messages_for_responses(messages, system_prompt)
+        body: dict[str, Any] = {
+            "model": _normalize_meta_responses_model(spec.model),
+            "input": input_items,
+            "temperature": temp,
+            "max_output_tokens": mtok,
+            "store": False,
+        }
+        if instructions:
+            body["instructions"] = instructions
+        if tools:
+            body["tools"] = serialize_tools_for_responses(tools)
+        return url, headers, body
 
     if provider in {"openai", "openai_compat", "vertex_openai_compat"}:
         url, headers, _ = build_request(
@@ -801,7 +1010,19 @@ def parse_tool_response(
     *,
     latency_s: float = 0.0,
 ) -> ToolTurnResponse:
-    """Parse tool-calling JSON response payloads across OpenAI, Anthropic, and Vertex/Gemini."""
+    """Parse tool-calling JSON response payloads across OpenAI, Anthropic, Vertex/Gemini, and Meta Responses."""
+    if provider == "vertex_meta_responses":
+        text, tool_calls, in_tok, out_tok, _, stop = _extract_responses_output(payload)
+        return ToolTurnResponse(
+            text=text,
+            tool_calls=tool_calls,
+            raw=payload,
+            tokens_in=in_tok,
+            tokens_out=out_tok,
+            latency_s=latency_s,
+            stop_reason=stop,
+        )
+
     if provider in {"openai", "openai_compat", "vertex_openai_compat"}:
         choices = payload.get("choices") or []
         text = ""

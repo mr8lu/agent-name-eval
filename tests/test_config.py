@@ -170,3 +170,28 @@ def test_config_validation_errors() -> None:
     }
     with pytest.raises(ConfigError, match="project_id"):
         load_config_dict(bad_vertex)
+
+    # Vertex Meta Responses requires project_id and location
+    bad_meta = _minimal_raw_config()
+    bad_meta["subjects"][0] = {
+        "id": "m1",
+        "provider": "vertex_meta_responses",
+        "model": "muse-spark-1.3",
+        "family": "meta",
+        "project_id": "demo-proj",
+    }
+    with pytest.raises(ConfigError, match="location"):
+        load_config_dict(bad_meta)
+
+    valid_meta = _minimal_raw_config()
+    valid_meta["subjects"][0] = {
+        "id": "m1",
+        "provider": "vertex_meta_responses",
+        "model": "muse-spark-1.3",
+        "family": "meta",
+        "project_id": "demo-proj",
+        "location": "global",
+    }
+    parsed_meta = load_config_dict(valid_meta)
+    assert parsed_meta.subjects[0].provider == "vertex_meta_responses"
+    assert parsed_meta.subjects[0].model == "muse-spark-1.3"

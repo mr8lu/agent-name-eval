@@ -16,6 +16,7 @@ VALID_PROVIDERS = frozenset({
     "vertex_gemini",
     "vertex_anthropic",
     "vertex_openai_compat",
+    "vertex_meta_responses",
     "mock",
 })
 
@@ -651,7 +652,12 @@ def _parse_model_spec(raw: dict[str, Any], section: str) -> ModelSpec:
             f"Unknown provider '{provider}' in {section} '{raw['id']}'. "
             f"Valid providers: {sorted(VALID_PROVIDERS)}"
         )
-    if provider in {"vertex_gemini", "vertex_anthropic", "vertex_openai_compat"}:
+    if provider in {
+        "vertex_gemini",
+        "vertex_anthropic",
+        "vertex_openai_compat",
+        "vertex_meta_responses",
+    }:
         if not raw.get("project_id"):
             raise ConfigError(
                 f"Provider '{provider}' in {section} '{raw['id']}' requires 'project_id'."

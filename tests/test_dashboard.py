@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import json
 import os
@@ -15,21 +16,51 @@ import yaml
 from fastapi.testclient import TestClient
 
 from agent_name_eval.cli import build_parser, main, resolve_serve_host_port
+from agent_name_eval.config import load_config_dict
 from agent_name_eval.dashboard import create_app
+from agent_name_eval.runner import execute_experiment
+
+
+def _make_mock_seed_config(mode: str) -> dict[str, Any]:
+    cfg = _minimal_fast_config(mode)
+    for subj in cfg["subjects"]:
+        subj["provider"] = "mock"
+        subj.pop("project_id", None)
+        subj.pop("location", None)
+    for judge in cfg["judging"]["judges"]:
+        judge["provider"] = "mock"
+        judge.pop("project_id", None)
+        judge.pop("location", None)
+    return cfg
+
+
+@pytest.fixture(scope="session")
+def _seed_runs_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Ensure verify-pure and verify-a2a seed runs exist even on clean checkouts/worktrees."""
+    template_root = tmp_path_factory.mktemp("dashboard_seed_runs")
+    repo_runs = Path(__file__).resolve().parents[1] / "runs"
+
+    for name, mode in (("verify-pure", "pure_inference"), ("verify-a2a", "a2a")):
+        src = repo_runs / name
+        dst = template_root / name
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            exp_cfg = load_config_dict(_make_mock_seed_config(mode))
+            asyncio.run(execute_experiment(exp_cfg, out_dir=dst))
+
+    hr_src = repo_runs / "demo-hierarchy-roles"
+    if hr_src.is_dir():
+        shutil.copytree(hr_src, template_root / "demo-hierarchy-roles")
+
+    return template_root
 
 
 @pytest.fixture()
-def populated_runs_dir(tmp_path: Path) -> Path:
-    """Create an isolated runs directory seeded from lightweight existing mock fixtures."""
+def populated_runs_dir(tmp_path: Path, _seed_runs_template: Path) -> Path:
+    """Create an isolated runs directory seeded from lightweight mock fixtures."""
     runs_root = tmp_path / "runs"
-    runs_root.mkdir(parents=True, exist_ok=True)
-
-    repo_runs = Path(__file__).resolve().parents[1] / "runs"
-    for name in ("verify-pure", "verify-a2a", "demo-hierarchy-roles"):
-        src = repo_runs / name
-        if src.is_dir():
-            shutil.copytree(src, runs_root / name)
-
+    shutil.copytree(_seed_runs_template, runs_root)
     return runs_root
 
 
@@ -189,6 +220,7 @@ def test_presets_endpoint_returns_all_four_presets_and_tasks(client: TestClient)
         "a2a",
         "agentic",
     }
+    assert "vertex_meta_responses" in payload["valid_providers"]
     assert "agentic" in payload["valid_evaluation_modes"]
 
     # Default preset has the 23-condition 2x5 matrix + 3 baselines
