@@ -161,6 +161,7 @@ async def execute_experiment(
     overrides = provider_overrides or {}
     created_providers: list[BaseProvider] = []
     created_transports: list[A2ATransport] = []
+    verify_ssl = not bool(config.execution.insecure_skip_verify)
 
     def _get_provider(spec: ModelSpec, *, tool_calling: bool = False) -> BaseProvider:
         if spec.id in overrides and not force_mock:
@@ -178,6 +179,7 @@ async def execute_experiment(
             mock_effects=config.mock_effects,
             tool_calling=tool_calling,
             force_mock=force_mock,
+            verify_ssl=verify_ssl,
         )
         created_providers.append(prov)
         return prov
@@ -197,6 +199,7 @@ async def execute_experiment(
                 config.a2a.endpoints[pat],
                 retries=config.execution.retries,
                 timeout_s=config.execution.request_timeout_s,
+                verify_ssl=verify_ssl,
             )
             http_transports[pat] = t_http
             created_transports.append(t_http)

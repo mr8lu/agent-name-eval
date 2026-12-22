@@ -152,6 +152,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional GCS destination URI (gs://bucket/prefix) for artifact upload.",
     )
+    run_p.add_argument(
+        "--insecure-skip-verify",
+        action="store_true",
+        default=False,
+        help=(
+            "Optional: disable TLS/SSL certificate verification for outbound provider calls "
+            "(useful behind corporate TLS-inspecting proxies such as Netskope; default off)."
+        ),
+    )
 
     an_p = sub.add_parser("analyze", help="Recompute statistics and reports from a run directory.")
     an_p.add_argument("--run-dir", required=True, help="Directory containing checkpoint JSONL files.")
@@ -548,6 +557,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(cfg_path)
         if args.mode is not None:
             cfg = cfg.with_evaluation_mode(args.mode)
+        if bool(getattr(args, "insecure_skip_verify", False)):
+            from dataclasses import replace
+
+            cfg = replace(cfg, execution=replace(cfg.execution, insecure_skip_verify=True))
         out_dir = args.out or cfg.output.out_dir
         res = asyncio.run(
             execute_experiment(

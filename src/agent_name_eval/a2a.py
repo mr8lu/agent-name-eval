@@ -1092,6 +1092,7 @@ class HttpA2ATransport(A2ATransport):
         timeout_s: float = 60.0,
         headers: dict[str, str] | None = None,
         client: httpx.AsyncClient | None = None,
+        verify_ssl: bool = True,
     ) -> None:
         if not isinstance(endpoint_url, str) or not (
             endpoint_url.startswith("http://") or endpoint_url.startswith("https://")
@@ -1102,9 +1103,10 @@ class HttpA2ATransport(A2ATransport):
         self.endpoint_url = endpoint_url.rstrip("/")
         self.retries = retries or RetryConfig()
         self.timeout_s = timeout_s
+        self.verify_ssl = verify_ssl
         self.headers = dict(headers or {})
         self._external_client = client is not None
-        self._client = client or httpx.AsyncClient(timeout=timeout_s)
+        self._client = client or httpx.AsyncClient(timeout=timeout_s, verify=verify_ssl)
         self._discovered_rpc_url: str | None = None
 
     async def aclose(self) -> None:

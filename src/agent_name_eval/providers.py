@@ -1183,12 +1183,14 @@ class HttpProvider(BaseProvider):
         timeout_s: float = 60.0,
         client: httpx.AsyncClient | None = None,
         vertex_token_cache: VertexTokenCache | None = None,
+        verify_ssl: bool = True,
     ) -> None:
         self.spec = spec
         self.retries = retries or RetryConfig()
         self.timeout_s = timeout_s
+        self.verify_ssl = verify_ssl
         self._external_client = client is not None
-        self._client = client or httpx.AsyncClient(timeout=timeout_s)
+        self._client = client or httpx.AsyncClient(timeout=timeout_s, verify=verify_ssl)
         self._token_cache = vertex_token_cache or DEFAULT_VERTEX_TOKEN_CACHE
 
     async def aclose(self) -> None:
@@ -2971,6 +2973,7 @@ def create_provider(
     http_client: httpx.AsyncClient | None = None,
     tool_calling: bool = False,
     force_mock: bool = False,
+    verify_ssl: bool = True,
 ) -> BaseProvider:
     """Factory creating the appropriate async provider instance for a ModelSpec."""
     effective_spec = (
@@ -2995,4 +2998,5 @@ def create_provider(
         retries=retries,
         timeout_s=timeout_s,
         client=http_client,
+        verify_ssl=verify_ssl,
     )

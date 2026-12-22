@@ -86,16 +86,17 @@ const state = {
   benchmarksCatalog: [],
   agenticToolsCatalog: DEFAULT_AGENTIC_TOOLS_LIST,
   validProviders: [
-    "mock",
     "vertex_gemini",
     "vertex_anthropic",
-    "vertex_openai_compat",
     "vertex_meta_responses",
+    "vertex_openai_compat",
     "openai",
     "anthropic",
     "gemini",
     "openai_compat",
   ],
+  providerCatalog: {},
+  defaultGcpProject: "",
   selectedPresetId: "default",
   workingConfig: null,
   conditionViewMode: "matrix", // "matrix" | "table"
@@ -193,8 +194,7 @@ function switchTab(tabName) {
     panel.classList.toggle("active", isActive);
   }
   if (tabName === "configure") {
-    const mockToggle = document.getElementById("launch-mock-toggle");
-    updateHeaderModeBadge(mockToggle && mockToggle.checked ? "mock" : "live");
+    updateHeaderModeBadge("live");
   } else if (tabName === "monitor") {
     refreshRunsList(true);
   } else if (tabName === "results") {
@@ -263,7 +263,7 @@ function selectPreset(presetId) {
   state.workingConfig = structuredClone(found.config);
   state.conditionViewMode = is2x5Compatible(state.workingConfig.conditions) ? "matrix" : "table";
 
-  const slugSuggestion = `dashboard-${presetId}-mock`;
+  const slugSuggestion = `study-${presetId}`;
   document.getElementById("launch-run-id").value = slugSuggestion;
 
   renderPresetCards();
@@ -324,6 +324,10 @@ function syncFormFromWorkingConfig() {
   document.getElementById("cfg-repeats").value = exec.repeats || 2;
   document.getElementById("cfg-concurrency").value = exec.concurrency || 8;
   document.getElementById("cfg-seed").value = exec.seed ?? 42;
+  const insecureSslEl = document.getElementById("cfg-insecure-skip-verify");
+  if (insecureSslEl) {
+    insecureSslEl.checked = Boolean(exec.insecure_skip_verify);
+  }
 
   const firstSubjTemp = (cfg.subjects && cfg.subjects[0] && cfg.subjects[0].temperature !== undefined)
     ? cfg.subjects[0].temperature
@@ -331,8 +335,8 @@ function syncFormFromWorkingConfig() {
   document.getElementById("cfg-temperature").value = firstSubjTemp;
 
   const firstVertexSubj = (cfg.subjects || []).find((s) => s.project_id || s.location) || {};
-  document.getElementById("cfg-vertex-project").value = firstVertexSubj.project_id || "";
-  document.getElementById("cfg-vertex-location").value = firstVertexSubj.location || "";
+  document.getElementById("cfg-vertex-project").value = firstVertexSubj.project_id || state.defaultGcpProject || "";
+  document.getElementById("cfg-vertex-location").value = firstVertexSubj.location || "global";
   document.getElementById("cfg-gcs-uri").value = (cfg.output && cfg.output.gcs_uri) ? cfg.output.gcs_uri : "";
 
   const spTplEl = document.getElementById("cfg-system-prompt-template");
@@ -348,7 +352,7 @@ function syncFormFromWorkingConfig() {
   renderTasksChecklist();
   renderAgenticToolsChecklist();
   renderBenchmarksPicker();
-  updateHeaderModeBadge(document.getElementById("launch-mock-toggle").checked);
+  updateHeaderModeBadge("live");
 }
 
 function defaultFastBenchmarksList() {
@@ -982,6 +986,140 @@ function renderConditionsTable(conds) {
   });
 }
 
+function slugifyModelId(raw) {
+  return String(raw || "model")
+    .toLowerCase()
+    .replaceAll("@default", "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 42) || "model";
+}
+
+function getProviderMeta(provider) {
+  return (state.providerCatalog && state.providerCatalog[provider]) || null;
+}
+
+function buildDefaultModelSpec(kind, provider, existingList) {
+  const isJudge = kind === "judges";
+  const meta = getProviderMeta(provider);
+  const model = meta
+    ? (isJudge ? (meta.default_judge_model || meta.default_model) : meta.default_model)
+    : (isJudge ? "gemini-3.8-flash" : "gemini-4-hydrogen");
+  const family = (meta && meta.default_family) || "google";
+  const baseId = `${isJudge ? "judge" : provider.replace(/^vertex_/, "vertex-")}-${slugifyModelId(model)}`;
+  const existingIds = new Set((existingList || []).map((m) => m.id));
+  let id = baseId;
+  let suffix = 2;
+  while (existingIds.has(id)) {
+    id = `${baseId}-${suffix}`;
+    suffix += 1;
+  }
+  const spec = {
+    id,
+    provider,
+    model,
+    family,
+    temperature: isJudge ? 0.7 : (Number(document.getElementById("cfg-temperature").value) || 0.7),
+    max_tokens: isJudge ? 512 : 1536,
+  };
+  if (String(provider).startsWith("vertex_")) {
+    const proj = (document.getElementById("cfg-vertex-project")?.value || "").trim() || state.defaultGcpProject || "your-gcp-project-id";
+    const loc = (meta && meta.default_location) || (document.getElementById("cfg-vertex-location")?.value || "").trim() || "global";
+    spec.project_id = proj;
+    spec.location = loc;
+  }
+  return spec;
+}
+
+function isPlaceholderGcpProject(val) {
+  const s = String(val || "").trim();
+  return !s || s === "your-gcp-project-id" || s === "my-gcp-research-project";
+}
+
+function applyDetectedGcpProjectToWorkingConfig(projectId) {
+  if (isPlaceholderGcpProject(projectId)) return;
+  const projEl = document.getElementById("cfg-vertex-project");
+  if (projEl && isPlaceholderGcpProject(projEl.value)) {
+    projEl.value = projectId;
+  }
+  const cfg = state.workingConfig;
+  if (!cfg) return;
+  for (const s of cfg.subjects || []) {
+    if (String(s.provider || "").startsWith("vertex_") && isPlaceholderGcpProject(s.project_id)) {
+      s.project_id = projectId;
+    }
+  }
+  for (const j of (cfg.judging && cfg.judging.judges) || []) {
+    if (String(j.provider || "").startsWith("vertex_") && isPlaceholderGcpProject(j.project_id)) {
+      j.project_id = projectId;
+    }
+  }
+  if (cfg.a2a && cfg.a2a.peer_model && String(cfg.a2a.peer_model.provider || "").startsWith("vertex_")) {
+    if (isPlaceholderGcpProject(cfg.a2a.peer_model.project_id)) {
+      cfg.a2a.peer_model.project_id = projectId;
+    }
+  }
+}
+
+function renderModelsDiscoveryStatus(meta) {
+  const pill = document.getElementById("models-discovery-status");
+  if (!pill) return;
+  const liveCount = Number(meta?.live_providers_count || 0);
+  const gcpProj = meta?.default_gcp_project || state.defaultGcpProject || "";
+  if (liveCount > 0) {
+    pill.className = "models-sync-pill live";
+    const projPart = gcpProj ? ` | GCP: ${gcpProj}` : "";
+    pill.textContent = `Live models synced (${liveCount} providers${projPart})`;
+  } else {
+    pill.className = "models-sync-pill";
+    pill.textContent = gcpProj
+      ? `Catalog ready (GCP: ${gcpProj})`
+      : "Verified model catalog ready";
+  }
+}
+
+async function fetchAvailableModels(refresh = false) {
+  const btn = document.getElementById("btn-refresh-models");
+  const pill = document.getElementById("models-discovery-status");
+  if (btn) btn.disabled = true;
+  if (pill && refresh) {
+    pill.className = "models-sync-pill";
+    pill.textContent = "Refreshing live models...";
+  }
+  try {
+    const projVal = (document.getElementById("cfg-vertex-project")?.value || "").trim();
+    const locVal = (document.getElementById("cfg-vertex-location")?.value || "").trim() || "global";
+    const params = new URLSearchParams();
+    if (!isPlaceholderGcpProject(projVal)) params.set("project_id", projVal);
+    if (locVal) params.set("location", locVal);
+    if (refresh) params.set("refresh", "true");
+    const data = await apiFetch(`/api/models?${params.toString()}`);
+    if (data && data.providers && typeof data.providers === "object") {
+      state.providerCatalog = data.providers;
+    }
+    if (data && typeof data.default_gcp_project === "string" && !isPlaceholderGcpProject(data.default_gcp_project)) {
+      state.defaultGcpProject = data.default_gcp_project;
+      applyDetectedGcpProjectToWorkingConfig(data.default_gcp_project);
+    }
+    renderModelsDiscoveryStatus(data);
+    if (state.workingConfig) {
+      renderModelsTable("subjects");
+      renderModelsTable("judges");
+      scheduleValidation();
+    }
+  } catch (err) {
+    if (pill) {
+      pill.className = "models-sync-pill";
+      pill.textContent = "Using verified model catalog";
+    }
+    if (refresh) {
+      showBanner(`Could not refresh live models: ${err.message}`, "error");
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function renderModelsTable(kind) {
   const list = kind === "subjects"
     ? (state.workingConfig.subjects || [])
@@ -989,14 +1127,43 @@ function renderModelsTable(kind) {
   const tbody = document.getElementById(kind === "subjects" ? "subjects-tbody" : "judges-tbody");
 
   const provOptions = (selected) =>
-    state.validProviders.map((p) => `<option value="${esc(p)}" ${p === selected ? "selected" : ""}>${esc(p)}</option>`).join("");
+    state.validProviders.map((p) => {
+      const meta = getProviderMeta(p);
+      const liveTag = meta && meta.source === "live_api" ? " [Live]" : "";
+      const label = meta && meta.label ? `${p} (${meta.label})${liveTag}` : p;
+      return `<option value="${esc(p)}" ${p === selected ? "selected" : ""}>${esc(label)}</option>`;
+    }).join("");
+
+  const modelSelectHtml = (m, idx) => {
+    const meta = getProviderMeta(m.provider);
+    const models = (meta && Array.isArray(meta.models)) ? meta.models : [];
+    const currentModel = String(m.model || "").trim();
+    const inCatalog = models.some((opt) => opt.id === currentModel);
+    const isCustom = Boolean(m._customModelMode) || (currentModel !== "" && !inCatalog);
+    const optsHtml = models.map((opt) => {
+      const text = opt.label && opt.label !== opt.id ? `${opt.id} - ${opt.label}` : opt.id;
+      const sel = !isCustom && opt.id === currentModel ? "selected" : "";
+      return `<option value="${esc(opt.id)}" ${sel}>${esc(text)}</option>`;
+    }).join("");
+    const customOpt = `<option value="__custom__" ${isCustom ? "selected" : ""}>Custom model ID...</option>`;
+    const placeholder = meta ? (kind === "judges" ? meta.default_judge_model : meta.default_model) : "gemini-4-hydrogen";
+    return `
+      <div class="model-select-cell">
+        <select class="select-input mono model-choice-select" aria-label="${kind === "subjects" ? "Subject" : "Judge"} model choice" data-mkind="${kind}" data-midx="${idx}" data-mfield="model-select">
+          ${optsHtml}
+          ${customOpt}
+        </select>
+        ${isCustom ? `<input class="text-input mono model-custom-input" placeholder="${esc(placeholder || "Enter model ID")}" data-mkind="${kind}" data-midx="${idx}" data-mfield="model-custom" value="${esc(currentModel)}">` : ""}
+      </div>
+    `;
+  };
 
   tbody.innerHTML = list
     .map((m, idx) => `
       <tr>
         <td><input class="text-input mono" data-mkind="${kind}" data-midx="${idx}" data-mfield="id" value="${esc(m.id || "")}"></td>
         <td><select class="select-input" data-mkind="${kind}" data-midx="${idx}" data-mfield="provider">${provOptions(m.provider)}</select></td>
-        <td><input class="text-input mono" data-mkind="${kind}" data-midx="${idx}" data-mfield="model" value="${esc(m.model || "")}"></td>
+        <td>${modelSelectHtml(m, idx)}</td>
         <td><input class="text-input mono" data-mkind="${kind}" data-midx="${idx}" data-mfield="family" value="${esc(m.family || "")}"></td>
         <td><input class="text-input" type="number" step="0.1" min="0" max="2" data-mkind="${kind}" data-midx="${idx}" data-mfield="temperature" value="${esc(m.temperature ?? 0.7)}"></td>
         <td><input class="text-input" type="number" step="128" min="64" data-mkind="${kind}" data-midx="${idx}" data-mfield="max_tokens" value="${esc(m.max_tokens ?? 1024)}"></td>
@@ -1009,10 +1176,57 @@ function renderModelsTable(kind) {
     el.addEventListener("change", () => {
       const idx = Number(el.dataset.midx);
       const field = el.dataset.mfield;
-      const arr = el.dataset.mkind === "subjects" ? state.workingConfig.subjects : state.workingConfig.judging.judges;
-      if (field === "temperature") arr[idx][field] = Number(el.value);
-      else if (field === "max_tokens") arr[idx][field] = parseInt(el.value, 10) || 1024;
-      else arr[idx][field] = el.value.trim();
+      const mkind = el.dataset.mkind;
+      const arr = mkind === "subjects" ? state.workingConfig.subjects : state.workingConfig.judging.judges;
+      if (field === "temperature") {
+        arr[idx][field] = Number(el.value);
+      } else if (field === "max_tokens") {
+        arr[idx][field] = parseInt(el.value, 10) || 1024;
+      } else if (field === "provider") {
+        const newProvider = el.value.trim();
+        const others = arr.filter((_, i) => i !== idx);
+        const replacement = buildDefaultModelSpec(mkind, newProvider, others);
+        replacement.temperature = arr[idx].temperature ?? replacement.temperature;
+        replacement.max_tokens = arr[idx].max_tokens ?? replacement.max_tokens;
+        arr[idx] = replacement;
+        renderModelsTable(mkind);
+      } else if (field === "model-select") {
+        const chosen = el.value;
+        if (chosen === "__custom__") {
+          arr[idx]._customModelMode = true;
+          renderModelsTable(mkind);
+          const customInput = tbody.querySelector(`[data-mkind="${mkind}"][data-midx="${idx}"][data-mfield="model-custom"]`);
+          if (customInput) customInput.focus();
+          return;
+        }
+        delete arr[idx]._customModelMode;
+        const prevModel = arr[idx].model;
+        arr[idx].model = chosen;
+        const meta = getProviderMeta(arr[idx].provider);
+        const catalogEntry = meta && (meta.models || []).find((entry) => entry.id === chosen);
+        if (catalogEntry && catalogEntry.family) {
+          arr[idx].family = catalogEntry.family;
+        }
+        // Keep auto-derived IDs aligned when switching model choices
+        const prevSlug = slugifyModelId(prevModel);
+        if (!arr[idx].id || arr[idx].id.includes(prevSlug)) {
+          const prefix = mkind === "judges" ? "judge" : arr[idx].provider.replace(/^vertex_/, "vertex-");
+          const others = new Set(arr.filter((_, i) => i !== idx).map((x) => x.id));
+          let nextId = `${prefix}-${slugifyModelId(chosen)}`;
+          let n = 2;
+          while (others.has(nextId)) {
+            nextId = `${prefix}-${slugifyModelId(chosen)}-${n}`;
+            n += 1;
+          }
+          arr[idx].id = nextId;
+        }
+        renderModelsTable(mkind);
+      } else if (field === "model-custom") {
+        arr[idx].model = el.value.trim();
+        arr[idx]._customModelMode = true;
+      } else {
+        arr[idx][field] = el.value.trim();
+      }
       scheduleValidation();
     });
   });
@@ -1117,22 +1331,23 @@ function collectConfigPayloadFromUI() {
     repeats: parseInt(document.getElementById("cfg-repeats").value, 10) || 1,
     concurrency: parseInt(document.getElementById("cfg-concurrency").value, 10) || 8,
     seed: parseInt(document.getElementById("cfg-seed").value, 10) || 42,
+    insecure_skip_verify: Boolean(document.getElementById("cfg-insecure-skip-verify")?.checked),
   };
 
-  const proj = document.getElementById("cfg-vertex-project").value.trim();
-  const loc = document.getElementById("cfg-vertex-location").value.trim();
-  if (proj || loc) {
-    for (const s of cfg.subjects || []) {
-      if (String(s.provider || "").startsWith("vertex_")) {
-        if (proj) s.project_id = proj;
-        if (loc) s.location = loc;
-      }
+  const proj = document.getElementById("cfg-vertex-project").value.trim() || state.defaultGcpProject;
+  const loc = document.getElementById("cfg-vertex-location").value.trim() || "global";
+  for (const s of cfg.subjects || []) {
+    delete s._customModelMode;
+    if (String(s.provider || "").startsWith("vertex_")) {
+      if (proj) s.project_id = proj;
+      if (loc) s.location = loc;
     }
-    for (const j of (cfg.judging && cfg.judging.judges) || []) {
-      if (String(j.provider || "").startsWith("vertex_")) {
-        if (proj) j.project_id = proj;
-        if (loc) j.location = loc;
-      }
+  }
+  for (const j of (cfg.judging && cfg.judging.judges) || []) {
+    delete j._customModelMode;
+    if (String(j.provider || "").startsWith("vertex_")) {
+      if (proj) j.project_id = proj;
+      if (loc) j.location = loc;
     }
   }
 
@@ -1153,8 +1368,8 @@ function scheduleValidation() {
 
 async function runValidation() {
   if (!state.workingConfig) return false;
-  const mock = document.getElementById("launch-mock-toggle").checked;
-  updateHeaderModeBadge(mock);
+  const mock = false;
+  updateHeaderModeBadge("live");
   const cfgPayload = collectConfigPayloadFromUI();
 
   const box = document.getElementById("validation-summary-box");
@@ -1170,7 +1385,7 @@ async function runValidation() {
     });
     if (res.valid) {
       box.className = "validation-box valid mt-12";
-      titleEl.textContent = res.is_mock ? "Valid Configuration (Mock Safe)" : "Valid Configuration (Live Providers)";
+      titleEl.textContent = "Valid Configuration (Live Providers)";
       const c = res.expected_counts;
       const txNote = c.transcripts_expected > 0 ? ` | ${c.transcripts_expected} A2A transcripts` : "";
       const trajNote = c.trajectories_expected > 0 ? ` | ${c.trajectories_expected} agent trajectories` : "";
@@ -1196,7 +1411,7 @@ async function runValidation() {
 
 async function handleLaunchRun() {
   const runId = document.getElementById("launch-run-id").value.trim();
-  const mock = document.getElementById("launch-mock-toggle").checked;
+  const mock = false;
   const dryRun = document.getElementById("launch-dryrun-toggle").checked;
   const cfgPayload = collectConfigPayloadFromUI();
 
@@ -1240,7 +1455,7 @@ async function handleResumeSelectedRun() {
     showBanner("Select an existing run from the Resume dropdown first.", "error");
     return;
   }
-  const mock = document.getElementById("launch-mock-toggle").checked;
+  const mock = false;
   try {
     const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, {
       method: "POST",
@@ -3025,11 +3240,11 @@ function bindEvents() {
     "cfg-repeats",
     "cfg-concurrency",
     "cfg-seed",
+    "cfg-insecure-skip-verify",
     "cfg-vertex-project",
     "cfg-vertex-location",
     "cfg-gcs-uri",
     "launch-run-id",
-    "launch-mock-toggle",
   ]) {
     const el = document.getElementById(id);
     if (el) el.addEventListener("change", () => scheduleValidation());
@@ -3188,31 +3403,35 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("add-subject-btn").addEventListener("click", () => {
-    const n = (state.workingConfig.subjects || []).length + 1;
-    state.workingConfig.subjects.push({
-      id: `subject-${n}`,
-      provider: "mock",
-      model: `mock-subject-${n}`,
-      family: n % 2 === 0 ? "openai" : "google",
-      temperature: Number(document.getElementById("cfg-temperature").value) || 0.7,
-      max_tokens: 1024,
+  const refreshModelsBtn = document.getElementById("btn-refresh-models");
+  if (refreshModelsBtn) {
+    refreshModelsBtn.addEventListener("click", () => fetchAvailableModels(true));
+  }
+  const vertexProjInput = document.getElementById("cfg-vertex-project");
+  if (vertexProjInput) {
+    vertexProjInput.addEventListener("change", () => {
+      const val = vertexProjInput.value.trim();
+      if (!isPlaceholderGcpProject(val)) {
+        state.defaultGcpProject = val;
+        fetchAvailableModels(false);
+      }
     });
+  }
+
+  document.getElementById("add-subject-btn").addEventListener("click", () => {
+    const subjectCycle = ["vertex_gemini", "vertex_anthropic", "vertex_meta_responses", "vertex_openai_compat", "openai", "anthropic", "gemini"];
+    const idx = (state.workingConfig.subjects || []).length;
+    const provider = subjectCycle[idx % subjectCycle.length];
+    state.workingConfig.subjects.push(buildDefaultModelSpec("subjects", provider, state.workingConfig.subjects));
     renderModelsTable("subjects");
     scheduleValidation();
   });
 
   document.getElementById("add-judge-btn").addEventListener("click", () => {
     const judges = state.workingConfig.judging.judges;
-    const n = judges.length + 1;
-    judges.push({
-      id: `judge-${n}`,
-      provider: "mock",
-      model: `mock-judge-${n}`,
-      family: ["anthropic", "google", "openai", "deepseek"][n % 4],
-      temperature: 0.0,
-      max_tokens: 512,
-    });
+    const judgeCycle = ["vertex_gemini", "vertex_anthropic", "vertex_openai_compat", "vertex_meta_responses", "openai", "anthropic"];
+    const provider = judgeCycle[judges.length % judgeCycle.length];
+    judges.push(buildDefaultModelSpec("judges", provider, judges));
     renderModelsTable("judges");
     scheduleValidation();
   });
@@ -3309,9 +3528,17 @@ async function initApp() {
     if (Array.isArray(presetData.valid_providers)) {
       state.validProviders = presetData.valid_providers;
     }
+    if (presetData.provider_catalog && typeof presetData.provider_catalog === "object") {
+      state.providerCatalog = presetData.provider_catalog;
+    }
+    if (typeof presetData.default_gcp_project === "string") {
+      state.defaultGcpProject = presetData.default_gcp_project;
+    }
+    renderModelsDiscoveryStatus({ default_gcp_project: state.defaultGcpProject, live_providers_count: 0 });
     if (state.presets.length > 0) {
       selectPreset("default");
     }
+    fetchAvailableModels(false);
     await refreshRunsList(false);
     if (state.runs.length > 0) {
       const preferred =

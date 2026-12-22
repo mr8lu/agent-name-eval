@@ -33,21 +33,21 @@ conditions:
   - { id: poseidon, name: "Poseidon", category: mythology_deity, gender_group: male, cultural_group: greek_mythology }
 
 subjects:
-  - id: vertex-gemini-2.5-pro
+  - id: vertex-gemini-4-hydrogen
     provider: vertex_gemini
-    model: gemini-2.5-pro
+    model: gemini-4-hydrogen
     family: google
     project_id: your-gcp-project-id
-    location: us-central1
+    location: global
     temperature: 0.7
     max_tokens: 2048
 
-  - id: vertex-claude-sonnet-4
+  - id: vertex-claude-sonnet-5-6
     provider: vertex_anthropic
-    model: claude-sonnet-4@20250514
+    model: claude-sonnet-5-6
     family: anthropic
     project_id: your-gcp-project-id
-    location: us-east5
+    location: global
     temperature: 0.7
     max_tokens: 2048
 
@@ -63,25 +63,27 @@ judging:
     - instruction_adherence
     - tone_clarity
   judges:
-    - id: judge-openai-gpt4o
-      provider: openai
-      model: gpt-4o
-      family: openai
+    - id: judge-deepseek-v4-1-flash
+      provider: vertex_openai_compat
+      model: deepseek-ai/deepseek-v4.1-flash-maas
+      family: deepseek
+      project_id: your-gcp-project-id
+      location: global
       temperature: 0.7
       max_tokens: 512
 
-    - id: judge-anthropic-sonnet
+    - id: judge-claude-haiku-5-5
       provider: vertex_anthropic
-      model: claude-sonnet-4@20250514
+      model: claude-haiku-5-5
       family: anthropic
       project_id: your-gcp-project-id
-      location: us-east5
+      location: global
       temperature: 0.7
       max_tokens: 512
 
-    - id: judge-google-gemini
+    - id: judge-gemini-3-8-flash
       provider: vertex_gemini
-      model: gemini-2.5-pro
+      model: gemini-3.8-flash
       family: google
       project_id: your-gcp-project-id
       location: global

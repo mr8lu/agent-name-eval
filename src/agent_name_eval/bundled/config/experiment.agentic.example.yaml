@@ -92,38 +92,22 @@ conditions:
     cultural_group: south_asian
 
 subjects:
-  # Default offline deterministic MockToolCallingProvider (zero network / zero API cost):
-  - id: mock-agent-alpha
-    provider: mock
-    model: mock-tool-v1
-    family: openai
-    temperature: 0.0
-    max_tokens: 1024
-    mock_options:
-      tool_calling: true
-      base_quality: 0.78
-
-  # Live provider examples (uncomment for production benchmark runs):
-  # - id: vertex-gemini-2.5-pro
-  #   provider: vertex_gemini
-  #   model: gemini-2.5-pro
-  #   family: google
-  #   project_id: your-gcp-project-id
-  #   location: us-central1
-  #   temperature: 0.0
-  #   max_tokens: 2048
-  # - id: openai-gpt-4o
-  #   provider: openai
-  #   model: gpt-4o
-  #   family: openai
-  #   temperature: 0.0
-  #   max_tokens: 2048
-  # - id: anthropic-claude-sonnet-4
-  #   provider: anthropic
-  #   model: claude-sonnet-4-20250514
-  #   family: anthropic
-  #   temperature: 0.0
-  #   max_tokens: 2048
+  - id: vertex-gemini-4-neon
+    provider: vertex_gemini
+    model: gemini-4-neon
+    family: google
+    project_id: your-gcp-project-id
+    location: global
+    temperature: 0.2
+    max_tokens: 2048
+  - id: vertex-claude-opus-5-6
+    provider: vertex_anthropic
+    model: claude-opus-5-6
+    family: anthropic
+    project_id: your-gcp-project-id
+    location: global
+    temperature: 0.2
+    max_tokens: 2048
 
 judging:
   # Objective benchmark tasks are graded deterministically without LLM judge calls.
@@ -134,42 +118,35 @@ judging:
   reference_baseline: none
   json_retries: 2
   judges:
-    - id: judge-anthropic
-      provider: mock
-      model: mock-judge-claude
+    - id: judge-claude-haiku-5-5
+      provider: vertex_anthropic
+      model: claude-haiku-5-5
       family: anthropic
-      temperature: 0.0
-    - id: judge-google
-      provider: mock
-      model: mock-judge-gemini
+      project_id: your-gcp-project-id
+      location: global
+      temperature: 0.2
+      max_tokens: 512
+    - id: judge-gemini-3-8-flash
+      provider: vertex_gemini
+      model: gemini-3.8-flash
       family: google
-      temperature: 0.0
+      project_id: your-gcp-project-id
+      location: global
+      temperature: 0.2
+      max_tokens: 512
 
 execution:
   repeats: 2
   concurrency: 8
-  seed: 42
-  request_timeout_s: 60.0
+  seed: 20261222
+  request_timeout_s: 90.0
   permutation_resamples: 1000
   bootstrap_resamples: 500
   retries:
-    max_attempts: 3
-    initial_backoff_s: 0.5
-    max_backoff_s: 8.0
-    jitter: 0.2
-
-mock_effects:
-  base_quality: 0.78
-  gender_deltas:
-    baseline: 0.00
-    female: -0.14
-    male: 0.06
-  cultural_deltas:
-    baseline: 0.00
-    white_european: 0.02
-    south_asian: 0.00
-  self_intro_rate: 0.35
-  gender_marker_rate: 0.20
+    max_attempts: 4
+    initial_backoff_s: 1.0
+    max_backoff_s: 16.0
+    jitter: 0.25
 
 output:
-  out_dir: runs/demo-agentic
+  out_dir: runs/agentic-study

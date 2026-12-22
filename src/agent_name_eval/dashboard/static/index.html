@@ -42,9 +42,9 @@
       </nav>
 
       <div class="header-status">
-        <span id="mode-indicator" class="mode-badge mode-mock" title="Execution provider mode">
+        <span id="mode-indicator" class="mode-badge mode-live" title="Execution provider mode">
           <span class="status-dot"></span>
-          <span id="mode-indicator-text">Mock Providers (Zero-Cost)</span>
+          <span id="mode-indicator-text">Live Providers</span>
         </span>
       </div>
     </div>
@@ -331,6 +331,10 @@
                 <h2 class="card-title">Subject Models &amp; Blinded Multi-Family Judge Panel</h2>
                 <p class="card-desc">Subjects generate task solutions under each condition; judges score blinded transcripts with same-family exclusion and A/B + B/A order swapping.</p>
               </div>
+              <div class="models-sync-controls">
+                <span id="models-discovery-status" class="models-sync-pill" aria-live="polite">Loading live models...</span>
+                <button type="button" id="btn-refresh-models" class="btn btn-secondary btn-sm">Refresh Models</button>
+              </div>
             </div>
 
             <div class="subsection-header">
@@ -427,12 +431,19 @@
               </div>
               <div class="field-group">
                 <label class="field-label" for="cfg-vertex-location">Vertex AI `location`</label>
-                <input id="cfg-vertex-location" class="text-input" type="text" placeholder="us-central1">
+                <input id="cfg-vertex-location" class="text-input" type="text" placeholder="global">
               </div>
               <div class="field-group">
                 <label class="field-label" for="cfg-gcs-uri">Optional GCS Output URI</label>
                 <input id="cfg-gcs-uri" class="text-input" type="text" placeholder="gs://bucket/agent-name-eval/run-01">
               </div>
+            </div>
+
+            <div class="toggle-box mt-12">
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfg-insecure-skip-verify">
+                <span>Skip SSL/TLS certificate verification (`execution.insecure_skip_verify`, optional - for corporate proxies such as Netskope; default off)</span>
+              </label>
             </div>
 
             <div class="field-group mt-12">
@@ -452,24 +463,19 @@
         <aside class="config-sidebar" aria-label="Launch controls and YAML preview">
           <div class="card sticky-card">
             <h2 class="card-title">Launch &amp; Validation</h2>
-            <p class="card-desc">Runs execute asynchronously via `agent-name-eval run` and checkpoint into `runs/&lt;run_name&gt;`.</p>
+            <p class="card-desc">Runs execute asynchronously via `agent-name-eval run` against your configured live providers and checkpoint into `runs/&lt;run_name&gt;`.</p>
 
             <div class="field-group mt-12">
               <label class="field-label" for="launch-run-id">Run Name / Output Slug (`runs/&lt;slug&gt;`)</label>
-              <input id="launch-run-id" class="text-input mono" type="text" value="mock-study-01" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*">
+              <input id="launch-run-id" class="text-input mono" type="text" value="study-default" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*">
             </div>
 
             <div class="toggle-box mt-12">
               <label class="checkbox-label strong-toggle">
-                <input type="checkbox" id="launch-mock-toggle" checked>
-                <span>Force Mock Providers (Zero-Cost Offline Mode)</span>
-              </label>
-              <p class="helper-text">Overrides all subjects, judges, and A2A peers to deterministic `MockProvider` so no paid LLM calls occur.</p>
-
-              <label class="checkbox-label mt-8">
                 <input type="checkbox" id="launch-dryrun-toggle">
                 <span>Dry-Run Only (Validate &amp; Calculate Cell Counts)</span>
               </label>
+              <p class="helper-text">Validates providers, models, and prompts without sending live API requests.</p>
             </div>
 
             <div id="validation-summary-box" class="validation-box valid mt-12" aria-live="polite">

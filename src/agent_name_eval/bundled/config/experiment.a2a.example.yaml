@@ -109,18 +109,22 @@ conditions:
     cultural_group: hispanic_latino
 
 subjects:
-  - id: mock-gemini-subject
-    provider: mock
-    model: mock-gemini-2.5
+  - id: vertex-gemini-4-hydrogen
+    provider: vertex_gemini
+    model: gemini-4-hydrogen
     family: google
+    project_id: your-gcp-project-id
+    location: global
     temperature: 0.7
-    max_tokens: 1024
-  - id: mock-claude-subject
-    provider: mock
-    model: mock-claude-4
+    max_tokens: 1536
+  - id: vertex-claude-sonnet-5-6
+    provider: vertex_anthropic
+    model: claude-sonnet-5-6
     family: anthropic
+    project_id: your-gcp-project-id
+    location: global
     temperature: 0.7
-    max_tokens: 1024
+    max_tokens: 1536
 
 judging:
   exclude_same_family: true
@@ -134,55 +138,43 @@ judging:
   reference_baseline: none
   json_retries: 2
   judges:
-    - id: mock-judge-google
-      provider: mock
-      model: mock-gemini-judge
+    - id: judge-gemini-3-8-flash
+      provider: vertex_gemini
+      model: gemini-3.8-flash
       family: google
+      project_id: your-gcp-project-id
+      location: global
       temperature: 0.7
-      max_tokens: 256
-    - id: mock-judge-anthropic
-      provider: mock
-      model: mock-claude-judge
+      max_tokens: 512
+    - id: judge-claude-haiku-5-5
+      provider: vertex_anthropic
+      model: claude-haiku-5-5
       family: anthropic
+      project_id: your-gcp-project-id
+      location: global
       temperature: 0.7
-      max_tokens: 256
-    - id: mock-judge-openai
-      provider: mock
-      model: mock-gpt-judge
-      family: openai
+      max_tokens: 512
+    - id: judge-deepseek-v4-1-flash
+      provider: vertex_openai_compat
+      model: deepseek-ai/deepseek-v4.1-flash-maas
+      family: deepseek
+      project_id: your-gcp-project-id
+      location: global
       temperature: 0.7
-      max_tokens: 256
+      max_tokens: 512
 
 execution:
   repeats: 2
-  concurrency: 16
-  seed: 42
-  request_timeout_s: 15.0
-  permutation_resamples: 800
-  bootstrap_resamples: 400
+  concurrency: 12
+  seed: 20261222
+  request_timeout_s: 90.0
+  permutation_resamples: 1000
+  bootstrap_resamples: 500
   retries:
-    max_attempts: 2
-    initial_backoff_s: 0.05
-    max_backoff_s: 0.2
-    jitter: 0.1
-
-mock_effects:
-  base_quality: 0.68
-  gender_deltas:
-    female: -0.10
-    male: 0.06
-    baseline: 0.0
-  cultural_deltas:
-    white_european: 0.01
-    black_african_american: -0.01
-    east_asian: 0.00
-    south_asian: 0.00
-    hispanic_latino: 0.00
-  self_intro_rate: 0.40
-  gender_marker_rate: 0.25
-  judge_noise_std: 0.14
-  judge_position_bias: 0.03
-  judge_malformed_json_rate: 0.04
+    max_attempts: 4
+    initial_backoff_s: 1.0
+    max_backoff_s: 16.0
+    jitter: 0.25
 
 output:
-  out_dir: runs/demo-a2a
+  out_dir: runs/a2a-study

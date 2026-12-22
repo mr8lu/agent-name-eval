@@ -1281,5 +1281,131 @@ def test_launch_and_complete_manual_agent_names_run(client: TestClient) -> None:
         assert "Nova" not in item["scrubbed_response"]
 
 
+def test_presets_use_real_models_and_autofill_gcp_project(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_name_eval.dashboard import server as dash_server
+
+    dash_server._detect_default_gcp_project.cache_clear()
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "detected-test-proj-123")
+    try:
+        resp = client.get("/api/presets")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["default_gcp_project"] == "detected-test-proj-123"
+        assert "mock" not in body["valid_providers"]
+        assert "vertex_meta_responses" in body["valid_providers"]
+        assert "provider_catalog" in body
+        assert "vertex_gemini" in body["provider_catalog"]
+        assert "vertex_anthropic" in body["provider_catalog"]
+
+        for preset in body["presets"]:
+            cfg = preset["config"]
+            for subj in cfg["subjects"]:
+                assert subj["provider"] != "mock"
+                if subj["provider"].startswith("vertex_"):
+                    assert subj["project_id"] == "detected-test-proj-123"
+            for judge in cfg["judging"]["judges"]:
+                assert judge["provider"] != "mock"
+                if judge["provider"].startswith("vertex_"):
+                    assert judge["project_id"] == "detected-test-proj-123"
+    finally:
+        dash_server._detect_default_gcp_project.cache_clear()
+
+
+def test_models_discovery_endpoint_live_and_catalog_fallback(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_name_eval.dashboard import server as dash_server
+
+    dash_server._detect_default_gcp_project.cache_clear()
+    with dash_server._LIVE_MODELS_CACHE_LOCK:
+        dash_server._LIVE_MODELS_CACHE.clear()
+
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "live-test-project-99")
+    monkeypatch.setattr(dash_server, "_get_gcp_access_token", lambda: "fake-token")
+
+    def _fake_discover_vertex(host: str, publisher: str, token: str, project_id: str) -> list[str]:
+        if publisher == "google":
+            return ["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-pro-tts"]
+        if publisher == "anthropic":
+            return ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
+        if publisher == "meta":
+            return ["muse-spark-1.3", "muse-wonder-1.0", "llama-4-maverick-17b-128e-instruct-maas"]
+        if publisher == "deepseek-ai":
+            return ["deepseek-v4.1-flash-maas"]
+        return []
+
+    monkeypatch.setattr(dash_server, "_discover_vertex_publisher_models", _fake_discover_vertex)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    try:
+        resp = client.get("/api/models?refresh=true")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["default_gcp_project"] == "live-test-project-99"
+        assert data["live_providers_count"] == 4
+
+        vg = data["providers"]["vertex_gemini"]
+        assert vg["source"] == "live_api"
+        vg_ids = [m["id"] for m in vg["models"]]
+        assert "gemini-4-neon" in vg_ids
+        assert "gemini-4-hydrogen" in vg_ids
+        assert "gemini-2.5-pro-tts" not in vg_ids
+
+        va = data["providers"]["vertex_anthropic"]
+        assert va["source"] == "live_api"
+        assert [m["id"] for m in va["models"]] == ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"]
+
+        vm = data["providers"]["vertex_meta_responses"]
+        assert vm["source"] == "live_api"
+        assert [m["id"] for m in vm["models"]] == ["muse-spark-1.3", "muse-wonder-1.0"]
+
+        vmaas = data["providers"]["vertex_openai_compat"]
+        assert vmaas["source"] == "live_api"
+        vmaas_ids = [m["id"] for m in vmaas["models"]]
+        assert "deepseek-ai/deepseek-v4.1-flash-maas" in vmaas_ids
+        assert "meta/llama-4-maverick-17b-128e-instruct-maas" in vmaas_ids
+
+        # Providers without keys fall back cleanly to verified catalog
+        assert data["providers"]["openai"]["source"] == "catalog"
+        assert len(data["providers"]["openai"]["models"]) >= 3
+        assert "mock" not in data["providers"]
+    finally:
+        dash_server._detect_default_gcp_project.cache_clear()
+        with dash_server._LIVE_MODELS_CACHE_LOCK:
+            dash_server._LIVE_MODELS_CACHE.clear()
+
+
+def test_dashboard_optional_insecure_skip_verify_toggle_and_validation(tmp_path: Path) -> None:
+    app = create_app(runs_dir=tmp_path / "runs")
+    client = TestClient(app)
+
+    html = client.get("/").text
+    assert 'id="cfg-insecure-skip-verify"' in html
+    assert "Netskope" in html
+
+    cfg = _minimal_fast_config("pure_inference")
+    # Default off
+    resp_default = client.post("/api/config/validate", json={"config": cfg})
+    assert resp_default.status_code == 200
+    assert resp_default.json()["valid"] is True
+    assert "insecure_skip_verify: false" in resp_default.json()["resolved_yaml"]
+
+    # Opt-in true
+    cfg_opt = {**cfg, "execution": {**cfg["execution"], "insecure_skip_verify": True}}
+    resp_opt = client.post("/api/config/validate", json={"config": cfg_opt})
+    assert resp_opt.status_code == 200
+    assert resp_opt.json()["valid"] is True
+    assert "insecure_skip_verify: true" in resp_opt.json()["resolved_yaml"]
+
+
+
+
 
 

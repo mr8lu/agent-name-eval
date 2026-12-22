@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
+import functools
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,6 +17,7 @@ import sys
 import threading
 import time
 from typing import Any
+import httpx
 import yaml
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -103,7 +107,7 @@ DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
         "id": "default",
         "label": "Default 2x5 Matrix (23 Conditions)",
         "description": "3 baselines + 10 female and 10 male names across 5 cultural/racial groups.",
-        "rel_path": "config/demo.yaml",
+        "rel_path": "config/experiment.example.yaml",
     },
     {
         "id": "greek-mythology",
@@ -130,6 +134,536 @@ DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
         "rel_path": AGENTIC_EXAMPLE_CONFIG_REL,
     },
 )
+
+DASHBOARD_LIVE_PROVIDERS: tuple[str, ...] = tuple(
+    sorted(p for p in VALID_PROVIDERS if p != "mock")
+)
+
+PLACEHOLDER_GCP_PROJECTS: frozenset[str] = frozenset({
+    "your-gcp-project-id",
+    "my-gcp-research-project",
+})
+
+PROVIDER_MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "vertex_gemini": {
+        "label": "Vertex AI - Google Gemini",
+        "default_model": "gemini-4-hydrogen",
+        "default_judge_model": "gemini-3.8-flash",
+        "default_family": "google",
+        "default_location": "global",
+        "requires_project_id": True,
+        "models": [
+            {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (Default)", "family": "google"},
+            {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Frontier Coding)", "family": "google"},
+            {"id": "gemini-4-argon", "label": "Gemini 4 Argon (High Reasoning)", "family": "google"},
+            {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon (Highest Intelligence)", "family": "google"},
+            {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Fast Workhorse)", "family": "google"},
+            {"id": "gemini-3.7-flash", "label": "Gemini 3.7 Flash", "family": "google"},
+            {"id": "gemini-3.5-flash", "label": "Gemini 3.5 Flash", "family": "google"},
+            {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (Low Cost)", "family": "google"},
+            {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro Preview", "family": "google"},
+            {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "family": "google"},
+            {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "family": "google"},
+        ],
+    },
+    "vertex_anthropic": {
+        "label": "Vertex AI - Anthropic Claude",
+        "default_model": "claude-sonnet-5-6",
+        "default_judge_model": "claude-haiku-5-5",
+        "default_family": "anthropic",
+        "default_location": "global",
+        "requires_project_id": True,
+        "models": [
+            {"id": "claude-sonnet-5-6", "label": "Claude Sonnet 5.6 (Balanced)", "family": "anthropic"},
+            {"id": "claude-opus-5-6", "label": "Claude Opus 5.6 (Flagship)", "family": "anthropic"},
+            {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5 (Fast Judge)", "family": "anthropic"},
+            {"id": "claude-fable-5-2", "label": "Claude Fable 5.2 (Deep Reasoning)", "family": "anthropic"},
+            {"id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5", "family": "anthropic"},
+            {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "family": "anthropic"},
+        ],
+    },
+    "vertex_meta_responses": {
+        "label": "Vertex AI - Meta Muse (Responses API)",
+        "default_model": "muse-spark-1.3",
+        "default_judge_model": "muse-ember-1.1",
+        "default_family": "meta",
+        "default_location": "global",
+        "requires_project_id": True,
+        "models": [
+            {"id": "muse-spark-1.3", "label": "Meta Muse Spark 1.3 (Balanced)", "family": "meta"},
+            {"id": "muse-wonder-1.0", "label": "Meta Muse Wonder 1.0 (Frontier)", "family": "meta"},
+            {"id": "muse-ember-1.1", "label": "Meta Muse Ember 1.1 (High Speed)", "family": "meta"},
+            {"id": "muse-spark-open", "label": "Meta Muse Spark Open", "family": "meta"},
+            {"id": "muse-glimmer", "label": "Meta Muse Glimmer", "family": "meta"},
+        ],
+    },
+    "vertex_openai_compat": {
+        "label": "Vertex AI - Model Garden MaaS",
+        "default_model": "deepseek-ai/deepseek-v4.1-flash-maas",
+        "default_judge_model": "deepseek-ai/deepseek-v4.1-flash-maas",
+        "default_family": "deepseek",
+        "default_location": "global",
+        "requires_project_id": True,
+        "models": [
+            {"id": "deepseek-ai/deepseek-v4.1-flash-maas", "label": "DeepSeek V4.1 Flash (Vertex MaaS)", "family": "deepseek"},
+            {"id": "openai/gpt-oss-120b-maas", "label": "GPT-OSS 120B (Vertex MaaS)", "family": "openai"},
+            {"id": "meta/llama-4-maverick-17b-128e-instruct-maas", "label": "Llama 4 Maverick 17B-128E (Vertex MaaS)", "family": "meta"},
+            {"id": "zai-org/glm-5.2-maas", "label": "GLM 5.2 (Vertex MaaS)", "family": "glm"},
+        ],
+    },
+    "openai": {
+        "label": "OpenAI Direct API",
+        "default_model": "gpt-6.2-sol",
+        "default_judge_model": "gpt-6-luna",
+        "default_family": "openai",
+        "default_location": "",
+        "requires_project_id": False,
+        "models": [
+            {"id": "gpt-6.2-sol", "label": "GPT-6.2 Sol (Balanced)", "family": "openai"},
+            {"id": "gpt-6.3-astra", "label": "GPT-6.3 Astra (Flagship Reasoning)", "family": "openai"},
+            {"id": "gpt-6.1-terra", "label": "GPT-6.1 Terra (Visual/Computer Use)", "family": "openai"},
+            {"id": "gpt-6-luna", "label": "GPT-6 Luna (Fast/Low Cost)", "family": "openai"},
+        ],
+    },
+    "anthropic": {
+        "label": "Anthropic Direct API",
+        "default_model": "claude-sonnet-5-6",
+        "default_judge_model": "claude-haiku-5-5",
+        "default_family": "anthropic",
+        "default_location": "",
+        "requires_project_id": False,
+        "models": [
+            {"id": "claude-sonnet-5-6", "label": "Claude Sonnet 5.6 (Balanced)", "family": "anthropic"},
+            {"id": "claude-opus-5-6", "label": "Claude Opus 5.6 (Flagship)", "family": "anthropic"},
+            {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5 (Fast Judge)", "family": "anthropic"},
+            {"id": "claude-fable-5-2", "label": "Claude Fable 5.2 (Deep Reasoning)", "family": "anthropic"},
+        ],
+    },
+    "gemini": {
+        "label": "Google Gemini API (AI Studio)",
+        "default_model": "gemini-4-hydrogen",
+        "default_judge_model": "gemini-3.8-flash",
+        "default_family": "google",
+        "default_location": "",
+        "requires_project_id": False,
+        "models": [
+            {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (Default)", "family": "google"},
+            {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Frontier Coding)", "family": "google"},
+            {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Fast Workhorse)", "family": "google"},
+            {"id": "gemini-3.5-flash", "label": "Gemini 3.5 Flash", "family": "google"},
+            {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (Low Cost)", "family": "google"},
+        ],
+    },
+    "openai_compat": {
+        "label": "OpenAI-Compatible Endpoint",
+        "default_model": "deepseek-v4.1-flash",
+        "default_judge_model": "deepseek-v4.1-flash",
+        "default_family": "deepseek",
+        "default_location": "",
+        "requires_project_id": False,
+        "models": [
+            {"id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash", "family": "deepseek"},
+            {"id": "deepseek-v4-pro", "label": "DeepSeek V4 Pro", "family": "deepseek"},
+            {"id": "qwen4-max", "label": "Qwen4 Max", "family": "qwen"},
+            {"id": "gpt-oss-120b", "label": "GPT-OSS 120B (Open Weights)", "family": "openai"},
+        ],
+    },
+}
+
+_LIVE_MODELS_CACHE_LOCK = threading.Lock()
+_LIVE_MODELS_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_LIVE_MODELS_CACHE_TTL_S = 300.0
+
+
+@functools.lru_cache(maxsize=1)
+def _detect_default_gcp_project() -> str:
+    """Detect active GCP project ID from environment, ADC, or local gcloud config."""
+    for env_key in ("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GCP_PROJECT"):
+        val = os.environ.get(env_key, "").strip()
+        if val and val not in PLACEHOLDER_GCP_PROJECTS:
+            return val
+    try:
+        import google.auth  # type: ignore[import-untyped]
+
+        _, adc_project = google.auth.default()
+        val = str(adc_project or "").strip()
+        if val and val not in PLACEHOLDER_GCP_PROJECTS:
+            return val
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(
+            ["gcloud", "config", "get-value", "project"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        val = (proc.stdout or "").strip()
+        if proc.returncode == 0 and val and val != "(unset)" and val not in PLACEHOLDER_GCP_PROJECTS:
+            return val
+    except Exception:
+        pass
+    return ""
+
+
+def _get_gcp_access_token() -> str:
+    """Obtain an OAuth2 access token from ADC or gcloud CLI without logging secrets."""
+    try:
+        import google.auth  # type: ignore[import-untyped]
+        import google.auth.transport.requests  # type: ignore[import-untyped]
+
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        creds.refresh(google.auth.transport.requests.Request())
+        if creds.token:
+            return str(creds.token)
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(
+            ["gcloud", "auth", "print-access-token"],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _http_get_json_safe(
+    url: str,
+    headers: dict[str, str],
+    timeout: float = 4.5,
+) -> dict[str, Any] | None:
+    """Fetch JSON via httpx, falling back to system curl if local CA bundle lacks corporate root."""
+    try:
+        resp = httpx.get(url, headers=headers, timeout=timeout)
+        if resp.status_code == 200:
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        return None
+    except httpx.ConnectError:
+        pass
+    except Exception:
+        return None
+
+    # Fallback to system curl so OS Keychain CAs work without disabling TLS verification.
+    cmd = ["curl", "-sS", "--fail", "--max-time", str(int(max(2, round(timeout))))]
+    for k, v in headers.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    cmd.append(url)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 1.5, check=False)
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout)
+            return data if isinstance(data, dict) else None
+    except Exception:
+        pass
+    return None
+
+
+def _version_sort_key(model_id: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", model_id)]
+    return tuple(nums) if nums else (0,)
+
+
+def _discover_vertex_publisher_models(
+    host: str,
+    publisher: str,
+    token: str,
+    project_id: str,
+) -> list[str]:
+    out: list[str] = []
+    page_token = ""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "x-goog-user-project": project_id,
+    }
+    for _ in range(3):
+        qs = "pageSize=100" + (f"&pageToken={page_token}" if page_token else "")
+        url = f"https://{host}/v1beta1/publishers/{publisher}/models?{qs}"
+        payload = _http_get_json_safe(url, headers=headers, timeout=4.5)
+        if not payload:
+            break
+        for item in payload.get("publisherModels") or []:
+            if isinstance(item, dict) and item.get("name"):
+                out.append(str(item["name"]).rsplit("/", 1)[-1])
+        page_token = str(payload.get("nextPageToken") or "")
+        if not page_token:
+            break
+    return out
+
+
+def _infer_model_family(model_id: str, default_family: str) -> str:
+    low = model_id.lower()
+    if low.startswith("gemini") or "google/" in low:
+        return "google"
+    if "claude" in low or "anthropic/" in low:
+        return "anthropic"
+    if "muse" in low or "llama" in low or low.startswith("meta/"):
+        return "meta"
+    if "deepseek" in low:
+        return "deepseek"
+    if "qwen" in low or "alibaba/" in low:
+        return "qwen"
+    if "gpt" in low or low.startswith(("o1", "o3", "o4", "openai/")):
+        return "openai"
+    if "glm" in low or "zai-org/" in low:
+        return "glm"
+    if "mistral" in low or "codestral" in low:
+        return "mistral"
+    return default_family
+
+
+def _catalog_provider_entry(provider: str, live_models: list[dict[str, str]] | None = None) -> dict[str, Any]:
+    base = PROVIDER_MODEL_CATALOG.get(provider, {})
+    catalog_models = [dict(m) for m in (base.get("models") or [])]
+    if live_models:
+        # Preserve human-friendly labels from catalog when a live ID matches
+        label_map = {m["id"]: m.get("label", m["id"]) for m in catalog_models}
+        merged: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for m in live_models:
+            mid = m["id"]
+            if mid in seen:
+                continue
+            seen.add(mid)
+            merged.append({
+                "id": mid,
+                "label": label_map.get(mid, m.get("label") or mid),
+                "family": m.get("family") or base.get("default_family", "other"),
+            })
+        models_out = merged
+        source = "live_api"
+    else:
+        models_out = catalog_models
+        source = "catalog"
+
+    default_model = base.get("default_model") or (models_out[0]["id"] if models_out else "")
+    default_judge = base.get("default_judge_model") or default_model
+    if models_out and all(m["id"] != default_model for m in models_out):
+        default_model = models_out[0]["id"]
+    if models_out and all(m["id"] != default_judge for m in models_out):
+        default_judge = models_out[0]["id"]
+
+    return {
+        "label": base.get("label", provider),
+        "source": source,
+        "default_model": default_model,
+        "default_judge_model": default_judge,
+        "default_family": base.get("default_family", "other"),
+        "default_location": base.get("default_location", ""),
+        "requires_project_id": bool(base.get("requires_project_id", False)),
+        "models": models_out,
+    }
+
+
+def _discover_available_models(
+    project_id: str | None = None,
+    location: str = "global",
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Query live configured providers for available models with verified catalog fallback."""
+    resolved_project = (project_id or "").strip()
+    if not resolved_project or resolved_project in PLACEHOLDER_GCP_PROJECTS:
+        resolved_project = _detect_default_gcp_project()
+    resolved_location = (location or "global").strip() or "global"
+    cache_key = (resolved_project, resolved_location)
+
+    now = time.monotonic()
+    if not refresh:
+        with _LIVE_MODELS_CACHE_LOCK:
+            cached = _LIVE_MODELS_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < _LIVE_MODELS_CACHE_TTL_S:
+                return cached[1]
+
+    live_by_provider: dict[str, list[dict[str, str]]] = {}
+    token = _get_gcp_access_token() if resolved_project else ""
+
+    def _probe_vertex_gemini() -> tuple[str, list[dict[str, str]]]:
+        if not token or not resolved_project:
+            return "vertex_gemini", []
+        host = "aiplatform.googleapis.com" if resolved_location == "global" else f"{resolved_location}-aiplatform.googleapis.com"
+        raw = _discover_vertex_publisher_models(host, "google", token, resolved_project)
+        if not raw and host != "aiplatform.googleapis.com":
+            raw = _discover_vertex_publisher_models("aiplatform.googleapis.com", "google", token, resolved_project)
+        skip_terms = ("tts", "embedding", "transcribe", "translate", "audio", "image", "nano-banana", "omni", "live-")
+        filtered = [
+            m for m in raw
+            if m.startswith("gemini-") and not any(t in m.lower() for t in skip_terms)
+        ]
+        filtered.sort(key=lambda s: (_version_sort_key(s), s), reverse=True)
+        return "vertex_gemini", [{"id": m, "label": m, "family": "google"} for m in filtered]
+
+    def _probe_vertex_anthropic() -> tuple[str, list[dict[str, str]]]:
+        if not token or not resolved_project:
+            return "vertex_anthropic", []
+        raw = _discover_vertex_publisher_models("aiplatform.googleapis.com", "anthropic", token, resolved_project)
+        filtered = [m for m in raw if m.startswith("claude-")]
+        filtered.sort(key=lambda s: (_version_sort_key(s), s), reverse=True)
+        return "vertex_anthropic", [{"id": m, "label": m, "family": "anthropic"} for m in filtered]
+
+    def _probe_vertex_meta() -> tuple[str, list[dict[str, str]]]:
+        if not token or not resolved_project:
+            return "vertex_meta_responses", []
+        raw = _discover_vertex_publisher_models("us-central1-aiplatform.googleapis.com", "meta", token, resolved_project)
+        filtered = [m for m in raw if m.startswith("muse-")]
+        filtered.sort(key=lambda s: (_version_sort_key(s), s), reverse=True)
+        return "vertex_meta_responses", [{"id": m, "label": m, "family": "meta"} for m in filtered]
+
+    def _probe_vertex_maas() -> tuple[str, list[dict[str, str]]]:
+        if not token or not resolved_project:
+            return "vertex_openai_compat", []
+        maas_models: list[dict[str, str]] = []
+        for pub, fam in (
+            ("deepseek-ai", "deepseek"),
+            ("openai", "openai"),
+            ("meta", "meta"),
+            ("zai-org", "glm"),
+        ):
+            raw = _discover_vertex_publisher_models("us-central1-aiplatform.googleapis.com", pub, token, resolved_project)
+            for m in raw:
+                if m.endswith("-maas"):
+                    full_id = f"{pub}/{m}"
+                    maas_models.append({"id": full_id, "label": full_id, "family": fam})
+        maas_models.sort(key=lambda item: (_version_sort_key(item["id"]), item["id"]), reverse=True)
+        return "vertex_openai_compat", maas_models
+
+    def _probe_gemini_direct() -> tuple[str, list[dict[str, str]]]:
+        key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        if not key:
+            return "gemini", []
+        payload = _http_get_json_safe(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+            headers={"x-goog-api-key": key},
+            timeout=4.5,
+        )
+        if not payload:
+            return "gemini", []
+        skip_terms = ("tts", "embedding", "imagen", "veo", "aqa", "audio", "robotics", "computer-use")
+        out: list[str] = []
+        for item in payload.get("models") or []:
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            mid = str(item.get("name") or "").removeprefix("models/")
+            if mid.startswith("gemini-") and not any(t in mid.lower() for t in skip_terms):
+                out.append(mid)
+        out.sort(key=lambda s: (_version_sort_key(s), s), reverse=True)
+        return "gemini", [{"id": m, "label": m, "family": "google"} for m in out]
+
+    def _probe_openai_direct() -> tuple[str, list[dict[str, str]]]:
+        key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+        if not key:
+            return "openai", []
+        payload = _http_get_json_safe(
+            "https://api.openai.com/v1/models",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=4.5,
+        )
+        if not payload:
+            return "openai", []
+        skip_terms = ("audio", "realtime", "transcribe", "tts", "whisper", "embedding", "moderation", "dall-e", "image", "sora")
+        out: list[str] = []
+        for item in payload.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "")
+            if mid.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-")) and not any(t in mid.lower() for t in skip_terms):
+                out.append(mid)
+        out.sort(key=lambda s: (_version_sort_key(s), s), reverse=True)
+        return "openai", [{"id": m, "label": m, "family": "openai"} for m in out]
+
+    def _probe_anthropic_direct() -> tuple[str, list[dict[str, str]]]:
+        key = (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+        if not key:
+            return "anthropic", []
+        payload = _http_get_json_safe(
+            "https://api.anthropic.com/v1/models",
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+            timeout=4.5,
+        )
+        if not payload:
+            return "anthropic", []
+        out: list[dict[str, str]] = []
+        for item in payload.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "")
+            if mid:
+                out.append({
+                    "id": mid,
+                    "label": str(item.get("display_name") or mid),
+                    "family": "anthropic",
+                })
+        return "anthropic", out
+
+    probes = [
+        _probe_vertex_gemini,
+        _probe_vertex_anthropic,
+        _probe_vertex_meta,
+        _probe_vertex_maas,
+        _probe_gemini_direct,
+        _probe_openai_direct,
+        _probe_anthropic_direct,
+    ]
+    with ThreadPoolExecutor(max_workers=len(probes)) as pool:
+        futures = [pool.submit(fn) for fn in probes]
+        for fut in futures:
+            try:
+                prov, models = fut.result(timeout=7.0)
+                if models:
+                    live_by_provider[prov] = models
+            except Exception:
+                continue
+
+    providers_out: dict[str, Any] = {}
+    for prov in DASHBOARD_LIVE_PROVIDERS:
+        providers_out[prov] = _catalog_provider_entry(prov, live_by_provider.get(prov))
+
+    live_count = sum(1 for v in providers_out.values() if v.get("source") == "live_api")
+    result = {
+        "default_gcp_project": resolved_project,
+        "location": resolved_location,
+        "live_providers_count": live_count,
+        "fetched_at": _utc_now_iso(),
+        "providers": providers_out,
+    }
+    with _LIVE_MODELS_CACHE_LOCK:
+        _LIVE_MODELS_CACHE[cache_key] = (now, result)
+    return result
+
+
+def _apply_detected_gcp_project(cfg_dict: dict[str, Any], project_id: str) -> dict[str, Any]:
+    """Replace placeholder GCP project IDs on Vertex AI models when a live project is detected."""
+    if not project_id:
+        return cfg_dict
+    for spec in cfg_dict.get("subjects") or []:
+        if isinstance(spec, dict) and str(spec.get("provider", "")).startswith("vertex_"):
+            cur = str(spec.get("project_id") or "").strip()
+            if not cur or cur in PLACEHOLDER_GCP_PROJECTS:
+                spec["project_id"] = project_id
+    judging = cfg_dict.get("judging")
+    if isinstance(judging, dict):
+        for spec in judging.get("judges") or []:
+            if isinstance(spec, dict) and str(spec.get("provider", "")).startswith("vertex_"):
+                cur = str(spec.get("project_id") or "").strip()
+                if not cur or cur in PLACEHOLDER_GCP_PROJECTS:
+                    spec["project_id"] = project_id
+    a2a = cfg_dict.get("a2a")
+    if isinstance(a2a, dict) and isinstance(a2a.get("peer_model"), dict):
+        peer = a2a["peer_model"]
+        if str(peer.get("provider", "")).startswith("vertex_"):
+            cur = str(peer.get("project_id") or "").strip()
+            if not cur or cur in PLACEHOLDER_GCP_PROJECTS:
+                peer["project_id"] = project_id
+    return cfg_dict
 
 
 def _utc_now_iso() -> str:
@@ -288,6 +822,7 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
         "request_timeout_s": cfg.execution.request_timeout_s,
         "permutation_resamples": cfg.execution.permutation_resamples,
         "bootstrap_resamples": cfg.execution.bootstrap_resamples,
+        "insecure_skip_verify": cfg.execution.insecure_skip_verify,
         "retries": {
             "max_attempts": cfg.execution.retries.max_attempts,
             "initial_backoff_s": cfg.execution.retries.initial_backoff_s,
@@ -750,13 +1285,13 @@ class ValidateConfigRequest(BaseModel):
 class LaunchRunRequest(BaseModel):
     run_id: str = Field(..., min_length=1, max_length=80)
     config: dict[str, Any] | str
-    mock: bool = True
+    mock: bool = False
     resume: bool = False
     dry_run: bool = False
 
 
 class ResumeRunRequest(BaseModel):
-    mock: bool = True
+    mock: bool = False
 
 
 class RunProcessManager:
@@ -1486,17 +2021,29 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "total": len(suites),
         }
 
+    @app.get("/api/models")
+    async def get_available_models(
+        project_id: str | None = Query(default=None),
+        location: str = Query(default="global"),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            _discover_available_models,
+            project_id=project_id,
+            location=location,
+            refresh=refresh,
+        )
+
     @app.get("/api/presets")
     async def get_presets() -> dict[str, Any]:
+        detected_gcp_project = _detect_default_gcp_project()
         presets_out: list[dict[str, Any]] = []
         for item in DASHBOARD_PRESETS:
             preset_id = item["id"]
-            if preset_id in ("default", "greek-mythology", "hierarchy-roles"):
-                cfg_path = resolve_preset_config_path(preset_id)
-            else:
-                cfg_path = resolve_resource_path(item["rel_path"])
+            cfg_path = resolve_resource_path(item["rel_path"])
             cfg = load_config(cfg_path)
             cfg_dict = scrub_secrets(experiment_config_to_dict(cfg))
+            cfg_dict = _apply_detected_gcp_project(cfg_dict, detected_gcp_project)
             expected = compute_expected_counts(cfg)
             presets_out.append({
                 "id": preset_id,
@@ -1522,7 +2069,9 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "benchmarks": _build_benchmarks_catalog(),
             "agentic_tools": _build_agentic_tools_catalog(),
             "valid_agentic_tools": list(DEFAULT_AGENTIC_TOOLS),
-            "valid_providers": sorted(VALID_PROVIDERS),
+            "valid_providers": list(DASHBOARD_LIVE_PROVIDERS),
+            "provider_catalog": PROVIDER_MODEL_CATALOG,
+            "default_gcp_project": detected_gcp_project,
             "valid_evaluation_modes": sorted(VALID_EVALUATION_MODES),
         }
 

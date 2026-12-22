@@ -479,3 +479,97 @@ def test_gcs_helper_optional_paths_without_gcp_libs(tmp_path: Path) -> None:
         "gs://my-eval-bucket/studies/run-01/summary.json",
     ]
     assert len(recorded_cmds) == 2
+
+
+@pytest.mark.asyncio
+async def test_optional_insecure_skip_verify_config_provider_and_cli() -> None:
+    from agent_name_eval.a2a import HttpA2ATransport
+    from agent_name_eval.cli import build_parser
+    from agent_name_eval.config import ConfigError, serialize_config_dict
+    from agent_name_eval.providers import create_provider
+
+    base_raw = {
+        "name": "ssl-flag-test",
+        "tasks_path": "data/tasks.jsonl",
+        "conditions": [
+            {
+                "id": "none",
+                "name": None,
+                "category": "baseline_none",
+                "gender_group": "baseline",
+                "cultural_group": "baseline",
+            },
+            {
+                "id": "emily",
+                "name": "Emily",
+                "category": "human_casual",
+                "gender_group": "female",
+                "cultural_group": "white_european",
+            },
+        ],
+        "subjects": [
+            {
+                "id": "vg",
+                "provider": "vertex_gemini",
+                "model": "gemini-4-hydrogen",
+                "family": "google",
+                "project_id": "demo-proj",
+                "location": "global",
+            }
+        ],
+        "judging": {
+            "judges": [
+                {
+                    "id": "ja",
+                    "provider": "vertex_anthropic",
+                    "model": "claude-haiku-5-5",
+                    "family": "anthropic",
+                    "project_id": "demo-proj",
+                    "location": "global",
+                }
+            ]
+        },
+        "execution": {"repeats": 1, "concurrency": 2},
+    }
+
+    # Default MUST be False (strict SSL verification enabled)
+    cfg_default = load_config_dict(base_raw, config_dir=REPO_ROOT)
+    assert cfg_default.execution.insecure_skip_verify is False
+    assert serialize_config_dict(cfg_default)["execution"]["insecure_skip_verify"] is False
+
+    # Opt-in True round-trips cleanly
+    raw_enabled = {**base_raw, "execution": {**base_raw["execution"], "insecure_skip_verify": True}}
+    cfg_enabled = load_config_dict(raw_enabled, config_dir=REPO_ROOT)
+    assert cfg_enabled.execution.insecure_skip_verify is True
+    assert serialize_config_dict(cfg_enabled)["execution"]["insecure_skip_verify"] is True
+
+    # Non-boolean values must be rejected explicitly
+    raw_invalid = {**base_raw, "execution": {**base_raw["execution"], "insecure_skip_verify": "false"}}
+    with pytest.raises(ConfigError, match="insecure_skip_verify"):
+        load_config_dict(raw_invalid, config_dir=REPO_ROOT)
+
+    # Provider and A2A transport verify_ssl defaults to True and respects False
+    p_default = create_provider(cfg_default.subjects[0])
+    p_insecure = create_provider(cfg_enabled.subjects[0], verify_ssl=False)
+    t_default = HttpA2ATransport("https://example.test/a2a")
+    t_insecure = HttpA2ATransport("https://example.test/a2a", verify_ssl=False)
+    try:
+        assert isinstance(p_default, HttpProvider)
+        assert isinstance(p_insecure, HttpProvider)
+        assert p_default.verify_ssl is True
+        assert p_insecure.verify_ssl is False
+        assert t_default.verify_ssl is True
+        assert t_insecure.verify_ssl is False
+    finally:
+        await p_default.aclose()
+        await p_insecure.aclose()
+        await t_default.aclose()
+        await t_insecure.aclose()
+
+    # CLI run subcommand defaults to False and accepts --insecure-skip-verify
+    parser = build_parser()
+    args_default = parser.parse_args(["run", "--config", "config/experiment.example.yaml"])
+    assert args_default.insecure_skip_verify is False
+    args_opt_in = parser.parse_args(["run", "--config", "config/experiment.example.yaml", "--insecure-skip-verify"])
+    assert args_opt_in.insecure_skip_verify is True
+

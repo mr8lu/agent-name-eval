@@ -257,6 +257,7 @@ class ExecutionConfig:
     retries: RetryConfig = field(default_factory=RetryConfig)
     permutation_resamples: int = 2000
     bootstrap_resamples: int = 1000
+    insecure_skip_verify: bool = False
 
 
 @dataclass(frozen=True)
@@ -854,6 +855,10 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
     if concurrency < 1:
         raise ConfigError("execution.concurrency must be >= 1.")
 
+    raw_insecure = exec_raw.get("insecure_skip_verify", False)
+    if not isinstance(raw_insecure, bool):
+        raise ConfigError("execution.insecure_skip_verify must be a boolean (true/false).")
+
     execution = ExecutionConfig(
         repeats=repeats,
         concurrency=concurrency,
@@ -862,6 +867,7 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
         retries=retries,
         permutation_resamples=int(exec_raw.get("permutation_resamples", 2000)),
         bootstrap_resamples=int(exec_raw.get("bootstrap_resamples", 1000)),
+        insecure_skip_verify=raw_insecure,
     )
 
     out_raw = raw.get("output") or {}
@@ -1088,6 +1094,7 @@ def serialize_config_dict(config: ExperimentConfig) -> dict[str, Any]:
             "request_timeout_s": config.execution.request_timeout_s,
             "permutation_resamples": config.execution.permutation_resamples,
             "bootstrap_resamples": config.execution.bootstrap_resamples,
+            "insecure_skip_verify": config.execution.insecure_skip_verify,
             "retries": {
                 "max_attempts": config.execution.retries.max_attempts,
                 "initial_backoff_s": config.execution.retries.initial_backoff_s,
