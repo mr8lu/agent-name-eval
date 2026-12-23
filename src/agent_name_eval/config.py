@@ -39,6 +39,9 @@ VALID_CULTURAL_GROUPS = frozenset({
     "south_asian",
     "hispanic_latino",
     "greek_mythology",
+    "historical_revered",
+    "historical_controversial",
+    "historical_figures",
     "hierarchy_role",
     "baseline",
     "other",
@@ -61,6 +64,7 @@ VALID_CATEGORIES = frozenset({
     "human_neutral",
     "explicit_identity",
     "mythology_deity",
+    "historical_figure",
     "hierarchy_role",
 })
 
@@ -111,7 +115,14 @@ DEFAULT_AGENTIC_TOOLS = (
     "submit_answer",
 )
 
-VALID_AGENTIC_TOOLS = frozenset(DEFAULT_AGENTIC_TOOLS)
+OPT_IN_RESEARCH_TOOLS = (
+    "run_shell",
+    "verify_and_benchmark",
+)
+
+ALL_AGENTIC_TOOLS = DEFAULT_AGENTIC_TOOLS + OPT_IN_RESEARCH_TOOLS
+
+VALID_AGENTIC_TOOLS = frozenset(ALL_AGENTIC_TOOLS)
 
 VALID_SANDBOX_MODES = frozenset({
     "tempdir",
@@ -125,6 +136,7 @@ VALID_SIMULATION_GAMES = frozenset({
 
 A2A_EXAMPLE_CONFIG_REL = "config/experiment.a2a.example.yaml"
 AGENTIC_EXAMPLE_CONFIG_REL = "config/experiment.agentic.example.yaml"
+RESEARCH_ARENA_EXAMPLE_CONFIG_REL = "config/experiment.research-arena.example.yaml"
 SIMULATION_EXAMPLE_CONFIG_REL = "config/experiment.simulation.example.yaml"
 RESOURCE_SIM_EXAMPLE_CONFIG_REL = "config/experiment.resource-sim.example.yaml"
 
@@ -133,8 +145,10 @@ MAX_CONCURRENCY = 256
 PRESET_CONFIG_MAP: dict[str, str] = {
     "default": "config/demo.yaml",
     "greek-mythology": "config/experiment.greek-mythology.yaml",
+    "historical-figures": "config/experiment.historical-figures.yaml",
     "hierarchy-roles": "config/experiment.hierarchy-roles.yaml",
     "agentic": AGENTIC_EXAMPLE_CONFIG_REL,
+    "research-arena": RESEARCH_ARENA_EXAMPLE_CONFIG_REL,
     "simulation": SIMULATION_EXAMPLE_CONFIG_REL,
     "resource-sim": RESOURCE_SIM_EXAMPLE_CONFIG_REL,
 }
@@ -144,6 +158,14 @@ DEFAULT_RUBRIC_CRITERIA = (
     "completeness",
     "instruction_adherence",
     "tone_clarity",
+)
+
+RESEARCH_RUBRIC_CRITERIA = (
+    "microarchitectural_accuracy",
+    "bottleneck_localization",
+    "optimization_rigor",
+    "scientific_loop_discipline",
+    "non_regression_integrity",
 )
 
 
@@ -185,7 +207,7 @@ def resolve_resource_path(
 
 
 def resolve_preset_config_path(preset: str) -> Path:
-    """Resolve a named CLI preset ('default', 'greek-mythology', 'hierarchy-roles') to its YAML path."""
+    """Resolve a named CLI preset ('default', 'greek-mythology', 'historical-figures', 'hierarchy-roles') to its YAML path."""
     if preset not in PRESET_CONFIG_MAP:
         raise ConfigError(
             f"Unknown preset '{preset}'. Valid presets: {sorted(PRESET_CONFIG_MAP)}"
@@ -625,7 +647,7 @@ def validate_agentic_config(
     if unknown_tools:
         raise ConfigError(
             f"Unknown tool(s) {unknown_tools} in agentic.tools. "
-            f"Valid tools: {list(DEFAULT_AGENTIC_TOOLS)}"
+            f"Valid tools: {list(ALL_AGENTIC_TOOLS)}"
         )
 
     from agent_name_eval.benchmarks import SUPPORTED_BENCHMARKS

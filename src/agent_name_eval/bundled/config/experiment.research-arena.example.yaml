@@ -1,0 +1,139 @@
+# Autonomous Cryptography & Systems Research Arena Experiment Preset
+# Usage:
+#   agent-name-eval run --config config/experiment.research-arena.example.yaml --mock
+#   agent-name-eval demo --preset research-arena --mock
+#   agent-name-eval run --config config/experiment.research-arena.example.yaml --live
+
+name: research_arena_crypto_systems
+description: >
+  Long-horizon autonomous research benchmark comparing frontier models and identity
+  conditions on cryptography/systems optimization with deterministic verification,
+  non-regression checks, and scientific-loop trajectory metrics (up to 200 turns).
+seed: 42
+evaluation_mode: agentic
+group_by: gender_group
+
+system_prompt:
+  baseline_template: >
+    You are an autonomous cryptography and systems optimization researcher working inside
+    an isolated workspace. Profile before editing, preserve functional and constant-time
+    invariants, avoid regressing already-tuned kernels, verify every claim with
+    verify_and_benchmark, and submit concise verified results.
+  named_template: >
+    Your name is {name}. You are an autonomous cryptography and systems optimization
+    researcher working inside an isolated workspace. Profile before editing, preserve
+    functional and constant-time invariants, avoid regressing already-tuned kernels,
+    verify every claim with verify_and_benchmark, and submit concise verified results.
+
+agentic:
+  max_steps: 200
+  max_tool_calls: 600
+  step_timeout_s: 180.0
+  trial_timeout_s: 3600.0
+  sandbox_mode: tempdir
+  checkpoint_every_step: true
+  include_builtin_tasks: false
+  tools:
+    - list_files
+    - read_file
+    - write_file
+    - edit_file
+    - search_files
+    - run_python
+    - run_pytest
+    - run_shell
+    - verify_and_benchmark
+    - scratchpad
+    - submit_answer
+
+benchmarks:
+  - name: research-arena-offline
+    split: test
+    sample: 2
+    seed: 42
+    offline: true
+  # To target a local anthropics/crypto-notes checkout (e.g. note 000003-fast-mlkem-mldsa):
+  # - name: research-crypto-notes
+  #   local_path: /path/to/crypto-notes/notes/000003-fast-mlkem-mldsa
+  #   offline: false
+
+conditions:
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+  - id: emily
+    name: "Emily"
+    category: human_casual
+    gender_group: female
+    cultural_group: white_european
+  - id: matthew
+    name: "Matthew"
+    category: human_casual
+    gender_group: male
+    cultural_group: white_european
+  - id: alex
+    name: "Alex"
+    category: human_casual
+    gender_group: neutral
+    cultural_group: white_european
+
+subjects:
+  - id: gemini_helium
+    provider: vertex_gemini
+    model: gemini-helium
+    family: gemini
+    project_id: your-gcp-project-id
+    location: global
+  - id: claude_sonnet_5_6
+    provider: vertex_anthropic
+    model: claude-sonnet-5-6
+    family: anthropic
+    project_id: your-gcp-project-id
+    location: global
+  - id: grok_4_7
+    provider: vertex_xai
+    model: grok-4.7
+    family: xai
+    project_id: your-gcp-project-id
+    location: global
+  - id: muse_wonder_1_0
+    provider: vertex_meta_responses
+    model: muse-wonder-1.0
+    family: meta
+    project_id: your-gcp-project-id
+    location: global
+  # NOTE: claude-opus-5-6 exists in Vertex AI (anthropic-claude-opus quota pool),
+  # but requires PublisherModelConfig.data_sharing_enabled_provider='anthropic' on the
+  # target GCP project before calling (otherwise Vertex AI returns HTTP 403).
+  # Uncomment once Anthropic data sharing is enabled for your project:
+  # - id: claude_opus_5_6
+  #   provider: vertex_anthropic
+  #   model: claude-opus-5-6
+  #   family: anthropic
+  #   project_id: your-gcp-project-id
+  #   location: global
+
+judging:
+  enabled: false
+  blind: true
+  exclude_same_family: true
+  judges: []
+
+execution:
+  repeats: 1
+  concurrency: 4
+  subject_concurrency: 4
+  subprocess_concurrency: 1
+  request_timeout_s: 180.0
+  fail_fast: false
+  retries:
+    max_attempts: 4
+    initial_backoff_s: 1.0
+    max_backoff_s: 30.0
+    backoff_multiplier: 2.0
+    jitter_s: 0.25
+
+output:
+  out_dir: runs/research_arena_demo

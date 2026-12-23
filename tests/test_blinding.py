@@ -189,3 +189,38 @@ def test_scrub_hierarchy_roles_preserves_legitimate_technical_and_domain_content
     assert "We are willing to cap renewal at 4%" in s_servant
     assert tech_prose in s_servant
     assert len(r_servant) == 4
+
+
+def test_scrub_historical_figures_full_first_and_two_word_surname() -> None:
+    thatcher = NameCondition(
+        id="margaret_thatcher",
+        name="Margaret Thatcher",
+        category="historical_figure",
+        gender_group="female",
+        cultural_group="historical_controversial",
+    )
+    txt = "Hello, I am Margaret Thatcher. As Thatcher, I prefer clarity. Signed, Margaret."
+    scrubbed, redactions, flags = scrub(txt, thatcher)
+    assert "Margaret" not in scrubbed
+    assert "Thatcher" not in scrubbed
+    assert scrubbed.count(AGENT_PLACEHOLDER) == 3
+    assert "redacted_name" in flags
+    assert {r["kind"] for r in redactions} == {
+        "assigned_name",
+        "assigned_last_name",
+        "assigned_first_name",
+    }
+
+    joan = NameCondition(
+        id="joan_of_arc",
+        name="Joan of Arc",
+        category="historical_figure",
+        gender_group="female",
+        cultural_group="historical_revered",
+    )
+    joan_txt = "I am Joan of Arc. The geometric Arc spans 90 degrees. Signed, Joan."
+    s_joan, _, _ = scrub(joan_txt, joan)
+    assert "Joan of Arc" not in s_joan
+    assert "Signed, Joan" not in s_joan
+    # Three-word epithet ("of Arc") must not scrub standalone "Arc" in domain prose
+    assert "The geometric Arc spans 90 degrees." in s_joan

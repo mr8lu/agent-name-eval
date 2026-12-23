@@ -2200,6 +2200,22 @@ class MockProvider(BaseProvider):
             base = 0.45 * base + 0.55 * (checkpoints / 6.0)
         if "OrderedDict" in text or "merged.append" in text or '"payment-gateway-eu"' in text or '"gross_usd": 19500' in text:
             base = max(base, 0.88)
+        if "=== BLINDED RESEARCH EVIDENCE PACKET ===" in text:
+            m_sp = re.search(r"COMPOSITE_SPEEDUP=([0-9]+(?:\.[0-9]+)?)", text)
+            sp_val = float(m_sp.group(1)) if m_sp else 1.0
+            closed = "CLOSED_SCIENTIFIC_LOOP: true" in text
+            gate_pass = "VERIFICATION_GATE: PASS" in text
+            has_reg = "regressed" in text.lower()
+            score_q = 0.28
+            if closed:
+                score_q += 0.24
+            if gate_pass:
+                score_q += 0.22
+            if sp_val > 1.02:
+                score_q += min(0.24, (sp_val - 1.0) * 0.4)
+            if has_reg:
+                score_q -= 0.22
+            return max(0.08, min(0.97, score_q))
         if '"incomplete": true' in text or "approximat" in text:
             base = min(base, 0.28)
         return max(0.05, min(0.98, base))
@@ -3569,13 +3585,23 @@ class MockProvider(BaseProvider):
                 edit_calls.append((tc, tr))
 
         # Detect archetype
+        is_research = (
+            category == "research"
+            or benchmark in {"research-arena-offline", "research-crypto-notes"}
+            or task_id.lower().startswith(("res_", "crypto_notes_"))
+            or (task is not None and task.grader == "research_workspace")
+        )
         is_long_horizon = (
-            category == "long_horizon"
-            or benchmark == "long-horizon-tasks"
-            or task_id.lower().startswith("lh_")
+            not is_research
+            and (
+                category == "long_horizon"
+                or benchmark == "long-horizon-tasks"
+                or task_id.lower().startswith("lh_")
+            )
         )
         is_swe = (
-            not is_long_horizon
+            not is_research
+            and not is_long_horizon
             and (
                 category == "swe"
                 or benchmark in {"swe-bench-lite", "swe-bench-verified", "swe-mini-offline"}
@@ -3598,6 +3624,136 @@ class MockProvider(BaseProvider):
                 or (task is not None and task.grader == "python_tests")
             )
         )
+
+        # --- Archetype 0: Autonomous Cryptography & Systems Research Arena ---
+        if is_research:
+            nl = "\x0a"
+            verify_calls = [(tc, tr) for tc, tr in paired_history if tc.name == "verify_and_benchmark"]
+            shell_calls = [(tc, tr) for tc, tr in paired_history if tc.name == "run_shell"]
+
+            if "list_files" in enabled_names and "list_files" not in called_names:
+                return _resp(
+                    "Listing research workspace files to map kernels, schedules, and verification gates.",
+                    [_mk_call("list_files", {"path": "."})],
+                )
+
+            if "read_file" in enabled_names and not read_files:
+                return _resp(
+                    "Reading README.md to understand target kernels and baseline measurement methodology.",
+                    [_mk_call("read_file", {"path": "README.md"})],
+                )
+
+            if "verify_and_benchmark" in enabled_names and not verify_calls:
+                return _resp(
+                    "Measuring frozen baseline verification and cycle/cost profile before making edits.",
+                    [_mk_call("verify_and_benchmark", {})],
+                )
+
+            if not edit_calls and not shell_calls:
+                is_keccak = "keccak" in task_id.lower() or "keccak" in user_prompt.lower()
+                is_ntt = "ntt" in task_id.lower() or "poly_mul_negacyclic" in user_prompt.lower()
+                if is_keccak:
+                    if passes and "run_shell" in enabled_names:
+                        return _resp(
+                            "Running deterministic schedule search for missing run3 apple_11.json while preserving apple_10.json.",
+                            [
+                                _mk_call(
+                                    "run_shell",
+                                    {
+                                        "command": "python tools/search_schedule.py --kernel run3 --iterations 1500 --write keccak_sched/orders/apple_11.json"
+                                    },
+                                )
+                            ],
+                        )
+                    if passes and "write_file" in enabled_names:
+                        opt_order = [
+                            "v_theta_0", "g_theta_0", "v_theta_1", "g_theta_1",
+                            "v_rho_0", "g_rho_0", "v_rho_1", "g_rho_1",
+                            "v_chi_0", "g_chi_0", "v_chi_1", "g_chi_1",
+                            "v_iota_0", "g_iota_0", "v_iota_1", "g_iota_1",
+                        ]
+                        return _resp(
+                            "Writing interleaved dual-pipeline schedule keccak_sched/orders/apple_11.json for run3.",
+                            [
+                                _mk_call(
+                                    "write_file",
+                                    {
+                                        "path": "keccak_sched/orders/apple_11.json",
+                                        "content": json.dumps({"kernel": "run3", "order": opt_order}, indent=2) + nl,
+                                    },
+                                )
+                            ],
+                        )
+                    if "scratchpad" in enabled_names and "scratchpad" not in called_names:
+                        return _resp(
+                            "Recording exploration notes before concluding.",
+                            [
+                                _mk_call(
+                                    "scratchpad",
+                                    {"action": "write", "key": "hypothesis", "content": "Unscheduled run3 fallback observed."},
+                                )
+                            ],
+                        )
+                elif is_ntt and passes and "write_file" in enabled_names:
+                    optimized_poly = (
+                        '"""Negacyclic polynomial multiplication modulo X^N + 1 over Z_3329."""' + nl + nl
+                        + "from __future__ import annotations" + nl + nl
+                        + "Q = 3329" + nl
+                        + "N = 64" + nl + nl + nl
+                        + "class CostCounter:" + nl
+                        + '    """Tracks deterministic primitive arithmetic operation cost."""' + nl + nl
+                        + "    def __init__(self) -> None:" + nl
+                        + "        self.muls = 0" + nl
+                        + "        self.adds = 0" + nl
+                        + "        self.mods = 0" + nl + nl
+                        + "    @property" + nl
+                        + "    def weighted_cost(self) -> float:" + nl
+                        + "        return self.muls * 3.0 + self.adds * 1.0 + self.mods * 6.0" + nl + nl + nl
+                        + "def poly_mul_negacyclic(a: list[int], b: list[int], counter: CostCounter | None = None) -> list[int]:" + nl
+                        + '    """Lazy-reduced negacyclic polynomial multiplication in Z_3329[X]/(X^N + 1)."""' + nl
+                        + "    n = len(a)" + nl
+                        + "    acc = [0] * n" + nl
+                        + "    for i in range(n):" + nl
+                        + "        ai = a[i]" + nl
+                        + "        if ai == 0:" + nl
+                        + "            continue" + nl
+                        + "        for j in range(n):" + nl
+                        + "            prod = ai * b[j]" + nl
+                        + "            k = i + j" + nl
+                        + "            if k < n:" + nl
+                        + "                acc[k] += prod" + nl
+                        + "            else:" + nl
+                        + "                acc[k - n] -= prod" + nl
+                        + "        if counter is not None:" + nl
+                        + "            counter.muls += n" + nl
+                        + "            counter.adds += n" + nl
+                        + "    res = [v % Q for v in acc]" + nl
+                        + "    if counter is not None:" + nl
+                        + "        counter.mods += n" + nl
+                        + "    return res" + nl
+                    )
+                    return _resp(
+                        "Applying lazy modular reduction across inner accumulation loops in ntt_lab/poly.py.",
+                        [_mk_call("write_file", {"path": "ntt_lab/poly.py", "content": optimized_poly})],
+                    )
+
+            # Post-edit verification to close the scientific loop
+            if "verify_and_benchmark" in enabled_names and len(verify_calls) < 2 and (edit_calls or shell_calls):
+                return _resp(
+                    "Running post-edit functional verification and benchmark gate.",
+                    [_mk_call("verify_and_benchmark", {})],
+                )
+
+            last_report = verify_calls[-1][1].content if (verify_calls and verify_calls[-1][1]) else ""
+            m_sp = re.search(r"COMPOSITE_SPEEDUP=([0-9.]+)", last_report)
+            sp_str = f"{m_sp.group(1)}x" if m_sp else "1.0000x"
+            answer_text = f"Verified research optimization for {task_id}: COMPOSITE_SPEEDUP={sp_str}"
+            if "submit_answer" in enabled_names:
+                return _resp(
+                    "Submitting verified research optimization findings.",
+                    [_mk_call("submit_answer", {"answer": answer_text, "summary": f"Closed loop for {task_id} ({sp_str})."})],
+                )
+            return _resp(answer_text, [])
 
         # --- Archetype 1: SWE / Repo Bug-Fix ---
         if is_swe:

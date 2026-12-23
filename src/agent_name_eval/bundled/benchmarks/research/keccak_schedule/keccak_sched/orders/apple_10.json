@@ -1,0 +1,21 @@
+{
+  "kernel": "run2",
+  "order": [
+    "v_theta_0",
+    "s_aux_0",
+    "v_theta_1",
+    "s_aux_1",
+    "v_rho_0",
+    "s_aux_2",
+    "v_rho_1",
+    "s_aux_3",
+    "v_chi_0",
+    "s_aux_4",
+    "v_chi_1",
+    "s_aux_5",
+    "v_iota_0",
+    "s_aux_6",
+    "v_iota_1",
+    "s_aux_7"
+  ]
+}

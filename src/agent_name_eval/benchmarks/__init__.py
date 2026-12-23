@@ -216,6 +216,60 @@ SUPPORTED_BENCHMARKS: dict[str, BenchmarkSuiteInfo] = {
         source_dataset="bundled://benchmarks/long_horizon/long_horizon_tasks.jsonl",
         bundled_rel_path="benchmarks/long_horizon/long_horizon_tasks.jsonl",
     ),
+    "research-arena-offline": BenchmarkSuiteInfo(
+        name="research-arena-offline",
+        category="research",
+        description=(
+            "Bundled offline autonomous cryptography & systems research optimization tasks "
+            "(Keccak dual-pipeline lane scheduling and ML-KEM q=3329 polynomial multiplication) "
+            "with deterministic verification and speedup grading."
+        ),
+        default_grader="research_workspace",
+        default_tools=(
+            "list_files",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "search_files",
+            "run_python",
+            "run_pytest",
+            "run_shell",
+            "verify_and_benchmark",
+            "scratchpad",
+            "submit_answer",
+        ),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="bundled://benchmarks/research/research_arena_offline.jsonl",
+        bundled_rel_path="benchmarks/research/research_arena_offline.jsonl",
+    ),
+    "research-crypto-notes": BenchmarkSuiteInfo(
+        name="research-crypto-notes",
+        category="research",
+        description=(
+            "Autonomous cryptography research adapter targeting local/external repositories "
+            "(such as anthropics/crypto-notes note 000003-fast-mlkem-mldsa) with functional, "
+            "sanitizer, and benchmark verification gates; falls back to bundled research tasks offline."
+        ),
+        default_grader="research_workspace",
+        default_tools=(
+            "list_files",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "search_files",
+            "run_python",
+            "run_pytest",
+            "run_shell",
+            "verify_and_benchmark",
+            "scratchpad",
+            "submit_answer",
+        ),
+        offline_bundled=False,
+        default_split="test",
+        source_dataset="https://github.com/anthropics/crypto-notes",
+        bundled_rel_path="benchmarks/research/research_arena_offline.jsonl",
+    ),
 }
 
 
@@ -268,6 +322,7 @@ def load_benchmark(
         raise ValueError(f"Unknown benchmark suite '{name}'. Supported benchmarks: {supported}")
 
     from agent_name_eval.benchmarks.long_horizon import load_long_horizon_benchmark
+    from agent_name_eval.benchmarks.research import load_research_benchmark
     from agent_name_eval.benchmarks.standardized import (
         load_coding_benchmark,
         load_standardized_benchmark,
@@ -301,6 +356,13 @@ def load_benchmark(
         items = load_long_horizon_benchmark(
             norm,
             local_path=local_path,
+        )
+    elif info.category == "research":
+        items = load_research_benchmark(
+            norm,
+            split=split,
+            local_path=local_path,
+            offline=offline,
         )
     else:
         raise ValueError(f"Unhandled benchmark category '{info.category}'.")

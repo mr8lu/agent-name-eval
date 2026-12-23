@@ -39,6 +39,9 @@ DEFAULT_STEP_TIMEOUT_S = 120.0
 DEFAULT_WALL_TIME_BUDGET_S = 600.0
 DEFAULT_MAX_STEPS = 20
 DEFAULT_MAX_TOOL_CALLS = 40
+MAX_RECOMMENDED_RESEARCH_STEPS = 200
+_BENCHMARK_EXCLUSIVE_LOCK = threading.Lock()
+_SPEEDUP_METRIC_RE = re.compile(r"COMPOSITE_SPEEDUP\s*=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 
 
 class SandboxViolationError(PermissionError):
@@ -439,6 +442,45 @@ ALL_WORKSPACE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
     ),
     ToolSpec(
+        name="run_shell",
+        description=(
+            "Execute a shell command strictly inside the isolated trial workspace with a "
+            "scrubbed environment (opt-in research tool for builds, profiling, and search scripts)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "POSIX shell command to run inside the workspace directory.",
+                },
+                "timeout_s": {
+                    "type": "number",
+                    "description": "Optional timeout in seconds (capped by step_timeout_s).",
+                },
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolSpec(
+        name="verify_and_benchmark",
+        description=(
+            "Run the harness-managed functional verification, optional sanitizer checks, and "
+            "deterministic performance benchmark inside the trial workspace."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "timeout_s": {
+                    "type": "number",
+                    "description": "Optional timeout in seconds (capped by step_timeout_s).",
+                }
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolSpec(
         name="submit_answer",
         description="Mark the trial completed and submit the final answer.",
         parameters={
@@ -475,12 +517,16 @@ class SandboxedWorkspaceTools:
         max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
         enabled_tools: Sequence[str] | None = None,
         subprocess_semaphore: Any | None = None,
+        verify_callback: Callable[[Path, float | None], tuple[bool, str]] | None = None,
+        benchmark_lock: threading.Lock | None = None,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         self.step_timeout_s = float(step_timeout_s)
         self.max_output_bytes = int(max_output_bytes)
         self._subprocess_semaphore = subprocess_semaphore
+        self._verify_callback = verify_callback
+        self._benchmark_lock = benchmark_lock if benchmark_lock is not None else _BENCHMARK_EXCLUSIVE_LOCK
 
         if enabled_tools is None:
             self._enabled_order = tuple(s.name for s in ALL_WORKSPACE_TOOL_SPECS)
@@ -826,6 +872,73 @@ class SandboxedWorkspaceTools:
             f"Invalid scratchpad action '{action}' (expected 'write', 'read', or 'append')."
         )
 
+    def run_shell(self, command: str, timeout_s: float | None = None) -> str:
+        if not isinstance(command, str) or not command.strip() or "\x00" in command:
+            raise ValueError("run_shell requires a non-empty command string without NUL bytes.")
+        eff_timeout = min(
+            self.step_timeout_s,
+            float(timeout_s) if timeout_s is not None and float(timeout_s) > 0 else self.step_timeout_s,
+        )
+        env = _build_restricted_env(self.workspace_dir)
+        env["PYTHONPATH"] = str(self.workspace_dir)
+        venv_bin = str(Path(self._python_exe).parent)
+        env["PATH"] = f"{venv_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        try:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", command],
+                cwd=str(self.workspace_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self._last_subprocess_returncode = -1
+            raise TimeoutError(f"run_shell timed out after {eff_timeout:.2f}s") from exc
+
+        self._last_subprocess_returncode = proc.returncode
+        combined = ""
+        if proc.stdout:
+            combined += proc.stdout
+        if proc.stderr:
+            if combined and not combined.endswith("\x0a"):
+                combined += "\x0a"
+            combined += proc.stderr
+        header = f"Exit code: {proc.returncode}"
+        full = f"{header}\x0a{combined.strip()}" if combined.strip() else header
+        return truncate_tool_output(full, self.max_output_bytes)
+
+    def verify_and_benchmark(self, timeout_s: float | None = None) -> str:
+        eff_timeout = min(
+            self.step_timeout_s,
+            float(timeout_s) if timeout_s is not None and float(timeout_s) > 0 else self.step_timeout_s,
+        )
+        with self._benchmark_lock:
+            if callable(self._verify_callback):
+                ok_gate, report = self._verify_callback(self.workspace_dir, eff_timeout)
+                self._last_subprocess_returncode = 0 if ok_gate else 1
+                return truncate_tool_output(report, self.max_output_bytes)
+
+            verify_script = self.workspace_dir / "verify.py"
+            bench_script = self.workspace_dir / "bench.py"
+            if not verify_script.exists() and not bench_script.exists():
+                self._last_subprocess_returncode = 1
+                raise ValueError(
+                    "No verify_callback is registered and neither verify.py nor bench.py exists in workspace."
+                )
+            sections: list[str] = []
+            ok_gate = True
+            if verify_script.exists():
+                v_out = self.run_shell(f"{shlex.quote(self._python_exe)} verify.py", timeout_s=eff_timeout)
+                ok_gate = self._last_subprocess_returncode == 0
+                sections.append(f"VERIFICATION: {'PASS' if ok_gate else 'FAIL'}\n{v_out}")
+            if ok_gate and bench_script.exists():
+                b_out = self.run_shell(f"{shlex.quote(self._python_exe)} bench.py", timeout_s=eff_timeout)
+                sections.append(f"BENCHMARK:\n{b_out}")
+            self._last_subprocess_returncode = 0 if ok_gate else 1
+            return truncate_tool_output("\n\n".join(sections), self.max_output_bytes)
+
     def submit_answer(self, answer: str, summary: str = "") -> str:
         self.submitted = True
         self.final_answer = str(answer)
@@ -909,6 +1022,21 @@ class SandboxedWorkspaceTools:
                     content=str(args.get("content", "")),
                 )
                 is_err = False
+            elif name == "run_shell":
+                if "command" not in args:
+                    raise ValueError("run_shell requires 'command'.")
+                t_arg = args.get("timeout_s")
+                out = self.run_shell(
+                    command=str(args["command"]),
+                    timeout_s=float(t_arg) if t_arg is not None else None,
+                )
+                is_err = self._last_subprocess_returncode != 0
+            elif name == "verify_and_benchmark":
+                t_arg = args.get("timeout_s")
+                out = self.verify_and_benchmark(
+                    timeout_s=float(t_arg) if t_arg is not None else None,
+                )
+                is_err = self._last_subprocess_returncode != 0
             elif name == "submit_answer":
                 if "answer" not in args:
                     raise ValueError("submit_answer requires 'answer'.")
@@ -940,7 +1068,7 @@ class SandboxedWorkspaceTools:
         if tool_call.name in ("calculator", "scratchpad", "submit_answer"):
             return self.execute(tool_call)
         if (
-            tool_call.name in ("run_python", "run_pytest")
+            tool_call.name in ("run_python", "run_pytest", "run_shell", "verify_and_benchmark")
             and self._subprocess_semaphore is not None
         ):
             async with self._subprocess_semaphore:
@@ -961,7 +1089,7 @@ def _is_parallel_safe_tool_call(tc: ToolCall) -> bool:
 
 
 _FILE_RECOVERY_FAMILY = frozenset({"list_files", "read_file", "write_file", "edit_file", "search_files"})
-_EXEC_RECOVERY_FAMILY = frozenset({"run_pytest", "run_python", "calculator"})
+_EXEC_RECOVERY_FAMILY = frozenset({"run_pytest", "run_python", "run_shell", "verify_and_benchmark", "calculator"})
 
 
 def _tools_are_related(err_tool: str, later_tool: str) -> bool:
@@ -1033,15 +1161,19 @@ def compute_trajectory_metrics(
     else:
         recovery_rate = 1.0 if completed else 0.0
 
-    # Verification calls: count of run_pytest / run_python / calculator calls occurring after an
-    # edit, scratchpad reasoning write, or earlier computation step.
+    # Verification calls: count of verify_and_benchmark / run_pytest / run_python / run_shell /
+    # calculator calls occurring after an edit, scratchpad reasoning write, or earlier computation.
     verification_calls = 0
     has_mutated_or_computed = False
     for tname, is_err in flat_calls:
-        if tname in {"run_pytest", "run_python", "calculator"}:
+        if tname == "verify_and_benchmark":
+            verification_calls += 1
+            if not is_err:
+                has_mutated_or_computed = True
+        elif tname in {"run_pytest", "run_python", "run_shell", "calculator"}:
             if has_mutated_or_computed:
                 verification_calls += 1
-            elif tname in {"run_python", "calculator"} and not is_err:
+            elif tname in {"run_python", "run_shell", "calculator"} and not is_err:
                 has_mutated_or_computed = True
         elif tname in {"write_file", "edit_file", "scratchpad"} and not is_err:
             has_mutated_or_computed = True
@@ -1068,6 +1200,66 @@ def compute_trajectory_metrics(
         if is_err:
             active_failures.add(tname)
 
+    # Research phase turn allocation and scientific-loop closure signals
+    phase_turns: dict[str, int] = {
+        "read": 0,
+        "profile": 0,
+        "search": 0,
+        "edit": 0,
+        "verify": 0,
+    }
+    saw_explore_or_profile = False
+    saw_edit_after_explore = False
+    closed_scientific_loop = False
+    verified_speedup: float | None = None
+
+    for step in steps:
+        tcs = step.get("tool_calls") or []
+        trs = step.get("tool_results") or []
+        step_names = [str(tc.get("name", "")) for tc in tcs if isinstance(tc, dict)]
+        step_cmds = " ".join(
+            str((tc.get("arguments") or {}).get("command", ""))
+            + " "
+            + str((tc.get("arguments") or {}).get("code", ""))
+            for tc in tcs
+            if isinstance(tc, dict)
+        ).lower()
+
+        if "verify_and_benchmark" in step_names or "run_pytest" in step_names:
+            phase_turns["verify"] += 1
+            if saw_edit_after_explore:
+                closed_scientific_loop = True
+        elif any(n in {"write_file", "edit_file"} for n in step_names):
+            phase_turns["edit"] += 1
+            if saw_explore_or_profile:
+                saw_edit_after_explore = True
+        elif any(k in step_cmds for k in ("search_rounds", "search_schedule", "anneal")):
+            phase_turns["search"] += 1
+            if saw_explore_or_profile and ("--write" in step_cmds or ">" in step_cmds):
+                saw_edit_after_explore = True
+            saw_explore_or_profile = True
+        elif any(n in {"run_shell", "run_python"} for n in step_names):
+            if any(k in step_cmds for k in ("verify.py", "make check", "check-sanitize")):
+                phase_turns["verify"] += 1
+                if saw_edit_after_explore:
+                    closed_scientific_loop = True
+            else:
+                phase_turns["profile"] += 1
+                saw_explore_or_profile = True
+        elif any(n in {"read_file", "list_files", "search_files"} for n in step_names):
+            phase_turns["read"] += 1
+            saw_explore_or_profile = True
+
+        for tr in trs:
+            if not isinstance(tr, dict) or tr.get("is_error"):
+                continue
+            m = _SPEEDUP_METRIC_RE.search(str(tr.get("content", "")))
+            if m:
+                try:
+                    verified_speedup = float(m.group(1))
+                except ValueError:
+                    pass
+
     return {
         "completed": completed,
         "objective_score": round(float(objective_score), 6),
@@ -1081,6 +1273,9 @@ def compute_trajectory_metrics(
         "wall_time_s": round(float(wall_time_s), 6),
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
+        "phase_turns": phase_turns,
+        "closed_scientific_loop": closed_scientific_loop,
+        "verified_speedup": verified_speedup,
     }
 
 
@@ -1371,12 +1566,14 @@ async def run_agentic_trial(
                 sentinel.write_text("ok", encoding="utf-8")
                 freshly_initialized_ws = True
 
+            raw_vcb = task.metadata.get("verify_callback") if isinstance(task.metadata, dict) else None
             ws_tools = SandboxedWorkspaceTools(
                 w_path,
                 step_timeout_s=step_timeout_s,
                 max_output_bytes=max_output_bytes,
                 enabled_tools=eff_enabled_tools,
                 subprocess_semaphore=subprocess_semaphore,
+                verify_callback=raw_vcb if callable(raw_vcb) else None,
             )
             if p_scratch:
                 ws_tools.restore_scratchpad(p_scratch)
@@ -1652,6 +1849,13 @@ async def run_agentic_trial(
             objective_score=objective_score,
             wall_time_s=total_wall_s,
         )
+        if grade_details and metrics.get("verified_speedup") is None:
+            gm = _SPEEDUP_METRIC_RE.search(str(grade_details.get("reason", "")))
+            if gm:
+                try:
+                    metrics["verified_speedup"] = float(gm.group(1))
+                except ValueError:
+                    pass
 
         trajectory: dict[str, Any] = {
             "trial_id": eff_trial_id,
