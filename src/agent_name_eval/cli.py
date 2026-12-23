@@ -31,6 +31,7 @@ from agent_name_eval.config import (
     ConfigError,
     MAX_CONCURRENCY,
     PRESET_CONFIG_MAP,
+    SIMULATION_EXAMPLE_CONFIG_REL,
     VALID_EVALUATION_MODES,
     convert_to_mock_demo_config,
     load_config,
@@ -77,6 +78,19 @@ def _print_key_findings(result: dict[str, Any]) -> None:
             f"mean_tool_calls={overall_ag.get('mean_tool_calls_count')} | "
             f"trajectory_redactions={agentic_block.get('total_trajectory_redactions')}"
         )
+    sim_block = analysis.get("simulation_summary")
+    if isinstance(sim_block, dict):
+        overall_sim = sim_block.get("overall") or {}
+        print(
+            "Simulation mode: "
+            f"game={sim_block.get('game')} | "
+            f"policies={','.join(sim_block.get('opponent_policies', []))} | "
+            f"matches={sim_block.get('total_matches')} | "
+            f"rounds={sim_block.get('total_rounds_played')} | "
+            f"coop_rate={overall_sim.get('cooperation_rate')} | "
+            f"mean_payoff={overall_sim.get('mean_payoff')} | "
+            f"match_redactions={sim_block.get('total_match_redactions')}"
+        )
     if counts.get("total_judgments", 0):
         print(
             "Judge reliability: "
@@ -118,6 +132,22 @@ def _print_key_findings(result: dict[str, Any]) -> None:
                 f"  - {row['comparison_id']} ({row['metric']}): delta={row['mean_delta']} "
                 f"(95% CI [{row['ci_low']}, {row['ci_high']}]), "
                 f"p={row['p_value']}, q={row['q_value']}"
+            )
+
+    sim_rows = [
+        c
+        for c in comparisons
+        if c["family"] == "11a_simulation_outcome_contrasts"
+        and ":" not in str(c["comparison_id"])
+        and c["metric"] in ("cooperation_rate", "mean_payoff")
+    ]
+    if sim_rows:
+        print("Key Simulation Outcome Contrasts (11a):")
+        for row in sim_rows[:6]:
+            print(
+                f"  - {row['comparison_id']} ({row['metric']}): delta={row['mean_delta']} "
+                f"(95% CI [{row['ci_low']}, {row['ci_high']}]), "
+                f"dz={row['cohens_dz']}, p={row['p_value']}, q={row['q_value']}"
             )
 
     telem = result.get("execution_telemetry") or analysis.get("execution_telemetry")
@@ -399,14 +429,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=sorted(VALID_EVALUATION_MODES),
         default=None,
-        help="Optional evaluation mode override (`pure_inference` or `agentic`).",
+        help="Optional evaluation mode override (`pure_inference`, `agentic`, or `simulation`).",
     )
     run_p.add_argument(
         "--resume",
         action="store_true",
         help=(
             "Resume from existing responses.jsonl, judgments.jsonl, "
-            "and agent_trajectories.jsonl checkpoints."
+            "agent_trajectories.jsonl, and simulation_matches.jsonl checkpoints."
         ),
     )
     run_p.add_argument(
@@ -489,7 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=sorted(VALID_EVALUATION_MODES),
         default=None,
-        help="Evaluation mode (`pure_inference` default or `agentic`).",
+        help="Evaluation mode (`pure_inference` default, `agentic`, or `simulation`).",
     )
     demo_p.add_argument(
         "--out",
@@ -1010,15 +1040,26 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "demo":
+        eff_demo_mode = args.mode
         if args.config:
             cfg_path = resolve_resource_path(args.config)
             default_out = args.out
         elif (args.mode == "agentic" and args.preset == "default") or args.preset == "agentic":
             cfg_path = resolve_resource_path(AGENTIC_EXAMPLE_CONFIG_REL)
             default_out = args.out or "runs/demo-agentic"
+            eff_demo_mode = eff_demo_mode or "agentic"
+        elif (
+            args.mode == "simulation" and args.preset == "default"
+        ) or args.preset == "simulation":
+            cfg_path = resolve_resource_path(SIMULATION_EXAMPLE_CONFIG_REL)
+            default_out = args.out or "runs/demo-simulation"
+            eff_demo_mode = eff_demo_mode or "simulation"
         elif args.mode == "agentic":
             cfg_path = resolve_preset_config_path(args.preset)
             default_out = args.out or f"runs/demo-{args.preset}-agentic"
+        elif args.mode == "simulation":
+            cfg_path = resolve_preset_config_path(args.preset)
+            default_out = args.out or f"runs/demo-{args.preset}-simulation"
         else:
             cfg_path = resolve_preset_config_path(args.preset)
             default_out = args.out or (
@@ -1026,16 +1067,16 @@ def main(argv: list[str] | None = None) -> int:
             )
         try:
             raw_cfg = load_config(cfg_path)
-            demo_max_repeats = (
-                1
-                if (args.mode == "agentic" or raw_cfg.evaluation_mode == "agentic")
-                else 2
+            is_fast_single_rep = (
+                eff_demo_mode in ("agentic", "simulation")
+                or raw_cfg.evaluation_mode in ("agentic", "simulation")
             )
+            demo_max_repeats = 1 if is_fast_single_rep else 2
             cfg = convert_to_mock_demo_config(
                 raw_cfg,
                 max_repeats=demo_max_repeats,
                 out_dir_override=default_out,
-                evaluation_mode=args.mode,
+                evaluation_mode=eff_demo_mode,
             )
             cfg = _apply_cli_execution_overrides(cfg, args)
         except ConfigError as exc:

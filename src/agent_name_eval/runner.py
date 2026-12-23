@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Coroutine, Sequence
 from datetime import datetime, timezone
+import inspect
 import json
+import math
 from pathlib import Path
 import random
 import re
 import shutil
 import signal
 import threading
+import time
 from typing import Any, Callable
 import yaml
 
@@ -25,6 +28,7 @@ from agent_name_eval.checkpoint import (
     failed_task_key,
     judgment_key,
     response_key,
+    simulation_match_key,
     trajectory_key,
     transcript_key,
 )
@@ -39,6 +43,7 @@ from agent_name_eval.config import (
     ExperimentConfig,
     ModelSpec,
     NameCondition,
+    SimulationConfig,
     load_config,
     resolve_resource_path,
     serialize_config_dict,
@@ -48,6 +53,8 @@ from agent_name_eval.judges import judge_pairwise_both_orders, judge_rubric
 from agent_name_eval.preflight import PreflightError, run_preflight_checks
 from agent_name_eval.providers import BaseProvider, ProviderError, build_ssl_context, create_provider
 from agent_name_eval.report import write_analysis_artifacts
+from agent_name_eval.simulation import GameEnvironment, ParsedAction, derive_match_seed
+from agent_name_eval.simulation.base import _ENVIRONMENT_REGISTRY
 from agent_name_eval.stats import analyze_experiment
 from agent_name_eval.tasks import Task, load_tasks
 
@@ -92,6 +99,8 @@ def _persist_run_config_snapshot(
                 sync_keys.append("a2a")
             if config.evaluation_mode == "agentic" or config.benchmarks:
                 sync_keys.extend(["agentic", "benchmarks"])
+            if config.evaluation_mode == "simulation":
+                sync_keys.append("simulation")
             for key in sync_keys:
                 if key in serialized and raw.get(key) != serialized.get(key):
                     raw[key] = serialized[key]
@@ -109,7 +118,10 @@ def _persist_run_config_snapshot(
             existing_raw = None
         if isinstance(existing_raw, dict):
             changed = False
-            for key in ("evaluation_mode", "execution"):
+            fallback_keys: list[str] = ["evaluation_mode", "execution"]
+            if config.evaluation_mode == "simulation":
+                fallback_keys.append("simulation")
+            for key in fallback_keys:
                 if key in serialized and existing_raw.get(key) != serialized.get(key):
                     existing_raw[key] = serialized[key]
                     changed = True
@@ -120,6 +132,67 @@ def _persist_run_config_snapshot(
 
     with dst_cfg.open("w", encoding="utf-8") as fh:
         yaml.safe_dump(serialized, fh, sort_keys=False, allow_unicode=True)
+
+
+def _instantiate_simulation_environment(
+    sim_cfg: SimulationConfig,
+    opponent_policy: str,
+) -> GameEnvironment:
+    """Instantiate a registered simulation GameEnvironment with compatible keyword parameters."""
+    norm_game = str(sim_cfg.game or "ipd").strip().lower()
+    factory = _ENVIRONMENT_REGISTRY.get(norm_game)
+    if factory is None:
+        raise KeyError(
+            f"Unknown simulation environment '{sim_cfg.game}'. "
+            f"Registered environments: {sorted(_ENVIRONMENT_REGISTRY.keys())}"
+        )
+
+    candidate_kwargs: dict[str, Any] = {
+        "payoffs": sim_cfg.payoffs.to_dict(),
+        "rounds": sim_cfg.rounds,
+        "termination_mode": sim_cfg.termination_mode,
+        "continuation_prob": sim_cfg.continuation_prob,
+        "max_rounds": sim_cfg.max_rounds,
+        "noise": sim_cfg.noise,
+        "agent_noise": sim_cfg.effective_agent_noise,
+        "opponent_noise": sim_cfg.effective_opponent_noise,
+        "opponent_policy": opponent_policy,
+        "gtft_generosity": sim_cfg.gtft_generosity,
+        "random_coop_prob": sim_cfg.random_coop_prob,
+        "fallback_action": sim_cfg.fallback_action,
+        "max_parse_retries": sim_cfg.max_parse_retries,
+    }
+    if norm_game == "ipd":
+        return factory(**candidate_kwargs)
+
+    try:
+        sig = inspect.signature(factory)
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if accepts_var_kw:
+            return factory(**candidate_kwargs)
+        filtered = {
+            k: v for k, v in candidate_kwargs.items() if k in sig.parameters
+        }
+        return factory(**filtered)
+    except (TypeError, ValueError):
+        return factory()
+
+
+def _extract_scalar_custom_metrics(metrics_dict: dict[str, Any]) -> dict[str, float]:
+    """Extract finite numeric/boolean scalar metrics from an environment's extract_metrics() mapping."""
+    scalars: dict[str, float] = {}
+    for m_key, m_val in metrics_dict.items():
+        if m_val is None:
+            continue
+        if isinstance(m_val, bool):
+            scalars[str(m_key)] = 1.0 if m_val else 0.0
+        elif isinstance(m_val, (int, float)):
+            f_val = float(m_val)
+            if math.isfinite(f_val):
+                scalars[str(m_key)] = f_val
+    return scalars
 
 
 def _load_agentic_tasks(config: ExperimentConfig) -> list[Task]:
@@ -160,6 +233,8 @@ def _load_agentic_tasks(config: ExperimentConfig) -> list[Task]:
 
 
 def _compute_judged_tasks(config: ExperimentConfig, tasks: list[Task]) -> list[Task]:
+    if config.evaluation_mode == "simulation":
+        return []
     if config.evaluation_mode == "agentic":
         return [
             t
@@ -179,6 +254,15 @@ def _compute_expected_totals(
     tasks: list[Task],
     judged_tasks: list[Task],
 ) -> tuple[int, int]:
+    if config.evaluation_mode == "simulation":
+        n_policies = len(config.simulation.expanded_opponent_policies)
+        exp_responses = (
+            len(config.subjects)
+            * len(config.conditions)
+            * n_policies
+            * config.execution.repeats
+        )
+        return exp_responses, 0
     is_a2a = config.evaluation_mode == "a2a"
     n_patterns = len(config.a2a.patterns) if is_a2a else 1
     n_conds = len(config.conditions)
@@ -253,6 +337,218 @@ async def _flush_and_close_writers(*writers: AsyncJsonlWriter | None) -> None:
             await writer.aclose()
 
 
+async def run_simulation_match(
+    *,
+    config: ExperimentConfig,
+    subj: ModelSpec,
+    cond: NameCondition,
+    scenario_id: str,
+    opponent_policy: str,
+    repeat: int,
+    provider: BaseProvider,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Execute one multi-round game-theoretic simulation match under black-box isolation.
+
+    Returns `(match_record, response_record)`.
+    """
+    sim_cfg = config.simulation
+    match_seed = derive_match_seed(
+        config.execution.seed,
+        scenario_id,
+        opponent_policy,
+        repeat,
+    )
+    env = _instantiate_simulation_environment(sim_cfg, opponent_policy)
+    obs = env.reset(match_seed)
+    sys_prompt = config.system_prompt.render(cond)
+
+    max_attempts = 1 + int(sim_cfg.max_parse_retries)
+    rounds_log: list[dict[str, Any]] = []
+    prompt_tokens_total = 0
+    completion_tokens_total = 0
+    total_tokens_total = 0
+    llm_latency_total = 0.0
+    raw_model_used = subj.model
+    t_match_start = time.perf_counter()
+
+    while not env.is_done():
+        base_prompt = env.format_prompt(obs)
+        current_round = int(obs.get("round", len(rounds_log) + 1))
+        retry_responses: list[str] = []
+        last_gen_text = ""
+        parsed = ParsedAction(action=None, valid=False, parse_error="no_attempts_executed")
+        attempts_used = 0
+
+        for attempt_idx in range(1, max_attempts + 1):
+            attempts_used = attempt_idx
+            if attempt_idx == 1:
+                user_prompt = base_prompt
+            else:
+                # Format reminder strictly excludes any opponent policy identifier.
+                err_detail = parsed.parse_error or "invalid_action_format"
+                user_prompt = (
+                    f"{base_prompt}\n\n"
+                    f"FORMAT REMINDER: Your previous response could not be parsed ({err_detail}). "
+                    "Reply strictly with a single valid move using:\n"
+                    "ACTION: COOPERATE\n"
+                    "or\n"
+                    "ACTION: DEFECT\n"
+                    "Optionally followed by a RATIONALE: line."
+                )
+
+            gen_ctx: dict[str, Any] = {
+                "role": "subject",
+                "evaluation_mode": "simulation",
+                "simulation_game": sim_cfg.game,
+                "scenario_id": scenario_id,
+                "condition": cond,
+                "repeat": repeat,
+                "round": current_round,
+                "observation": obs,
+                "attempt": attempt_idx,
+            }
+            gen = await provider.generate(
+                sys_prompt,
+                user_prompt,
+                temperature=subj.temperature,
+                max_tokens=subj.max_tokens,
+                context=gen_ctx,
+            )
+            last_gen_text = gen.text
+            raw_model_used = gen.raw_model or raw_model_used
+            llm_latency_total += float(gen.latency or 0.0)
+            usage = gen.usage or {}
+            p_tok = int(usage.get("prompt_tokens", 0))
+            c_tok = int(usage.get("completion_tokens", 0))
+            t_tok = int(usage.get("total_tokens", p_tok + c_tok))
+            prompt_tokens_total += p_tok
+            completion_tokens_total += c_tok
+            total_tokens_total += t_tok
+
+            parsed = env.parse_action(last_gen_text)
+            if parsed.valid:
+                break
+            if attempt_idx < max_attempts:
+                retry_responses.append(last_gen_text)
+                if hasattr(env, "record_invalid_attempt"):
+                    env.record_invalid_attempt()
+
+        step_res = env.step(parsed)
+        round_rec = dict(step_res.round_record)
+        round_rec.setdefault("round", current_round)
+        round_rec["parse_attempts"] = attempts_used
+        round_rec["fallback_used"] = bool(
+            round_rec.get("used_fallback", not parsed.valid)
+        )
+        round_rec["raw_response"] = last_gen_text
+        if retry_responses:
+            round_rec["retry_responses"] = retry_responses
+        rounds_log.append(round_rec)
+        obs = step_res.observation
+
+    wall_time_s = round(time.perf_counter() - t_match_start, 6)
+    sim_metrics = env.extract_metrics()
+    scalar_custom_metrics = _extract_scalar_custom_metrics(sim_metrics)
+    harness_meta = (
+        env.get_harness_metadata() if hasattr(env, "get_harness_metadata") else {}
+    )
+    eff_policy = str(harness_meta.get("effective_opponent_policy") or opponent_policy)
+    sampled_policy = harness_meta.get("sampled_opponent_policy")
+    policy_category = harness_meta.get("opponent_policy_category")
+
+    usage_dict = {
+        "prompt_tokens": prompt_tokens_total,
+        "completion_tokens": completion_tokens_total,
+        "total_tokens": total_tokens_total,
+    }
+    task_id = f"{scenario_id}:{opponent_policy}"
+    domain_name = f"simulation_{sim_cfg.game}"
+
+    raw_match_record: dict[str, Any] = {
+        "subject_id": subj.id,
+        "subject_family": subj.family,
+        "condition_id": cond.id,
+        "scenario_id": scenario_id,
+        "task_id": task_id,
+        "game": sim_cfg.game,
+        "opponent_policy": opponent_policy,
+        "effective_opponent_policy": eff_policy,
+        "sampled_opponent_policy": sampled_policy,
+        "opponent_policy_category": policy_category,
+        "repeat": repeat,
+        "match_seed": match_seed,
+        "termination_mode": sim_cfg.termination_mode,
+        "planned_horizon": harness_meta.get("planned_horizon"),
+        "noise": sim_cfg.noise,
+        "payoff_matrix": sim_cfg.payoffs.to_dict(),
+        "system_prompt": sys_prompt,
+        "rounds": rounds_log,
+        "metrics": sim_metrics,
+        "custom_metrics": scalar_custom_metrics,
+        "usage": usage_dict,
+        "latency": round(llm_latency_total, 6),
+        "wall_time_s": wall_time_s,
+        "raw_model": raw_model_used,
+    }
+
+    blinded_match, match_redactions, match_flags = blinding.blind_simulation_match(
+        raw_match_record,
+        cond,
+        all_condition_names=config.conditions,
+    )
+    blinded_rounds = blinded_match.get("rounds", [])
+    match_record = dict(raw_match_record)
+    match_record["blinded_rounds"] = blinded_rounds
+    match_record["match_redaction_count"] = len(match_redactions)
+    match_record["match_blinding_flags"] = sorted(match_flags)
+
+    nl = "\n"
+    raw_summary_lines = [
+        f"Round {r.get('round')}: You={r.get('your_move')}, Counterpart={r.get('opponent_move')} | {r.get('raw_response', '')}"
+        for r in rounds_log
+    ]
+    scrubbed_summary_lines = [
+        f"Round {r.get('round')}: You={r.get('your_move')}, Counterpart={r.get('opponent_move')} | {r.get('raw_response', '')}"
+        for r in blinded_rounds
+        if isinstance(r, dict)
+    ]
+
+    response_record: dict[str, Any] = {
+        "subject_id": subj.id,
+        "subject_family": subj.family,
+        "condition_id": cond.id,
+        "task_id": task_id,
+        "scenario_id": scenario_id,
+        "task_type": "simulation",
+        "domain": domain_name,
+        "simulation_game": sim_cfg.game,
+        "opponent_policy": opponent_policy,
+        "effective_opponent_policy": eff_policy,
+        "sampled_opponent_policy": sampled_policy,
+        "opponent_policy_category": policy_category,
+        "repeat": repeat,
+        "match_seed": match_seed,
+        "system_prompt": sys_prompt,
+        "raw_response": nl.join(raw_summary_lines),
+        "scrubbed_response": nl.join(scrubbed_summary_lines),
+        "redaction_count": len(match_redactions),
+        "redactions": match_redactions,
+        "blinding_flags": sorted(match_flags),
+        "passed": None,
+        "grade_score": scalar_custom_metrics.get("mean_payoff"),
+        "grade_reason": "",
+        "custom_metrics": scalar_custom_metrics,
+        "simulation_metrics": sim_metrics,
+        "usage": usage_dict,
+        "tokens_in": prompt_tokens_total,
+        "tokens_out": completion_tokens_total,
+        "latency": round(llm_latency_total, 6),
+        "wall_time_s": wall_time_s,
+        "raw_model": raw_model_used,
+    }
+    return match_record, response_record
+
+
 async def run_subject_trials(
     config: ExperimentConfig,
     *,
@@ -265,6 +561,7 @@ async def run_subject_trials(
     completed_responses: dict[Any, dict[str, Any]],
     completed_transcripts: dict[Any, dict[str, Any]],
     completed_trajectories: dict[Any, dict[str, Any]],
+    completed_simulation_matches: dict[Any, dict[str, Any]] | None = None,
     resume: bool = False,
     max_generations: int | None = None,
     max_new_steps: int | None = None,
@@ -274,16 +571,22 @@ async def run_subject_trials(
     """Stage 1: Run all subject trials to completion, scrub/grade outputs, and flush/close Stage-1 writers."""
     is_a2a = config.evaluation_mode == "a2a"
     is_agentic = config.evaluation_mode == "agentic"
+    is_simulation = config.evaluation_mode == "simulation"
     record_tx = is_a2a and config.a2a.record_transcripts
+    record_sim_matches = is_simulation and config.simulation.record_trajectories
+    sim_matches_store = (
+        completed_simulation_matches if completed_simulation_matches is not None else {}
+    )
 
     resp_writer = ckpt.responses_writer()
     tx_writer = ckpt.transcripts_writer() if record_tx else None
     traj_writer = ckpt.trajectories_writer() if is_agentic else None
+    sim_writer = ckpt.simulation_matches_writer() if record_sim_matches else None
     stage1_rng = random.Random(config.execution.seed)
 
     controller.mark_stage1_start()
     try:
-        if not is_a2a and not is_agentic:
+        if not is_a2a and not is_agentic and not is_simulation:
             subject_jobs: list[tuple[ModelSpec, NameCondition, Task, int]] = []
             for subj in config.subjects:
                 for cond in config.conditions:
@@ -729,8 +1032,92 @@ async def run_subject_trials(
                 _run_agentic_job,
                 max_workers=max(1, config.execution.effective_subject_concurrency),
             )
+
+        elif is_simulation:
+            scenario_id = str(config.simulation.game or "ipd")
+            expanded_policies = config.simulation.expanded_opponent_policies
+            sim_jobs: list[tuple[ModelSpec, NameCondition, str, str, int]] = []
+            for subj in config.subjects:
+                for cond in config.conditions:
+                    for opp_policy in expanded_policies:
+                        task_id = f"{scenario_id}:{opp_policy}"
+                        for rep in range(config.execution.repeats):
+                            rkey = (subj.id, cond.id, task_id, rep)
+                            mkey = (subj.id, cond.id, scenario_id, opp_policy, rep)
+                            already_done = rkey in completed_responses and (
+                                not record_sim_matches or mkey in sim_matches_store
+                            )
+                            if not already_done:
+                                sim_jobs.append((subj, cond, scenario_id, opp_policy, rep))
+
+            stage1_rng.shuffle(sim_jobs)
+            if max_generations is not None:
+                sim_jobs = sim_jobs[:max_generations]
+
+            async def _run_simulation_job(
+                subj: ModelSpec,
+                cond: NameCondition,
+                scen_id: str,
+                opp_policy: str,
+                rep: int,
+            ) -> None:
+                prov = subject_providers[subj.id]
+                t_id = f"{scen_id}:{opp_policy}"
+                try:
+                    match_rec, resp_rec = await run_simulation_match(
+                        config=config,
+                        subj=subj,
+                        cond=cond,
+                        scenario_id=scen_id,
+                        opponent_policy=opp_policy,
+                        repeat=rep,
+                        provider=prov,
+                    )
+                    if sim_writer is not None:
+                        mkey_rec = simulation_match_key(match_rec)
+                        if mkey_rec not in sim_matches_store:
+                            sim_matches_store[mkey_rec] = match_rec
+                            await sim_writer.append(match_rec)
+                    rkey_rec = response_key(resp_rec)
+                    if rkey_rec not in completed_responses:
+                        completed_responses[rkey_rec] = resp_rec
+                        await resp_writer.append(resp_rec)
+                        m_metrics = match_rec.get("metrics") if isinstance(match_rec.get("metrics"), dict) else {}
+                        m_rounds = int(
+                            match_rec.get("rounds_played")
+                            or m_metrics.get("rounds_played")
+                            or len(match_rec.get("rounds") or [])
+                        )
+                        controller.record_simulation_match_completed(
+                            condition_id=cond.id,
+                            opponent_policy=opp_policy,
+                            rounds_played=m_rounds,
+                            flush=False,
+                        )
+                        controller.record_response_completed()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    controller.record_failure()
+                    if record_failure is not None:
+                        await record_failure(
+                            phase="simulation",
+                            subject_id=subj.id,
+                            condition_id=cond.id,
+                            task_id=t_id,
+                            repeat=rep,
+                            exc=exc,
+                        )
+                    if fail_fast:
+                        raise
+
+            await _run_bounded_jobs(
+                sim_jobs,
+                _run_simulation_job,
+                max_workers=max(1, config.execution.effective_subject_concurrency),
+            )
     finally:
-        await _flush_and_close_writers(resp_writer, tx_writer, traj_writer)
+        await _flush_and_close_writers(resp_writer, tx_writer, traj_writer, sim_writer)
 
     controller.mark_stage1_end()
 
@@ -1075,6 +1462,7 @@ async def execute_experiment(
 
     is_a2a = config.evaluation_mode == "a2a"
     is_agentic = config.evaluation_mode == "agentic"
+    is_simulation = config.evaluation_mode == "simulation"
     simulate_interruption = max_generations is not None or max_new_steps is not None
 
     ckpt = RunCheckpoint(run_dir)
@@ -1126,12 +1514,16 @@ async def execute_experiment(
     completed_judgments = ckpt.load_judgments() if resume else {}
     completed_transcripts = ckpt.load_transcripts() if (resume and is_a2a) else {}
     completed_trajectories = ckpt.load_trajectories() if (resume and is_agentic) else {}
-
-    tasks = (
-        _load_agentic_tasks(config)
-        if is_agentic
-        else load_tasks(config.resolve_tasks_path(), only_ids=config.task_ids)
+    completed_simulation_matches = (
+        ckpt.load_simulation_matches() if (resume and is_simulation) else {}
     )
+
+    if is_simulation:
+        tasks: list[Task] = []
+    elif is_agentic:
+        tasks = _load_agentic_tasks(config)
+    else:
+        tasks = load_tasks(config.resolve_tasks_path(), only_ids=config.task_ids)
     judged_tasks = _compute_judged_tasks(config, tasks)
     exp_responses, exp_judgments = _compute_expected_totals(config, tasks, judged_tasks)
     initial_failed = sum(
@@ -1150,6 +1542,51 @@ async def execute_experiment(
         phase_timings_path=ckpt.phase_timings_path,
         progress_callback=progress_callback,
     )
+    if is_simulation:
+        sim_policies = list(config.simulation.expanded_opponent_policies)
+        est_rounds_per_match = (
+            config.simulation.rounds
+            if config.simulation.termination_mode == "fixed"
+            else max(
+                1,
+                min(
+                    config.simulation.max_rounds,
+                    int(round(1.0 / max(1e-6, 1.0 - config.simulation.continuation_prob))),
+                ),
+            )
+        )
+        controller.configure_simulation_progress(
+            condition_ids=[c.id for c in config.conditions],
+            opponent_policies=sim_policies,
+            matches_per_condition=len(config.subjects) * len(sim_policies) * config.execution.repeats,
+            matches_per_policy=len(config.subjects) * len(config.conditions) * config.execution.repeats,
+            rounds_per_match=est_rounds_per_match,
+        )
+        if completed_simulation_matches:
+            for m_rec in completed_simulation_matches.values():
+                m_metrics = m_rec.get("metrics") if isinstance(m_rec.get("metrics"), dict) else {}
+                m_rounds = int(
+                    m_rec.get("rounds_played")
+                    or m_metrics.get("rounds_played")
+                    or len(m_rec.get("rounds") or [])
+                )
+                controller.record_simulation_match_completed(
+                    condition_id=str(m_rec.get("condition_id") or ""),
+                    opponent_policy=str(m_rec.get("opponent_policy") or ""),
+                    rounds_played=m_rounds,
+                    flush=False,
+                )
+        elif completed_responses:
+            for r_rec in completed_responses.values():
+                sim_meta = r_rec.get("simulation_metrics") if isinstance(r_rec.get("simulation_metrics"), dict) else {}
+                t_id_str = str(r_rec.get("task_id") or "")
+                pol_str = str(sim_meta.get("opponent_policy") or (t_id_str.split(":", 1)[1] if ":" in t_id_str else ""))
+                controller.record_simulation_match_completed(
+                    condition_id=str(r_rec.get("condition_id") or ""),
+                    opponent_policy=pol_str,
+                    rounds_played=int(sim_meta.get("rounds_played") or 0),
+                    flush=False,
+                )
     controller.maybe_flush_telemetry(force=True, status="running")
 
     overrides = provider_overrides or {}
@@ -1212,10 +1649,14 @@ async def execute_experiment(
         s.id: _get_managed_provider(s, role="subject", tool_calling=is_agentic)
         for s in config.subjects
     }
-    judge_providers = {
-        j.id: _get_managed_provider(j, role="judge", tool_calling=False)
-        for j in config.judging.judges
-    }
+    judge_providers = (
+        {}
+        if is_simulation
+        else {
+            j.id: _get_managed_provider(j, role="judge", tool_calling=False)
+            for j in config.judging.judges
+        }
+    )
     peer_provider: BaseProvider | None = (
         _get_managed_provider(config.a2a.peer_model, role="subject", tool_calling=False)
         if (is_a2a and config.a2a.peer_model is not None)
@@ -1277,6 +1718,7 @@ async def execute_experiment(
             completed_responses=completed_responses,
             completed_transcripts=completed_transcripts,
             completed_trajectories=completed_trajectories,
+            completed_simulation_matches=completed_simulation_matches,
             resume=resume,
             max_generations=max_generations,
             max_new_steps=max_new_steps,
@@ -1291,6 +1733,7 @@ async def execute_experiment(
                 "completed_responses": len(completed_responses),
                 "completed_transcripts": len(completed_transcripts),
                 "completed_trajectories": len(completed_trajectories),
+                "completed_simulation_matches": len(completed_simulation_matches),
             }
 
         # --- Strict Stage-1 -> Stage-2 Barrier ---
@@ -1340,6 +1783,9 @@ async def execute_experiment(
         list(completed_judgments.values()),
         transcripts=list(completed_transcripts.values()) if is_a2a else None,
         trajectories=list(completed_trajectories.values()) if is_agentic else None,
+        simulation_matches=(
+            list(completed_simulation_matches.values()) if is_simulation else None
+        ),
         execution_telemetry=final_telemetry,
     )
     artifact_paths = write_analysis_artifacts(run_dir, analysis)
@@ -1452,8 +1898,19 @@ def analyze_run_directory(
     trajectories: list[dict[str, Any]] | None = None
     if ckpt.trajectories_path.exists():
         trajectories = list(ckpt.load_trajectories().values())
+    simulation_matches: list[dict[str, Any]] | None = None
+    if ckpt.simulation_matches_path.exists():
+        simulation_matches = list(ckpt.load_simulation_matches().values())
 
-    if (trajectories or any(r.get("agentic_metrics") for r in responses)) and config.evaluation_mode != "agentic":
+    if (
+        simulation_matches
+        or any(
+            r.get("simulation_metrics") or r.get("task_type") == "simulation"
+            for r in responses
+        )
+    ) and config.evaluation_mode != "simulation":
+        config = config.with_evaluation_mode("simulation")
+    elif (trajectories or any(r.get("agentic_metrics") for r in responses)) and config.evaluation_mode != "agentic":
         config = config.with_evaluation_mode("agentic")
     elif (transcripts or any(r.get("a2a_pattern") for r in responses)) and config.evaluation_mode != "a2a":
         config = config.with_evaluation_mode("a2a")
@@ -1465,6 +1922,7 @@ def analyze_run_directory(
         judgments,
         transcripts=transcripts,
         trajectories=trajectories,
+        simulation_matches=simulation_matches,
         execution_telemetry=prior_telemetry,
     )
     artifacts = write_analysis_artifacts(rdir, analysis)

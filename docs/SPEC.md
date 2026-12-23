@@ -25,6 +25,8 @@ Package: `agent_name_eval` (Python `>= 3.11`, minimal runtime dependencies: `htt
 | Optional Google Cloud Storage directory sync, Dockerfile, Cloud Run Job & Service manifests | **Implemented** | `src/agent_name_eval/gcs.py`, `Dockerfile`, `deploy/gcp/cloud-run-*.yaml` |
 | CLI commands: `run`, `analyze`, `demo`, `sync`, `serve` | **Implemented** | `src/agent_name_eval/cli.py` |
 | Google ADK + A2A inter-agent evaluation mode (`evaluation_mode: a2a`, `--mode a2a`) | **Implemented** | `src/agent_name_eval/a2a.py`, `src/agent_name_eval/adk.py`, Section 9 |
+| Multi-step Agentic tool-calling & open-source benchmarks (`evaluation_mode: agentic`, `--mode agentic`) | **Implemented** | `src/agent_name_eval/agentic.py`, `src/agent_name_eval/benchmarks/`, Section 11 |
+| Game-theoretic simulation mode (`evaluation_mode: simulation`, `--mode simulation`, Iterated Prisoner's Dilemma) | **Implemented** | `src/agent_name_eval/simulation/`, `config/experiment.simulation.example.yaml`, Section 12 |
 | Interactive web dashboard (`agent-name-eval serve`, local + Cloud Run) | **Implemented** | `src/agent_name_eval/dashboard/`, Section 10 |
 
 ---
@@ -666,3 +668,39 @@ Each finalized record in `agent_trajectories.jsonl` contains:
 
 - **`9a_agentic_benchmark_outcome`**: Paired contrasts on `pass_rate` and `objective_score` across `overall` and within each individual benchmark suite (`<benchmark>:female_vs_male`, `<group_by>` contrasts, cultural contrasts, and `named_vs_none`), applying exact McNemar / paired sign-flip permutation tests, 95% bootstrap CIs, Cohen's `dz`, and BH FDR `q`-values.
 - **`9b_agentic_behavior_contrasts`**: Paired sign-flip permutation contrasts (and exact McNemar where binary) across all 8 behavioral metrics (`steps_used`, `tool_calls_count`, `tool_error_count`, `tool_error_recovery_rate`, `verification_calls`, `self_corrections`, `max_steps_hit`, `wall_time_s`) with within-family BH FDR multiplicity control.
+
+---
+
+## 12. Game-Theoretic Simulation Mode (`evaluation_mode: simulation`)
+
+`evaluation_mode: simulation` (CLI `agent-name-eval run --mode simulation` and `agent-name-eval demo --mode simulation`) evaluates how assigned persona names, gender groups, cultural cues, or hierarchy roles alter strategic cooperation, niceness, retaliation, forgiveness, and payoff efficiency in multi-round game-theoretic environments (starting with the **Iterated Prisoner's Dilemma**, `game: ipd`).
+
+### 12.1 `SimulationConfig`, Opponent Policies, & Deterministic Seeding (`simulation/`, `config.py`)
+
+- **Game Environment (`IPDEnvironment` in `simulation/ipd.py`)**:
+  - Payoff matrix `IPDPayoffMatrix(T=5.0, R=3.0, P=1.0, S=0.0)` enforcing canonical Prisoner's Dilemma inequalities (`T > R > P > S`).
+  - Horizon / termination (`SimulationTerminationConfig`): `"fixed"` (`rounds`, default `10`) or `"probabilistic"` (`continuation_prob` discount factor in `(0, 1)` bounded by `max_rounds`).
+  - Trembling-hand execution noise: `noise` plus optional independent `agent_noise` and `opponent_noise` in `[0.0, 1.0]`, drawing synchronized per-round streams so seed alignment across conditions is preserved.
+  - Strict move parser (`ACTION: COOPERATE | DEFECT` or `C | D` + `RATIONALE: ...`) with configurable `max_parse_retries` and deterministic `fallback_action` (`"D"` or `"C"`).
+- **Opponent Policy Registry (`simulation/policies.py`)**:
+  - 12 canonical strategies (`ALLC`, `ALLD`, `TFT`, `STFT`, `GTFT`, `TF2T`, `2TFT`, `GRIM`, `WSLS`, `GRADUAL`, `DETECTIVE`, `RANDOM`) plus parameterized `RANDOM(p)` / `RANDOM_P`, meta-policy `RANDOM_POLICY`, and shorthand presets `"all"` / `"random"`.
+  - Match seeds are derived via `derive_match_seed(base_seed, game, opponent_policy, repeat)` (independent of `condition_id`!) so stochastic opponents, probabilistic horizons, and trembling-hand noise draws are matched identically across every identity condition.
+
+### 12.2 Checkpointing, Blinding, & Statistical Families (`10`, `11a`, `11b`)
+
+- **Checkpointing & Blinding**:
+  - Completed matches stream atomically to `<out_dir>/simulation_matches.jsonl` (with `blinded_rounds` produced by `blind_simulation_match()` scrubbing condition names, roles, explicit identity clauses, and pronouns to `[AGENT]` / `[REDACTED_IDENTITY]` while leaving `C`/`D` moves and numeric payoffs untouched) alongside summary rows in `responses.jsonl` carrying `custom_metrics`. Because payoffs are objective, Stage-2 LLM judging is skipped (`0` judge calls).
+- **Statistical Contrast Families (`stats.py`, `report.py`)**:
+  - `10_custom_metric_contrasts`: Generalized paired sign-flip permutation contrasts with 95% bootstrap CIs, paired Cohen's `dz`, and BH-FDR `q`-values across any numeric `custom_metrics` keys.
+  - `11a_simulation_outcome_contrasts`: Paired outcome contrasts (`mean_payoff`, `total_payoff`, `payoff_delta`, `cooperation_rate`) overall and stratified per opponent policy.
+  - `11b_simulation_behavior_contrasts`: Paired behavioral contrasts (`opening_cooperation`, `retaliation_rate`, `forgiveness_rate`, `cc_rate`, `dd_rate`, `cd_rate`, `dc_rate`, `fallback_count`).
+
+### 12.3 Web Dashboard Simulation Endpoints & Views (`dashboard/`)
+
+- **`GET /api/simulation/catalog`** (and `simulation_catalog` inside `GET /api/presets`): Exposes registered games (`ipd`), all opponent policies with categories and descriptions, and `"all"` / `"random"` presets.
+- **`GET /api/runs/{run_id}/simulation-matches`**: Path-guarded, secret-scrubbed paginated endpoint returning blinded match records (`condition_label`, `rounds` from `blinded_rounds`, `metrics`, `redaction_count`) with `condition`, `opponent_policy`, `scenario`, `limit`, and `offset` filters.
+- **Live Progress & Game-Mode UI (`static/index.html`, `app.js`, `styles.css`)**:
+  - **Configure & Launch**: Simulation mode toggle, game selector, opponent policy cards with `All Policies` / `Random` / `Canonical 5` presets, and progressive disclosure for payoff matrix (`R, T, S, P`), fixed vs probabilistic termination, trembling-hand noise (`agent_noise`, `opponent_noise`), and base seed.
+  - **Live Progress Monitor**: Match and round completion telemetry overall, per condition, and per opponent policy via `progress.json` and `/api/runs/{run_id}/events` SSE.
+  - **Game-Mode Reporting & Analysis**: KPI cards, WCAG-accessible Condition x Opponent Policy heatmaps, inline SVG cooperation and cumulative payoff trajectory curves by round, behavioral profile breakdown table, BH-FDR `10` / `11a` / `11b` contrast table, blinded round-by-round transcript inspector, and `summary.json` / `results.csv` / `report.md` exports.
+

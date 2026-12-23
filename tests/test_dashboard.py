@@ -224,7 +224,11 @@ def test_presets_endpoint_returns_all_four_presets_and_tasks(client: TestClient)
         "agentic",
     }
     assert "a2a" not in payload["valid_evaluation_modes"]
-    assert set(payload["valid_evaluation_modes"]) == {"pure_inference", "agentic"}
+    assert set(payload["valid_evaluation_modes"]) == {
+        "pure_inference",
+        "agentic",
+        "simulation",
+    }
     assert "vertex_meta_responses" in payload["valid_providers"]
 
     # Both default and agentic presets share the unified 23-condition 2x5 matrix + 3 canonical subjects

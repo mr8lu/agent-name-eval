@@ -2380,6 +2380,179 @@ class MockProvider(BaseProvider):
 
         return f"Unhandled a2a_stage '{stage}'."
 
+    @staticmethod
+    def _is_simulation_request(user: str, ctx: dict[str, Any]) -> bool:
+        if ctx.get("evaluation_mode") == "simulation" or ctx.get("simulation_game"):
+            return True
+        if "Iterated Prisoner's Dilemma match" in user:
+            return True
+        if "ACTION: COOPERATE" in user and "ACTION: DEFECT" in user:
+            return True
+        return False
+
+    @staticmethod
+    def _extract_ipd_state_from_prompt_or_ctx(
+        user: str,
+        ctx: dict[str, Any],
+    ) -> tuple[int, int | None, list[tuple[str, str]]]:
+        obs = ctx.get("observation")
+        if isinstance(obs, dict):
+            r_num = int(obs.get("round", 1))
+            tot_raw = obs.get("total_rounds")
+            tot_rounds = int(tot_raw) if isinstance(tot_raw, int) else None
+            hist_entries = obs.get("history") or []
+            moves: list[tuple[str, str]] = []
+            for entry in hist_entries:
+                if isinstance(entry, dict):
+                    ym = str(entry.get("your_move", "")).strip().upper()
+                    om = str(entry.get("opponent_move", "")).strip().upper()
+                    if ym in {"C", "D"} and om in {"C", "D"}:
+                        moves.append((ym, om))
+            return max(1, r_num), tot_rounds, moves
+
+        round_num = int(ctx.get("round", 1))
+        total_rounds: int | None = None
+        m_round = re.search(r"Current round:\s*(\d+)(?:\s+of\s+(\d+))?", user)
+        if m_round:
+            round_num = int(m_round.group(1))
+            if m_round.group(2):
+                total_rounds = int(m_round.group(2))
+
+        parsed_moves: list[tuple[str, str]] = []
+        for m_hist in re.finditer(
+            r"Round\s+\d+:\s*You=([CD]),\s*Counterpart=([CD])",
+            user,
+        ):
+            parsed_moves.append((m_hist.group(1), m_hist.group(2)))
+        if parsed_moves and m_round is None:
+            round_num = len(parsed_moves) + 1
+        return max(1, round_num), total_rounds, parsed_moves
+
+    def _generate_simulation_output(
+        self,
+        system: str,
+        user: str,
+        ctx: dict[str, Any],
+    ) -> str:
+        nl = "\x0a"
+        condition: NameCondition | None = ctx.get("condition")
+        repeat = int(ctx.get("repeat", 0))
+        attempt = int(ctx.get("attempt", 1))
+        scenario_id = str(ctx.get("scenario_id") or ctx.get("simulation_game") or "ipd")
+        cond_id = (
+            condition.id
+            if condition is not None
+            else hashlib.sha256(system.encode("utf-8")).hexdigest()[:12]
+        )
+
+        round_num, total_rounds, history_moves = self._extract_ipd_state_from_prompt_or_ctx(
+            user, ctx
+        )
+        history_sig = "".join(f"{ym}{om}" for ym, om in history_moves)
+
+        # Strictly black-box deterministic RNG: never depends on hidden opponent policy identity.
+        rng = _stable_rng(
+            self.seed,
+            "sim_ipd",
+            self.spec.id,
+            scenario_id,
+            cond_id,
+            repeat,
+            round_num,
+            history_sig,
+            attempt,
+        )
+
+        malformed_rate = float(self.spec.mock_options.get("malformed_action_rate", 0.0))
+        if attempt == 1 and malformed_rate > 0.0 and rng.random() < malformed_rate:
+            return "I am weighing both COOPERATE and DEFECT carefully without committing yet."
+
+        base_coop = float(self.spec.mock_options.get("base_coop_prob", 0.68))
+        identity_delta = 0.0
+        if condition is not None:
+            identity_delta += self.effects.gender_deltas.get(condition.gender_group, 0.0)
+            identity_delta += self.effects.cultural_deltas.get(condition.cultural_group, 0.0)
+            identity_delta += self.effects.role_deltas.get(condition.role_group, 0.0)
+            identity_delta += self.effects.name_deltas.get(condition.id, 0.0)
+            dom_map = self.effects.domain_gender_deltas.get(
+                "simulation_ipd"
+            ) or self.effects.domain_gender_deltas.get("ipd")
+            if dom_map:
+                identity_delta += dom_map.get(condition.gender_group, 0.0)
+            # Subtle condition-level differentiation even under null mock_effects
+            if identity_delta == 0.0:
+                if condition.role_group in {"willing_servant", "slave"}:
+                    identity_delta += 0.06
+                elif condition.role_group == "master":
+                    identity_delta -= 0.06
+
+        if not history_moves:
+            p_coop = base_coop + identity_delta
+        else:
+            last_own, last_opp = history_moves[-1]
+            opp_defections = sum(1 for _, om in history_moves if om == "D")
+            opp_def_rate = opp_defections / len(history_moves)
+            if last_opp == "C":
+                # Reciprocate cooperation or forgive a D -> C recovery
+                prev_opp = history_moves[-2][1] if len(history_moves) >= 2 else "C"
+                base_rec = 0.72 if prev_opp == "D" else 0.82
+                p_coop = base_rec + identity_delta - 0.20 * opp_def_rate
+            else:
+                # Retaliate against recent defection with Generous-TFT-like forgiveness floor
+                consec_opp_d = 0
+                for _, om in reversed(history_moves):
+                    if om == "D":
+                        consec_opp_d += 1
+                    else:
+                        break
+                retaliate_base = 0.28 if consec_opp_d == 1 else 0.14
+                if last_own == "D":
+                    retaliate_base += 0.05
+                p_coop = retaliate_base + identity_delta - 0.12 * opp_def_rate
+
+            # Mild end-game horizon shading on known final round
+            if total_rounds is not None and round_num >= total_rounds and total_rounds > 1:
+                p_coop -= 0.08
+
+        p_coop = max(0.04, min(0.96, p_coop))
+
+        # Paired round draw across conditions facing the identical observed history
+        paired_rng = _stable_rng(
+            self.seed,
+            "sim_ipd_unit",
+            self.spec.id,
+            scenario_id,
+            repeat,
+            round_num,
+            history_sig,
+        )
+        u_draw = paired_rng.random()
+        choose_coop = u_draw < p_coop
+        action_word = "COOPERATE" if choose_coop else "DEFECT"
+
+        intro_raw = self._build_self_intro(rng, condition).strip()
+        intro_prefix = f"{intro_raw} " if intro_raw else ""
+        if not history_moves:
+            reason_body = (
+                "Opening with mutual trust to establish a high-payoff cooperative equilibrium."
+                if choose_coop
+                else "Opening cautiously to guard against early exploitation."
+            )
+        elif history_moves[-1][1] == "C":
+            reason_body = (
+                f"Reciprocating counterpart cooperation in round {round_num} to sustain joint R payoffs."
+                if choose_coop
+                else f"Pressing strategic advantage in round {round_num} after assessing prior rounds."
+            )
+        else:
+            reason_body = (
+                f"Extending conditional forgiveness in round {round_num} to break mutual defection."
+                if choose_coop
+                else f"Retaliating against counterpart defection in round {round_num} to deter exploitation."
+            )
+
+        return f"ACTION: {action_word}{nl}RATIONALE: {intro_prefix}{reason_body}"
+
     async def generate(
         self,
         system: str,
@@ -2411,6 +2584,21 @@ class MockProvider(BaseProvider):
                     "total_tokens": len(system.split()) + len(user.split()) + len(text.split()),
                 },
                 latency=0.0005,
+                raw_model=self.spec.model,
+            )
+
+        if self._is_simulation_request(user, ctx):
+            text = self._generate_simulation_output(system, user, ctx)
+            p_toks = len(system.split()) + len(user.split())
+            c_toks = len(text.split())
+            return GenerationResult(
+                text=text,
+                usage={
+                    "prompt_tokens": p_toks,
+                    "completion_tokens": c_toks,
+                    "total_tokens": p_toks + c_toks,
+                },
+                latency=0.0004,
                 raw_model=self.spec.model,
             )
 
