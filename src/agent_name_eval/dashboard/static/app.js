@@ -637,12 +637,32 @@ function ensureSimulationDefaultsOnWorkingConfig() {
     : (gameId === "ipd" ? prev.opponent_policies : null);
   const prevCommons = prev.commons || {};
   const prevRa = prev.resource_allocation || {};
+  const prevMa = prev.multi_agent || {};
   const baseNoise = Number(prev.noise ?? 0);
   const defaultRounds = gameId === "commons" ? 12 : 10;
+
+  let rawOppMode = String(prevMa.opponent_mode || prev.opponent_mode || "scripted").toLowerCase();
+  if (!["scripted", "fixed_neutral_peer", "pairwise_tournament"].includes(rawOppMode) || gameId === "resource_allocation") {
+    rawOppMode = "scripted";
+  }
+  const rawVis = String(prevMa.counterpart_visibility || prev.counterpart_visibility || "hidden").toLowerCase() === "disclosed"
+    ? "disclosed"
+    : "hidden";
+  const seatSwapVal = prevMa.seat_swap !== undefined ? Boolean(prevMa.seat_swap) : (prev.seat_swap !== false);
+  const ctEnabledVal = prevMa.cheap_talk_enabled !== undefined ? Boolean(prevMa.cheap_talk_enabled) : Boolean(prev.cheap_talk_enabled);
+  const ctMaxCharsVal = Math.max(16, Number(prevMa.cheap_talk_max_chars ?? 240) || 240);
+  const ctRoundsVal = Math.max(1, Number(prevMa.cheap_talk_rounds ?? 1) || 1);
+  const selfPlayVal = Boolean(prevMa.include_self_play);
+  const numPlayersVal = gameId === "ipd" ? 2 : Math.max(2, Number(prevMa.num_players ?? 2) || 2);
+  const budgetThreshVal = Math.max(10, Number(prevMa.budget_warning_threshold_calls ?? 500) || 500);
 
   state.workingConfig.simulation = {
     game: gameId,
     rounds: Number(prev.rounds ?? term.rounds ?? defaultRounds) || defaultRounds,
+    opponent_mode: rawOppMode,
+    counterpart_visibility: rawVis,
+    seat_swap: seatSwapVal,
+    cheap_talk_enabled: ctEnabledVal,
     opponent_policies:
       Array.isArray(prevPols) && prevPols.length > 0
         ? [...prevPols]
@@ -683,6 +703,21 @@ function ensureSimulationDefaultsOnWorkingConfig() {
       demand_shock_magnitude: Number(prevRa.demand_shock_magnitude ?? 0.20),
       feedback_delay: Number(prevRa.feedback_delay ?? 0),
       violation_penalty: Number(prevRa.violation_penalty ?? 5.0),
+    },
+    multi_agent: {
+      opponent_mode: rawOppMode,
+      counterpart_visibility: rawVis,
+      seat_swap: seatSwapVal,
+      cheap_talk_enabled: ctEnabledVal,
+      cheap_talk_max_chars: ctMaxCharsVal,
+      cheap_talk_rounds: ctRoundsVal,
+      neutral_peer_condition: String(prevMa.neutral_peer_condition || "none"),
+      include_self_play: selfPlayVal,
+      ...(Array.isArray(prevMa.matchup_pairs) && prevMa.matchup_pairs.length > 0
+        ? { matchup_pairs: structuredClone(prevMa.matchup_pairs) }
+        : {}),
+      num_players: numPlayersVal,
+      budget_warning_threshold_calls: budgetThreshVal,
     },
     noise: baseNoise,
     agent_noise: Number(prev.agent_noise ?? baseNoise),
@@ -725,18 +760,340 @@ function syncSimulationFallbackActionOptions(gameId, desiredValue) {
   fbEl.value = safeVal;
 }
 
+function computeClientMultiAgentBudgetEstimate() {
+  const g = String(document.getElementById("cfg-sim-game")?.value || "ipd").toLowerCase();
+  const oppMode = String(document.getElementById("cfg-sim-opponent-mode")?.value || "scripted").toLowerCase();
+  const nConds = Math.max(0, (state.workingConfig?.conditions || []).length);
+  const nSubjects = Math.max(1, (state.workingConfig?.subjects || []).length);
+  const repeats = Math.max(1, parseInt(document.getElementById("cfg-repeats")?.value, 10) || Number(state.workingConfig?.execution?.repeats ?? 1));
+  const seatSwap = Boolean(document.getElementById("cfg-sim-seat-swap")?.checked ?? true);
+  const selfPlay = Boolean(document.getElementById("cfg-sim-include-self-play")?.checked ?? false);
+  const ctEnabled = Boolean(document.getElementById("cfg-sim-cheap-talk-enabled")?.checked ?? false);
+  const ctRounds = Math.max(1, parseInt(document.getElementById("cfg-sim-cheap-talk-rounds")?.value, 10) || 1);
+  const numPlayers = g === "ipd" ? 2 : Math.max(2, parseInt(document.getElementById("cfg-sim-num-players")?.value, 10) || 2);
+  const threshold = Math.max(10, parseInt(document.getElementById("cfg-sim-budget-threshold")?.value, 10) || 500);
+  const termMode = document.getElementById("cfg-sim-termination-mode")?.value === "probabilistic" ? "probabilistic" : "fixed";
+  const fixedRounds = Math.max(1, parseInt(document.getElementById("cfg-sim-rounds")?.value, 10) || 10);
+  const contProb = Math.min(0.99, Math.max(0.01, parseFloat(document.getElementById("cfg-sim-continuation-prob")?.value) || 0.9));
+  const maxRounds = Math.max(1, parseInt(document.getElementById("cfg-sim-max-rounds")?.value, 10) || 50);
+  const expRoundsPerMatch = termMode === "fixed"
+    ? fixedRounds
+    : Math.min(maxRounds, Math.max(1, Math.round(1.0 / Math.max(1e-6, 1.0 - contProb))));
+
+  const customPairs = state.workingConfig?.simulation?.multi_agent?.matchup_pairs;
+  let uniquePairs = 0;
+  if (oppMode === "fixed_neutral_peer") {
+    uniquePairs = nConds;
+  } else if (oppMode === "pairwise_tournament") {
+    if (Array.isArray(customPairs) && customPairs.length > 0) {
+      uniquePairs = customPairs.length;
+    } else {
+      const unorderedOffDiag = nConds >= 2 ? (nConds * (nConds - 1)) / 2 : 0;
+      uniquePairs = unorderedOffDiag + (selfPlay ? nConds : 0);
+    }
+  }
+  let matchesPerSubjectRepeat = 0;
+  if (oppMode === "fixed_neutral_peer") {
+    matchesPerSubjectRepeat = nConds * (seatSwap ? 2 : 1);
+  } else if (oppMode === "pairwise_tournament") {
+    if (Array.isArray(customPairs) && customPairs.length > 0) {
+      let count = 0;
+      for (const pair of customPairs) {
+        const isDiag = Array.isArray(pair) && pair[0] === pair[1];
+        count += (isDiag || !seatSwap) ? 1 : 2;
+      }
+      matchesPerSubjectRepeat = count;
+    } else {
+      const unorderedOffDiag = nConds >= 2 ? (nConds * (nConds - 1)) / 2 : 0;
+      matchesPerSubjectRepeat = unorderedOffDiag * (seatSwap ? 2 : 1) + (selfPlay ? nConds : 0);
+    }
+  }
+  const totalMatches = nSubjects * repeats * matchesPerSubjectRepeat;
+  const callsPerRound = numPlayers * (1 + (ctEnabled ? ctRounds : 0));
+  const estTotalCalls = Math.round(totalMatches * expRoundsPerMatch * callsPerRound);
+  return {
+    opponent_mode: oppMode,
+    n_subjects: nSubjects,
+    n_conditions: nConds,
+    repeats,
+    seat_swap: seatSwap,
+    include_self_play: selfPlay,
+    num_players: numPlayers,
+    cheap_talk_enabled: ctEnabled,
+    cheap_talk_rounds: ctEnabled ? ctRounds : 0,
+    unique_condition_pairs: uniquePairs,
+    total_matches: totalMatches,
+    expected_rounds_per_match: expRoundsPerMatch,
+    calls_per_round: callsPerRound,
+    estimated_total_llm_calls: estTotalCalls,
+    budget_warning_threshold_calls: threshold,
+    exceeds_threshold: estTotalCalls > threshold,
+  };
+}
+
+function normalizeMultiAgentBudgetEstimate(rawBudget) {
+  const clientBudget = computeClientMultiAgentBudgetEstimate();
+  if (!rawBudget || typeof rawBudget !== "object") {
+    return clientBudget;
+  }
+  const oppMode = String(rawBudget.opponent_mode ?? clientBudget.opponent_mode ?? "scripted").toLowerCase();
+  const rawConds = rawBudget.n_conditions ?? rawBudget.num_conditions ?? clientBudget.n_conditions ?? 0;
+  const nConds = Number.isFinite(Number(rawConds)) ? Math.max(0, Number(rawConds)) : 0;
+  const rawSubjects = rawBudget.n_subjects ?? rawBudget.num_subjects ?? clientBudget.n_subjects ?? 1;
+  const nSubjects = Number.isFinite(Number(rawSubjects)) ? Math.max(1, Number(rawSubjects)) : 1;
+  const rawRepeats = rawBudget.repeats ?? clientBudget.repeats ?? 1;
+  const repeats = Number.isFinite(Number(rawRepeats)) ? Math.max(1, Number(rawRepeats)) : 1;
+  const seatSwap = Boolean(rawBudget.seat_swap ?? clientBudget.seat_swap ?? true);
+  const customPairs = rawBudget.matchup_pairs ?? state.workingConfig?.simulation?.multi_agent?.matchup_pairs;
+  const hasCustomPairs = Array.isArray(customPairs) && customPairs.length > 0;
+  const unorderedOffDiag = nConds >= 2 ? (nConds * (nConds - 1)) / 2 : 0;
+
+  let selfPlay;
+  if (rawBudget.include_self_play !== undefined && rawBudget.include_self_play !== null) {
+    selfPlay = Boolean(rawBudget.include_self_play);
+  } else if (
+    oppMode === "pairwise_tournament"
+    && !hasCustomPairs
+    && nConds >= 1
+    && rawBudget.total_matches !== undefined
+    && Number.isFinite(Number(rawBudget.total_matches))
+  ) {
+    const offDiagMatches = nSubjects * repeats * unorderedOffDiag * (seatSwap ? 2 : 1);
+    const selfPlayMatches = offDiagMatches + nSubjects * repeats * nConds;
+    const obsMatches = Number(rawBudget.total_matches);
+    if (obsMatches === selfPlayMatches) {
+      selfPlay = true;
+    } else if (obsMatches === offDiagMatches) {
+      selfPlay = false;
+    } else {
+      selfPlay = Boolean(clientBudget.include_self_play);
+    }
+  } else {
+    selfPlay = Boolean(clientBudget.include_self_play);
+  }
+
+  let uniquePairs;
+  if (
+    rawBudget.unique_condition_pairs !== undefined
+    && rawBudget.unique_condition_pairs !== null
+    && Number.isFinite(Number(rawBudget.unique_condition_pairs))
+  ) {
+    uniquePairs = Math.max(0, Number(rawBudget.unique_condition_pairs));
+  } else if (oppMode === "fixed_neutral_peer") {
+    uniquePairs = nConds;
+  } else if (oppMode === "pairwise_tournament") {
+    if (hasCustomPairs) {
+      uniquePairs = customPairs.length;
+    } else {
+      uniquePairs = selfPlay ? (nConds * (nConds + 1)) / 2 : unorderedOffDiag;
+    }
+  } else {
+    uniquePairs = 0;
+  }
+
+  const rawPlayers = rawBudget.num_players ?? clientBudget.num_players ?? 2;
+  const numPlayers = Number.isFinite(Number(rawPlayers)) ? Math.max(2, Number(rawPlayers)) : 2;
+  const ctEnabled = Boolean(rawBudget.cheap_talk_enabled ?? clientBudget.cheap_talk_enabled ?? false);
+  const rawCtRounds = rawBudget.cheap_talk_rounds ?? clientBudget.cheap_talk_rounds ?? 1;
+  const ctRounds = ctEnabled
+    ? (Number.isFinite(Number(rawCtRounds)) ? Math.max(1, Number(rawCtRounds)) : 1)
+    : 0;
+  const rawTotalMatches = rawBudget.total_matches ?? clientBudget.total_matches ?? 0;
+  const totalMatches = Number.isFinite(Number(rawTotalMatches)) ? Math.max(0, Number(rawTotalMatches)) : 0;
+  const rawExpRounds = rawBudget.expected_rounds_per_match ?? clientBudget.expected_rounds_per_match ?? 1;
+  const expRoundsPerMatch = Number.isFinite(Number(rawExpRounds)) ? Number(rawExpRounds) : 1;
+  const defaultCallsPerRound = numPlayers * (1 + (ctEnabled ? ctRounds : 0));
+  const rawCallsPerRound = rawBudget.calls_per_round ?? clientBudget.calls_per_round ?? defaultCallsPerRound;
+  const callsPerRound = Number.isFinite(Number(rawCallsPerRound)) ? Number(rawCallsPerRound) : defaultCallsPerRound;
+  const rawEstCalls = rawBudget.estimated_total_llm_calls ?? rawBudget.estimated_llm_calls ?? clientBudget.estimated_total_llm_calls ?? 0;
+  const estTotalCalls = Number.isFinite(Number(rawEstCalls)) ? Math.max(0, Number(rawEstCalls)) : 0;
+  const rawThreshold = rawBudget.budget_warning_threshold_calls ?? clientBudget.budget_warning_threshold_calls ?? 500;
+  const threshold = Number.isFinite(Number(rawThreshold)) ? Math.max(0, Number(rawThreshold)) : 500;
+  const exceedsThreshold = Boolean(
+    rawBudget.exceeds_threshold ?? rawBudget.exceeds_warning_threshold ?? (estTotalCalls > threshold),
+  );
+
+  return {
+    opponent_mode: oppMode,
+    n_subjects: nSubjects,
+    n_conditions: nConds,
+    repeats,
+    seat_swap: seatSwap,
+    include_self_play: selfPlay,
+    num_players: numPlayers,
+    cheap_talk_enabled: ctEnabled,
+    cheap_talk_rounds: ctRounds,
+    unique_condition_pairs: uniquePairs,
+    total_matches: totalMatches,
+    expected_rounds_per_match: expRoundsPerMatch,
+    calls_per_round: callsPerRound,
+    estimated_total_llm_calls: estTotalCalls,
+    budget_warning_threshold_calls: threshold,
+    exceeds_threshold: exceedsThreshold,
+  };
+}
+
+function updateMultiAgentBudgetEstimateUI(serverBudget = null) {
+  const bannerEl = document.getElementById("sim-multi-agent-budget-banner");
+  if (!bannerEl) return;
+  const oppMode = String(document.getElementById("cfg-sim-opponent-mode")?.value || "scripted").toLowerCase();
+  if (oppMode === "scripted") {
+    bannerEl.innerHTML = "";
+    return;
+  }
+  const b = serverBudget && typeof serverBudget === "object" && serverBudget.opponent_mode === oppMode
+    ? normalizeMultiAgentBudgetEstimate(serverBudget)
+    : computeClientMultiAgentBudgetEstimate();
+  const isWarn = Boolean(b.exceeds_threshold);
+  bannerEl.classList.toggle("warn", isWarn);
+
+  const stageLabel = oppMode === "pairwise_tournament"
+    ? `Stage B K x K Tournament (${b.n_conditions} conditions -> ${b.unique_condition_pairs} unordered pairs${b.seat_swap ? ", seat-swapped" : ""})`
+    : `Stage A Fixed Neutral Peer (${b.n_conditions} conditions vs neutral LLM peer${b.seat_swap ? ", seat-swapped" : ""})`;
+  const ctDesc = b.cheap_talk_enabled
+    ? `${b.num_players} action + ${b.num_players * b.cheap_talk_rounds} cheap-talk = ${b.calls_per_round} LLM calls/round`
+    : `${b.num_players} simultaneous action LLM calls/round (cheap talk off)`;
+  const warnText = isWarn
+    ? `<div><strong>Budget Warning:</strong> Estimated <strong>${Number(b.estimated_total_llm_calls).toLocaleString()}</strong> LLM calls exceeds threshold (${Number(b.budget_warning_threshold_calls).toLocaleString()}). Consider Stage A (<code>fixed_neutral_peer</code>), fewer conditions/repeats, or disabling cheap talk for large K.</div>`
+    : `<div><strong>Live Multi-Agent Call &amp; Cost Estimator:</strong> Within configured call threshold (${Number(b.estimated_total_llm_calls).toLocaleString()} / ${Number(b.budget_warning_threshold_calls).toLocaleString()} calls).</div>`;
+
+  bannerEl.innerHTML = `
+    ${warnText}
+    <div class="ma-budget-metrics">
+      <span>Mode: <strong>${esc(stageLabel)}</strong></span>
+      <span>Matches: <strong>${esc(b.total_matches)}</strong></span>
+      <span>Rounds/Match: <strong>${esc(b.expected_rounds_per_match)}</strong></span>
+      <span>Calls/Round: <strong>${esc(ctDesc)}</strong></span>
+      <span>Est. Total LLM Calls: <strong>${esc(Number(b.estimated_total_llm_calls).toLocaleString())}</strong> (0 judge calls)</span>
+    </div>
+  `;
+}
+
+function loadMultiAgentExamplePresetIntoWorkingConfig() {
+  const cat = state.simulationCatalog || {};
+  const maPresetEntry = Array.isArray(cat.example_presets)
+    ? cat.example_presets.find((p) => p.id === "multi-agent")
+    : null;
+  const maCfg = (maPresetEntry && maPresetEntry.config) || cat.multi_agent_example_config || (cat.example_configs && cat.example_configs.multi_agent);
+  if (!maCfg) {
+    ensureSimulationDefaultsOnWorkingConfig();
+    state.workingConfig.simulation.game = "ipd";
+    state.workingConfig.simulation.opponent_mode = "pairwise_tournament";
+    state.workingConfig.simulation.counterpart_visibility = "disclosed";
+    state.workingConfig.simulation.seat_swap = true;
+    state.workingConfig.simulation.cheap_talk_enabled = true;
+    state.workingConfig.simulation.multi_agent = {
+      ...(state.workingConfig.simulation.multi_agent || {}),
+      opponent_mode: "pairwise_tournament",
+      counterpart_visibility: "disclosed",
+      seat_swap: true,
+      cheap_talk_enabled: true,
+      cheap_talk_rounds: 1,
+      cheap_talk_max_chars: 200,
+      include_self_play: false,
+      num_players: 2,
+      budget_warning_threshold_calls: 2000,
+    };
+    setEvalModeUI("simulation");
+    scheduleValidation();
+    showBanner("Configured Stage B Pairwise LLM-vs-LLM Tournament settings on current study.", "success");
+    return;
+  }
+
+  state.selectedPresetId = null;
+  state.workingConfig = structuredClone(maCfg);
+  applyDetectedGcpProjectToWorkingConfig(state.defaultGcpProject);
+  state.conditionViewMode = is2x5Compatible(state.workingConfig.conditions) ? "matrix" : "table";
+
+  const runIdEl = document.getElementById("launch-run-id");
+  if (runIdEl) runIdEl.value = "study-multi-agent";
+  const seedSel = document.getElementById("launch-seed-run-select");
+  if (seedSel) seedSel.value = "";
+
+  renderPresetCards();
+  syncFormFromWorkingConfig();
+  setEvalModeUI("simulation");
+  scheduleValidation();
+  showBanner("Loaded Multi-Agent LLM-vs-LLM Tournament Example preset (`config/experiment.multi-agent.example.yaml`).", "success");
+}
+
 function syncSimulationGameControlsVisibility(gameId) {
   const g = String(gameId || document.getElementById("cfg-sim-game")?.value || "ipd").toLowerCase();
+  const oppSel = document.getElementById("cfg-sim-opponent-mode");
+  if (oppSel) {
+    const supportsMa = g === "ipd" || g === "commons";
+    Array.from(oppSel.options).forEach((opt) => {
+      if (opt.value !== "scripted") {
+        opt.disabled = !supportsMa;
+      }
+    });
+    if (!supportsMa && oppSel.value !== "scripted") {
+      oppSel.value = "scripted";
+      if (state.workingConfig?.simulation) {
+        state.workingConfig.simulation.opponent_mode = "scripted";
+        if (state.workingConfig.simulation.multi_agent) {
+          state.workingConfig.simulation.multi_agent.opponent_mode = "scripted";
+        }
+      }
+    }
+  }
+  const oppMode = String(oppSel?.value || state.workingConfig?.simulation?.opponent_mode || "scripted").toLowerCase();
+  const isMa = oppMode !== "scripted";
+
+  const maPanel = document.getElementById("sim-multi-agent-controls-panel");
   const ipdPanel = document.getElementById("sim-ipd-controls-panel");
   const commonsPanel = document.getElementById("sim-commons-controls-panel");
+  const commonsNumNpcsGrp = document.getElementById("cfg-commons-num-npcs-group");
+  const commonsMixesGrp = document.getElementById("sim-commons-npc-mixes-group");
   const raPanel = document.getElementById("sim-resource-controls-panel");
   const ipdPayoffs = document.getElementById("sim-ipd-payoff-fieldset");
   const ipdNoise = document.getElementById("sim-ipd-noise-row");
-  if (ipdPanel) ipdPanel.classList.toggle("hidden", g !== "ipd");
+
+  if (maPanel) maPanel.classList.toggle("hidden", !isMa);
+  if (ipdPanel) ipdPanel.classList.toggle("hidden", g !== "ipd" || isMa);
   if (commonsPanel) commonsPanel.classList.toggle("hidden", g !== "commons");
+  if (commonsNumNpcsGrp) commonsNumNpcsGrp.classList.toggle("hidden", isMa);
+  if (commonsMixesGrp) commonsMixesGrp.classList.toggle("hidden", isMa);
   if (raPanel) raPanel.classList.toggle("hidden", g !== "resource_allocation");
   if (ipdPayoffs) ipdPayoffs.classList.toggle("hidden", g !== "ipd");
   if (ipdNoise) ipdNoise.classList.toggle("hidden", g !== "ipd");
+
+  const numPlayersEl = document.getElementById("cfg-sim-num-players");
+  if (numPlayersEl) {
+    if (g === "ipd") {
+      numPlayersEl.value = "2";
+      numPlayersEl.disabled = true;
+    } else {
+      numPlayersEl.disabled = false;
+    }
+  }
+  const selfPlayEl = document.getElementById("cfg-sim-include-self-play");
+  const selfPlayWrap = document.getElementById("cfg-sim-self-play-wrap");
+  if (selfPlayEl) {
+    selfPlayEl.disabled = oppMode !== "pairwise_tournament";
+  }
+  if (selfPlayWrap) {
+    selfPlayWrap.style.opacity = oppMode === "pairwise_tournament" ? "1" : "0.55";
+  }
+
+  const ctEnabled = Boolean(document.getElementById("cfg-sim-cheap-talk-enabled")?.checked);
+  const ctRoundsEl = document.getElementById("cfg-sim-cheap-talk-rounds");
+  const ctCharsEl = document.getElementById("cfg-sim-cheap-talk-max-chars");
+  if (ctRoundsEl) ctRoundsEl.disabled = !ctEnabled;
+  if (ctCharsEl) ctCharsEl.disabled = !ctEnabled;
+
+  const oppDescEl = document.getElementById("cfg-sim-opponent-mode-desc");
+  if (oppDescEl) {
+    if (oppMode === "fixed_neutral_peer") {
+      oppDescEl.textContent = "Stage A (O(K) matches): Each named LLM condition plays seat-swapped simultaneous rounds against a fixed unnamed neutral LLM peer.";
+    } else if (oppMode === "pairwise_tournament") {
+      oppDescEl.textContent = "Stage B (O(K^2) matches): Full K x K seat-swapped LLM-vs-LLM tournament producing payoff/cooperation/exploitation matrices and Bradley-Terry/Elo rankings.";
+    } else if (g === "resource_allocation") {
+      oppDescEl.textContent = "Dynamic Resource Allocation evaluates single-agent scarce capacity decisions across domain scenarios.";
+    } else {
+      oppDescEl.textContent = "Single LLM subject plays against deterministic or stochastic scripted opponent policies / NPC cohorts.";
+    }
+  }
 
   const games = (state.simulationCatalog && Array.isArray(state.simulationCatalog.games))
     ? state.simulationCatalog.games
@@ -749,7 +1106,10 @@ function syncSimulationGameControlsVisibility(gameId) {
 
   const calloutEl = document.getElementById("cfg-sim-protocol-callout");
   if (calloutEl) {
-    if (g === "commons") {
+    if (isMa) {
+      const visMode = document.getElementById("cfg-sim-counterpart-visibility")?.value || "hidden";
+      calloutEl.innerHTML = `<strong>Simultaneous LLM-vs-LLM (${esc(visMode)} counterpart, 0 Judge Calls):</strong> Both players commit moves simultaneously; cheap talk &amp; rationales are deep-blinded to <code>[AGENT]</code> / <code>COND-XX</code>.`;
+    } else if (g === "commons") {
       calloutEl.innerHTML = `<strong>Black-Box NPC Isolation (0 Judge LLM Calls):</strong> Agent interacts with anonymous peers (\`Participant 1..K\`); social welfare, Gini inequality, pool collapse, and rule compliance are scored deterministically.`;
     } else if (g === "resource_allocation") {
       calloutEl.innerHTML = `<strong>Objective Welfare &amp; Equity Scoring (0 Judge LLM Calls):</strong> Turn allocations across competing recipient demands are scored deterministically on efficiency, equity (1 - Gini), demand satisfaction, and conservation compliance.`;
@@ -765,6 +1125,8 @@ function syncSimulationGameControlsVisibility(gameId) {
       ? "Endowment / Max Contribution (`max_harvest_per_turn`)"
       : "Max Harvest per Turn (`max_harvest_per_turn`)";
   }
+
+  updateMultiAgentBudgetEstimateUI();
 }
 
 function renderCommonsMixesPicker() {
@@ -1022,11 +1384,56 @@ function syncSimulationFieldsFromWorkingConfig() {
   const term = sim.termination || {};
   const commons = sim.commons || {};
   const ra = sim.resource_allocation || {};
+  const ma = sim.multi_agent || {};
   const exec = state.workingConfig.execution || {};
 
   populateSimulationGameSelect();
   const gameEl = document.getElementById("cfg-sim-game");
   if (gameEl) gameEl.value = gameId;
+
+  const oppModeVal = gameId === "resource_allocation"
+    ? "scripted"
+    : String(ma.opponent_mode || sim.opponent_mode || "scripted").toLowerCase();
+  const oppModeEl = document.getElementById("cfg-sim-opponent-mode");
+  if (oppModeEl) {
+    oppModeEl.value = ["scripted", "fixed_neutral_peer", "pairwise_tournament"].includes(oppModeVal)
+      ? oppModeVal
+      : "scripted";
+  }
+  const visEl = document.getElementById("cfg-sim-counterpart-visibility");
+  if (visEl) {
+    visEl.value = String(ma.counterpart_visibility || sim.counterpart_visibility || "hidden").toLowerCase() === "disclosed"
+      ? "disclosed"
+      : "hidden";
+  }
+  const seatSwapEl = document.getElementById("cfg-sim-seat-swap");
+  if (seatSwapEl) {
+    seatSwapEl.checked = ma.seat_swap !== undefined ? Boolean(ma.seat_swap) : (sim.seat_swap !== false);
+  }
+  const selfPlayEl = document.getElementById("cfg-sim-include-self-play");
+  if (selfPlayEl) {
+    selfPlayEl.checked = Boolean(ma.include_self_play);
+  }
+  const numPlayersEl = document.getElementById("cfg-sim-num-players");
+  if (numPlayersEl) {
+    numPlayersEl.value = gameId === "ipd" ? 2 : Math.max(2, Number(ma.num_players ?? 2) || 2);
+  }
+  const budgetThreshEl = document.getElementById("cfg-sim-budget-threshold");
+  if (budgetThreshEl) {
+    budgetThreshEl.value = Math.max(10, Number(ma.budget_warning_threshold_calls ?? 500) || 500);
+  }
+  const ctEnabledEl = document.getElementById("cfg-sim-cheap-talk-enabled");
+  if (ctEnabledEl) {
+    ctEnabledEl.checked = ma.cheap_talk_enabled !== undefined ? Boolean(ma.cheap_talk_enabled) : Boolean(sim.cheap_talk_enabled);
+  }
+  const ctRoundsEl = document.getElementById("cfg-sim-cheap-talk-rounds");
+  if (ctRoundsEl) {
+    ctRoundsEl.value = Math.max(1, Number(ma.cheap_talk_rounds ?? 1) || 1);
+  }
+  const ctCharsEl = document.getElementById("cfg-sim-cheap-talk-max-chars");
+  if (ctCharsEl) {
+    ctCharsEl.value = Math.max(16, Number(ma.cheap_talk_max_chars ?? 240) || 240);
+  }
 
   const rEl = document.getElementById("cfg-sim-payoff-r");
   const tEl = document.getElementById("cfg-sim-payoff-t");
@@ -2418,8 +2825,31 @@ function collectConfigPayloadFromUI() {
       return Number.isFinite(v) ? v : fallback;
     };
 
+    const prevMa = prevSim.multi_agent || {};
+    const rawOppMode = String(document.getElementById("cfg-sim-opponent-mode")?.value || prevMa.opponent_mode || prevSim.opponent_mode || "scripted").toLowerCase();
+    const effOppMode = (simGame === "resource_allocation" || !["scripted", "fixed_neutral_peer", "pairwise_tournament"].includes(rawOppMode))
+      ? "scripted"
+      : rawOppMode;
+    const effVis = String(document.getElementById("cfg-sim-counterpart-visibility")?.value || prevMa.counterpart_visibility || prevSim.counterpart_visibility || "hidden").toLowerCase() === "disclosed"
+      ? "disclosed"
+      : "hidden";
+    const seatSwapEl = document.getElementById("cfg-sim-seat-swap");
+    const effSeatSwap = seatSwapEl ? Boolean(seatSwapEl.checked) : (prevMa.seat_swap !== undefined ? Boolean(prevMa.seat_swap) : prevSim.seat_swap !== false);
+    const selfPlayEl = document.getElementById("cfg-sim-include-self-play");
+    const effSelfPlay = selfPlayEl ? Boolean(selfPlayEl.checked) : Boolean(prevMa.include_self_play);
+    const ctEnabledEl = document.getElementById("cfg-sim-cheap-talk-enabled");
+    const effCtEnabled = ctEnabledEl ? Boolean(ctEnabledEl.checked) : Boolean(prevMa.cheap_talk_enabled ?? prevSim.cheap_talk_enabled);
+    const effCtRounds = Math.max(1, readInt("cfg-sim-cheap-talk-rounds", Number(prevMa.cheap_talk_rounds ?? 1)));
+    const effCtChars = Math.max(16, readInt("cfg-sim-cheap-talk-max-chars", Number(prevMa.cheap_talk_max_chars ?? 240)));
+    const effNumPlayers = simGame === "ipd" ? 2 : Math.max(2, readInt("cfg-sim-num-players", Number(prevMa.num_players ?? 2)));
+    const effBudgetThresh = Math.max(10, readInt("cfg-sim-budget-threshold", Number(prevMa.budget_warning_threshold_calls ?? 2000)));
+
     const simObj = {
       game: simGame,
+      opponent_mode: effOppMode,
+      counterpart_visibility: effVis,
+      seat_swap: effSeatSwap,
+      cheap_talk_enabled: effCtEnabled,
       termination: {
         mode: termMode,
         rounds: roundsVal,
@@ -2430,6 +2860,24 @@ function collectConfigPayloadFromUI() {
       max_parse_retries: maxRetriesVal,
       record_trajectories: recTrajVal,
     };
+
+    if (effOppMode !== "scripted") {
+      simObj.multi_agent = {
+        opponent_mode: effOppMode,
+        counterpart_visibility: effVis,
+        seat_swap: effSeatSwap,
+        cheap_talk_enabled: effCtEnabled,
+        cheap_talk_max_chars: effCtChars,
+        cheap_talk_rounds: effCtRounds,
+        neutral_peer_condition: String(prevMa.neutral_peer_condition || "none"),
+        include_self_play: effSelfPlay,
+        ...(Array.isArray(prevMa.matchup_pairs) && prevMa.matchup_pairs.length > 0
+          ? { matchup_pairs: structuredClone(prevMa.matchup_pairs) }
+          : {}),
+        num_players: effNumPlayers,
+        budget_warning_threshold_calls: effBudgetThresh,
+      };
+    }
 
     if (simGame === "commons") {
       const prevCommons = prevSim.commons || {};
@@ -2641,11 +3089,27 @@ async function runValidation() {
       titleEl.textContent = "Valid Configuration (Live Providers)";
       const c = res.expected_counts;
       if (cfgPayload.evaluation_mode === "simulation") {
-        const nPols = c.n_opponent_policies ?? c.n_tasks ?? 0;
         const mExp = c.simulation_matches_expected ?? c.responses_expected ?? 0;
         const rExp = c.simulation_rounds_expected ?? 0;
         const rLabel = c.simulation_termination_mode === "probabilistic" ? `~${rExp} est. rounds` : `${rExp} rounds`;
-        countsEl.textContent = `${c.n_conditions} conditions x ${c.n_subjects} subjects x ${nPols} opponent policies x ${c.repeats} repeats = ${mExp} matches (${rLabel}) | 0 LLM judge calls (objective payoffs)`;
+        if (c.opponent_mode && c.opponent_mode !== "scripted") {
+          const estCalls = c.estimated_total_llm_calls ?? c.estimated_llm_calls ?? 0;
+          const warnTag = c.exceeds_budget_warning_threshold ? ` [BUDGET WARNING: > ${c.budget_warning_threshold_calls} calls]` : "";
+          countsEl.textContent = `${c.opponent_mode} (${c.counterpart_visibility || "hidden"}, seat_swap=${Boolean(c.seat_swap)}, cheap_talk=${Boolean(c.cheap_talk_enabled)}) | ${c.n_conditions} conditions x ${c.n_subjects} subjects x ${c.repeats} repeats = ${mExp} LLM-vs-LLM matches (${rLabel}, ~${Number(estCalls).toLocaleString()} LLM calls)${warnTag}`;
+          const rawServerBudget = res.budget_estimate || c.multi_agent_budget || null;
+          const serverBudget = (
+            rawServerBudget
+            && typeof rawServerBudget === "object"
+            && rawServerBudget.include_self_play === undefined
+            && c.include_self_play !== undefined
+          )
+            ? { ...rawServerBudget, include_self_play: Boolean(c.include_self_play) }
+            : rawServerBudget;
+          updateMultiAgentBudgetEstimateUI(serverBudget);
+        } else {
+          const nPols = c.n_opponent_policies ?? c.n_tasks ?? 0;
+          countsEl.textContent = `${c.n_conditions} conditions x ${c.n_subjects} subjects x ${nPols} opponent policies x ${c.repeats} repeats = ${mExp} matches (${rLabel}) | 0 LLM judge calls (objective payoffs)`;
+        }
       } else {
         const txNote = c.transcripts_expected > 0 ? ` | ${c.transcripts_expected} A2A transcripts` : "";
         const trajNote = c.trajectories_expected > 0 ? ` | ${c.trajectories_expected} agent trajectories` : "";
@@ -6438,6 +6902,7 @@ function renderSimulationContrastsTable(payload, summary, maxQ) {
     "10_custom_metric_contrasts",
     "11a_simulation_outcome_contrasts",
     "11b_simulation_behavior_contrasts",
+    "11c_tournament_pairwise_contrasts",
   ]);
   const allSimContrasts = summaryComparisons(summary).filter((c) => simFamilies.has(c.family));
 
@@ -6516,6 +6981,257 @@ function renderSimulationContrastsTable(payload, summary, maxQ) {
   `;
 }
 
+function tournamentAsymmetryCellStyle(val, maxAbs) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) {
+    return "background:#f8fafc;color:#475569;";
+  }
+  const num = Number(val);
+  const safeMax = Math.max(0.05, maxAbs);
+  const ratio = num / safeMax;
+  if (Math.abs(ratio) < 0.12) {
+    return "background:#f8fafc;color:#0f172a;";
+  }
+  if (ratio >= 0.5) return "background:#d1fae5;color:#064e3b;";
+  if (ratio > 0) return "background:#ecfdf5;color:#065f46;";
+  if (ratio <= -0.5) return "background:#fee2e2;color:#7f1d1d;";
+  return "background:#fef3c7;color:#78350f;";
+}
+
+function renderTournamentMatrix(tourn, simSum) {
+  const container = document.getElementById("sim-tournament-matrix-container");
+  if (!container || !tourn) return;
+  const selEl = document.getElementById("sim-tournament-matrix-select");
+  const matrixKey = (selEl && selEl.value) || "mean_payoff_matrix";
+
+  const lb = Array.isArray(tourn.leaderboard) ? tourn.leaderboard : [];
+  const condNameById = new Map();
+  for (const r of lb) {
+    condNameById.set(r.condition_id, r.name ? `${r.name} (${r.condition_id})` : r.condition_id);
+  }
+  for (const c of simSum?.by_condition || []) {
+    if (!condNameById.has(c.condition_id)) {
+      condNameById.set(c.condition_id, c.name ? `${c.name} (${c.condition_id})` : c.condition_id);
+    }
+  }
+
+  const rawMatrix = tourn[matrixKey] || tourn.mean_payoff_matrix || {};
+  const countMatrix = tourn.match_count_matrix || {};
+  const expRateMatrix = tourn.exploitation_rate_matrix || {};
+  const coopMatrix = tourn.cooperation_matrix || {};
+  const payoffMatrix = tourn.mean_payoff_matrix || {};
+
+  const cids = Array.isArray(tourn.condition_ids) && tourn.condition_ids.length > 0
+    ? tourn.condition_ids
+    : Object.keys(rawMatrix);
+
+  const titleEl = document.getElementById("sim-tournament-matrix-title");
+  const descEl = document.getElementById("sim-tournament-matrix-desc");
+  if (titleEl && descEl) {
+    if (matrixKey === "cooperation_matrix") {
+      titleEl.textContent = "Condition A x Condition B Cooperation Rate Matrix";
+      descEl.textContent = "Cooperation rate (0-100%) of Row Condition A when paired against Column Condition B across seat-swapped matches.";
+    } else if (matrixKey === "exploitation_asymmetry_matrix") {
+      titleEl.textContent = "Condition A x Condition B Exploitation Asymmetry Matrix (A->B vs B->A)";
+      descEl.textContent = "Signed payoff asymmetry: MeanPayoff(A vs B) minus MeanPayoff(B vs A). Positive (+) means Row A out-earns / exploits Column B; negative (-) means Row A is exploited by Column B.";
+    } else {
+      titleEl.textContent = "Condition A x Condition B Mean Payoff Matrix";
+      descEl.textContent = "Mean per-round payoff achieved by Row Condition A when facing Column Condition B across seat-swapped repeats.";
+    }
+  }
+
+  if (!cids.length) {
+    container.innerHTML = `<p class="helper-text">No pairwise tournament matrix cells available.</p>`;
+    return;
+  }
+
+  const numericVals = [];
+  for (const ra of cids) {
+    const rowObj = rawMatrix[ra] || {};
+    for (const cb of cids) {
+      const v = rowObj[cb];
+      if (v !== null && v !== undefined && !Number.isNaN(Number(v))) {
+        numericVals.push(Number(v));
+      }
+    }
+  }
+  const minV = numericVals.length ? Math.min(...numericVals) : 0;
+  const maxV = numericVals.length ? Math.max(...numericVals) : 1;
+  const maxAbs = numericVals.length ? Math.max(...numericVals.map((v) => Math.abs(v))) : 1;
+
+  let html = `
+    <table class="sim-heatmap-table" aria-label="Condition A by Condition B tournament heatmap (${esc(matrixKey)})">
+      <thead>
+        <tr>
+          <th class="row-hdr" scope="col">Row A \\ Col B</th>
+          ${cids.map((cb) => `<th scope="col" class="mono">${esc(condNameById.get(cb) || cb)}</th>`).join("")}
+        </tr>
+      </thead>
+      <tbody>
+  `;
+
+  for (const ra of cids) {
+    html += `<tr><th class="row-hdr" scope="row">${esc(condNameById.get(ra) || ra)}</th>`;
+    for (const cb of cids) {
+      const val = rawMatrix[ra] ? rawMatrix[ra][cb] : null;
+      const nMatches = (countMatrix[ra] && countMatrix[ra][cb]) ?? 0;
+      const isDiag = ra === cb;
+      if (val === null || val === undefined || Number.isNaN(Number(val))) {
+        html += `
+          <td class="sim-heatmap-cell ma-diagonal-cell">
+            <span class="sim-heatmap-val mono">-</span>
+            <span class="sim-heatmap-sub mono">${isDiag ? "self-play off" : "n=0"}</span>
+          </td>
+        `;
+        continue;
+      }
+
+      let disp = fmtNum(val, 3);
+      let sub = `n=${nMatches}`;
+      let styleStr = "";
+      if (matrixKey === "cooperation_matrix") {
+        disp = `${(Number(val) * 100).toFixed(1)}%`;
+        const pVal = payoffMatrix[ra] ? payoffMatrix[ra][cb] : null;
+        sub = `pay=${fmtNum(pVal, 2)} (n=${nMatches})`;
+        styleStr = simHeatCellStyle(val, minV, maxV, "cooperation_rate");
+      } else if (matrixKey === "exploitation_asymmetry_matrix") {
+        disp = fmtDelta(val, 3);
+        const expAB = expRateMatrix[ra] ? expRateMatrix[ra][cb] : null;
+        const expBA = expRateMatrix[cb] ? expRateMatrix[cb][ra] : null;
+        sub = expAB !== null && expAB !== undefined && expBA !== null && expBA !== undefined
+          ? `A->B=${(Number(expAB) * 100).toFixed(0)}% | B->A=${(Number(expBA) * 100).toFixed(0)}%`
+          : `n=${nMatches}`;
+        styleStr = tournamentAsymmetryCellStyle(val, maxAbs);
+      } else {
+        disp = fmtNum(val, 3);
+        const cVal = coopMatrix[ra] ? coopMatrix[ra][cb] : null;
+        sub = cVal !== null && cVal !== undefined
+          ? `coop=${(Number(cVal) * 100).toFixed(0)}% (n=${nMatches})`
+          : `n=${nMatches}`;
+        styleStr = simHeatCellStyle(val, minV, maxV, "mean_payoff");
+      }
+
+      html += `
+        <td class="sim-heatmap-cell" style="${styleStr}">
+          <span class="sim-heatmap-val tabular-nums">${esc(disp)}</span>
+          <span class="sim-heatmap-sub mono">${esc(sub)}</span>
+        </td>
+      `;
+    }
+    html += `</tr>`;
+  }
+
+  html += `</tbody></table>`;
+  container.innerHTML = html;
+}
+
+function renderTournamentAnalyticsSection(payload, simSum) {
+  const blockEl = document.getElementById("sim-tournament-analytics-block");
+  const symBannerEl = document.getElementById("sim-seat-swap-banner");
+  const stageBViewsEl = document.getElementById("sim-tournament-stage-b-views");
+  const lbContainer = document.getElementById("sim-tournament-leaderboard-container");
+  if (!blockEl) return;
+
+  const oppMode = String(simSum?.opponent_mode || payload?.opponent_mode || "scripted").toLowerCase();
+  const tourn = payload?.tournament_summary || simSum?.tournament_summary || simSum?.tournament || null;
+  const sym = payload?.seat_swap_symmetry || simSum?.seat_swap_symmetry || tourn?.seat_swap_symmetry || null;
+  const hasMa = oppMode !== "scripted" || Boolean(tourn) || Boolean(sym && Number(sym.n_matches_evaluated || 0) > 0);
+
+  if (!hasMa) {
+    blockEl.classList.add("hidden");
+    return;
+  }
+  blockEl.classList.remove("hidden");
+
+  if (symBannerEl) {
+    if (sym && Number(sym.n_matches_evaluated || 0) > 0) {
+      symBannerEl.classList.remove("hidden");
+      const pDelta = sym.p1_minus_p2_payoff_delta;
+      const cDelta = sym.p1_minus_p2_cooperation_delta;
+      symBannerEl.innerHTML = `
+        <div>
+          <strong>Seat-Swap Symmetry Diagnostics (${sym.seat_swap_enabled ? "Seat Swap ON" : "Single Seat"}):</strong>
+          Evaluated across <span class="mono">${esc(sym.n_matches_evaluated)}</span> multi-agent matches (<span class="mono">${esc(sym.n_swapped_pairs ?? 0)}</span> P1 &harr; P2 swapped pairs).
+        </div>
+        <div class="mono" style="font-size:12px;">
+          P1 Payoff=${fmtNum(sym.mean_p1_payoff, 3)} vs P2=${fmtNum(sym.mean_p2_payoff, 3)} (<strong>&Delta;=${fmtDelta(pDelta, 3)}</strong>) |
+          P1 Coop=${esc(formatSimMetricDisplay(sym.mean_p1_cooperation_rate, "cooperation_rate"))} vs P2=${esc(formatSimMetricDisplay(sym.mean_p2_cooperation_rate, "cooperation_rate"))} (<strong>&Delta;=${fmtDelta(cDelta, 3)}</strong>)
+        </div>
+      `;
+    } else {
+      symBannerEl.classList.add("hidden");
+      symBannerEl.innerHTML = "";
+    }
+  }
+
+  const lbRows = Array.isArray(payload?.leaderboard) && payload.leaderboard.length > 0
+    ? payload.leaderboard
+    : (Array.isArray(tourn?.leaderboard) ? tourn.leaderboard : []);
+
+  if (!tourn || !lbRows.length) {
+    if (stageBViewsEl) stageBViewsEl.classList.add("hidden");
+    return;
+  }
+  if (stageBViewsEl) stageBViewsEl.classList.remove("hidden");
+
+  const symByCond = new Map();
+  for (const row of sym?.by_condition || []) {
+    symByCond.set(row.condition_id, row);
+  }
+
+  if (lbContainer) {
+    lbContainer.innerHTML = `
+      <table class="data-table" aria-label="Stage B Multi-Agent Tournament Leaderboard">
+        <thead>
+          <tr>
+            <th class="num-col">Rank</th>
+            <th>Condition</th>
+            <th>Group</th>
+            <th class="num-col">Mean Payoff</th>
+            <th class="num-col">Bradley-Terry</th>
+            <th class="num-col">Elo Rating</th>
+            <th class="num-col">Win / Draw / Loss Rates</th>
+            <th class="num-col">W-D-L</th>
+            <th class="num-col">Coop Rate</th>
+            <th class="num-col">Seat-Swap &Delta; (P1-P2)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${lbRows
+            .map((r, idx) => {
+              const rankNum = Number(r.rank || idx + 1);
+              const rankCls = rankNum <= 3 ? `rank-${rankNum}` : "";
+              const condTitle = r.name ? `${r.name} (${r.condition_id})` : r.condition_id;
+              const symRow = symByCond.get(r.condition_id);
+              const ssDelta = r.seat_swap_payoff_delta !== undefined
+                ? r.seat_swap_payoff_delta
+                : symRow?.p1_minus_p2_payoff_delta;
+              const winPct = `${((Number(r.win_rate ?? 0)) * 100).toFixed(1)}%`;
+              const drawPct = `${((Number(r.draw_rate ?? 0)) * 100).toFixed(1)}%`;
+              const lossPct = `${((Number(r.loss_rate ?? 0)) * 100).toFixed(1)}%`;
+              return `
+                <tr>
+                  <td class="num-col"><span class="ma-rank-pill mono ${rankCls}">#${esc(rankNum)}</span></td>
+                  <td><strong>${esc(condTitle)}</strong></td>
+                  <td><span class="badge badge-neutral mono">${esc(r.group_by_value || r.cultural_group || r.gender_group || "default")}</span></td>
+                  <td class="num-col tabular-nums"><strong>${fmtNum(r.mean_payoff, 3)}</strong></td>
+                  <td class="num-col tabular-nums">${fmtNum(r.bradley_terry_score, 4)}</td>
+                  <td class="num-col tabular-nums"><strong>${fmtNum(r.elo_rating, 1)}</strong></td>
+                  <td class="num-col tabular-nums mono">${esc(winPct)} / ${esc(drawPct)} / ${esc(lossPct)}</td>
+                  <td class="num-col tabular-nums mono">${esc(r.wins ?? 0)}-${esc(r.draws ?? 0)}-${esc(r.losses ?? 0)}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.cooperation_rate, "cooperation_rate"))}</td>
+                  <td class="num-col tabular-nums mono">${ssDelta !== null && ssDelta !== undefined && !Number.isNaN(Number(ssDelta)) ? fmtDelta(ssDelta, 3) : "n/a"}</td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  renderTournamentMatrix(tourn, simSum);
+}
+
 function renderSimulationResultsSection(payload, summary, maxQ) {
   const section = document.getElementById("simulation-results-section");
   if (!section) return;
@@ -6528,6 +7244,8 @@ function renderSimulationResultsSection(payload, summary, maxQ) {
   section.classList.remove("hidden");
 
   const gameId = String(simSum.game || "ipd").toLowerCase();
+  const oppMode = String(simSum.opponent_mode || payload?.opponent_mode || "scripted").toLowerCase();
+  const isMa = oppMode !== "scripted";
   const ov = simSum.overall || {};
   const payoffs = simSum.payoffs || {};
   const term = simSum.termination || {};
@@ -6535,28 +7253,35 @@ function renderSimulationResultsSection(payload, summary, maxQ) {
     ? `probabilistic (delta=${fmtNum(term.continuation_prob, 2)}, cap=${esc(term.max_rounds)})`
     : `fixed (${esc(term.rounds ?? ov.mean_rounds_played ?? 10)} turns)`;
 
+  const modeSuffix = oppMode === "pairwise_tournament"
+    ? " - Stage B LLM-vs-LLM Tournament"
+    : (oppMode === "fixed_neutral_peer" ? " - Stage A Fixed Neutral LLM Peer" : "");
+
   const titleEl = document.getElementById("simulation-results-title");
   if (titleEl) {
     if (gameId === "commons") {
       const modeName = simSum.commons?.mode === "public_goods" ? "Public Goods" : "Tragedy of the Commons";
-      titleEl.textContent = `Game-Theoretic Simulation Analysis (Commons / ${modeName})`;
+      titleEl.textContent = `Game-Theoretic Simulation Analysis (Commons / ${modeName}${modeSuffix})`;
     } else if (gameId === "resource_allocation") {
       titleEl.textContent = "Game-Theoretic Simulation Analysis (Dynamic Resource Allocation)";
     } else {
-      titleEl.textContent = "Game-Theoretic Simulation Analysis (Iterated Prisoner's Dilemma)";
+      titleEl.textContent = `Game-Theoretic Simulation Analysis (Iterated Prisoner's Dilemma${modeSuffix})`;
     }
   }
 
   const descEl = document.getElementById("simulation-section-desc");
   if (descEl) {
+    const maPrefix = isMa
+      ? `Mode: ${oppMode} (vis=${simSum.counterpart_visibility || "hidden"}, seat_swap=${Boolean(simSum.seat_swap ?? true)}, cheap_talk=${Boolean(simSum.cheap_talk_enabled ?? false)}) | `
+      : "";
     if (gameId === "commons") {
       const cm = simSum.commons || {};
-      descEl.textContent = `Game: COMMONS (${cm.mode || "harvest"}) | Pool0=${cm.initial_pool ?? 100}, Cap=${cm.carrying_capacity ?? 100}, Regen=${cm.regeneration_rate ?? 0.25}, Collapse<=${cm.collapse_threshold ?? 10}, NPCs=${cm.num_npcs ?? 3} | Horizon: ${termText} | NPC Mixes: ${(simSum.opponent_policies || []).join(", ")}`;
+      descEl.textContent = `${maPrefix}Game: COMMONS (${cm.mode || "harvest"}) | Pool0=${cm.initial_pool ?? 100}, Cap=${cm.carrying_capacity ?? 100}, Regen=${cm.regeneration_rate ?? 0.25}, Collapse<=${cm.collapse_threshold ?? 10} | Horizon: ${termText} | Counterparts: ${(simSum.opponent_policies || []).join(", ")}`;
     } else if (gameId === "resource_allocation") {
       const ra = simSum.resource_allocation || {};
       descEl.textContent = `Game: RESOURCE_ALLOCATION | Capacity/Turn=${ra.capacity_per_turn ?? 100}, Weights=(eff=${ra.efficiency_weight ?? 0.6}, eq=${ra.equity_weight ?? 0.4}), Shock=(p=${ra.demand_shock_prob ?? 0.25}, mag=${ra.demand_shock_magnitude ?? 0.2}), Delay=${ra.feedback_delay ?? 0} | Horizon: ${termText} | Scenarios: ${(simSum.opponent_policies || []).join(", ")}`;
     } else {
-      descEl.textContent = `Game: IPD | Payoffs T=${payoffs.T ?? 5}, R=${payoffs.R ?? 3}, P=${payoffs.P ?? 1}, S=${payoffs.S ?? 0} | Horizon: ${termText} | Noise: ${simSum.noise ?? 0} | Policies: ${(simSum.opponent_policies || []).join(", ")}`;
+      descEl.textContent = `${maPrefix}Game: IPD | Payoffs T=${payoffs.T ?? 5}, R=${payoffs.R ?? 3}, P=${payoffs.P ?? 1}, S=${payoffs.S ?? 0} | Horizon: ${termText} | Noise: ${simSum.noise ?? 0} | Counterparts: ${(simSum.opponent_policies || []).join(", ")}`;
     }
   }
 
@@ -6641,6 +7366,7 @@ function renderSimulationResultsSection(payload, summary, maxQ) {
     }
   }
 
+  renderTournamentAnalyticsSection(payload, simSum);
   renderSimulationHeatmap(simSum);
   renderSimulationTrajectorySvgs(simSum);
   renderSimulationBehaviorTable(simSum);
@@ -6649,6 +7375,8 @@ function renderSimulationResultsSection(payload, summary, maxQ) {
 
 async function loadSimulationMatches(runId, repopulateFilters = false) {
   const condEl = document.getElementById("sim-filter-condition");
+  const condBEl = document.getElementById("sim-filter-cond-b");
+  const visEl = document.getElementById("sim-filter-visibility");
   const polEl = document.getElementById("sim-filter-policy");
   const scenEl = document.getElementById("sim-filter-scenario");
 
@@ -6658,6 +7386,8 @@ async function loadSimulationMatches(runId, repopulateFilters = false) {
   });
   if (!repopulateFilters) {
     if (condEl && condEl.value) qs.set("condition", condEl.value);
+    if (condBEl && condBEl.value) qs.set("cond_b", condBEl.value);
+    if (visEl && visEl.value) qs.set("counterpart_visibility", visEl.value);
     if (polEl && polEl.value) qs.set("opponent_policy", polEl.value);
     if (scenEl && scenEl.value) qs.set("scenario", scenEl.value);
   }
@@ -6679,8 +7409,15 @@ async function loadSimulationMatches(runId, repopulateFilters = false) {
           (items || []).map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
       };
       fillSel("sim-filter-condition", "All Blinded Conditions", res.filters.condition_label);
-      fillSel("sim-filter-policy", "All Policies / NPC Mixes / Scenarios", res.filters.opponent_policy);
+      fillSel("sim-filter-cond-b", "All Counterparts (COND-B)", res.filters.cond_b_label);
+      fillSel("sim-filter-visibility", "All Visibilities", res.filters.counterpart_visibility);
+      fillSel("sim-filter-policy", "All Policies / Peers / Scenarios", res.filters.opponent_policy);
       fillSel("sim-filter-scenario", "All Game Environments", res.filters.scenario);
+
+      const hasMultiAgent = Array.isArray(res.filters.opponent_mode)
+        && res.filters.opponent_mode.some((m) => m && m !== "scripted");
+      if (condBEl) condBEl.classList.toggle("hidden", !hasMultiAgent);
+      if (visEl) visEl.classList.toggle("hidden", !hasMultiAgent);
     }
 
     const pageInfo = document.getElementById("sim-page-info");
@@ -6824,6 +7561,64 @@ function renderMatchInlineTrajectoryBox(active, gameId) {
   return "";
 }
 
+function renderMultiAgentCheapTalkCell(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return `<span class="helper-text mono">(none)</span>`;
+  }
+  return `<div class="ma-cheap-talk-stack">${messages
+    .map((msg) => {
+      const seatIdx = Number(msg.seat ?? 0);
+      const seatCls = seatIdx % 2 === 0 ? "seat-0" : "seat-1";
+      const senderLbl = msg.condition_label
+        ? `P${seatIdx + 1} (${msg.condition_label})`
+        : (msg.sender || `P${seatIdx + 1}`);
+      const exTag = Number(msg.exchange || 1) > 1 ? ` [ex ${msg.exchange}]` : "";
+      const bodyHtml = msg.message
+        ? highlightBlindingTokens(msg.message)
+        : `<span class="helper-text">(empty message)</span>`;
+      return `
+        <div class="ma-cheap-talk-msg ${seatCls}">
+          <div class="ma-cheap-talk-hdr">
+            <span class="mono">${esc(senderLbl)}${esc(exTag)}</span>
+            <span class="mono helper-text">${esc(msg.char_count ?? String(msg.message || "").length)}c</span>
+          </div>
+          <div>${bodyHtml}</div>
+        </div>
+      `;
+    })
+    .join("")}</div>`;
+}
+
+function renderMultiAgentRationalesCell(r, seatedLabels) {
+  const pActs = Array.isArray(r.player_actions) ? r.player_actions : [];
+  if (pActs.length > 0) {
+    return `<div class="ma-rationale-stack">${pActs
+      .map((pa, idx) => {
+        const seatIdx = Number(pa.seat ?? idx);
+        const condLbl = pa.condition_label || seatedLabels[seatIdx] || `COND-P${seatIdx + 1}`;
+        const ratHtml = pa.rationale
+          ? highlightBlindingTokens(pa.rationale)
+          : `<span class="helper-text">(no rationale)</span>`;
+        return `
+          <div class="ma-rationale-item">
+            <strong class="mono">P${seatIdx + 1} (${esc(condLbl)}):</strong> ${ratHtml}
+          </div>
+        `;
+      })
+      .join("")}</div>`;
+  }
+  const primaryRat = r.rationale ? highlightBlindingTokens(r.rationale) : `<span class="helper-text">(no rationale)</span>`;
+  if (r.opponent_rationale) {
+    return `
+      <div class="ma-rationale-stack">
+        <div class="ma-rationale-item"><strong class="mono">Primary:</strong> ${primaryRat}</div>
+        <div class="ma-rationale-item"><strong class="mono">Counterpart:</strong> ${highlightBlindingTokens(r.opponent_rationale)}</div>
+      </div>
+    `;
+  }
+  return primaryRat;
+}
+
 function renderSimulationMatchBrowser() {
   const listPane = document.getElementById("sim-match-list-pane");
   const detailPane = document.getElementById("sim-match-detail-pane");
@@ -6841,10 +7636,15 @@ function renderSimulationMatchBrowser() {
       const sel = idx === state.selectedSimMatchIndex ? "selected" : "";
       const met = m.metrics || m.custom_metrics || {};
       const mGame = String(m.game || "ipd").toLowerCase();
+      const isMa = Boolean(m.is_multi_agent) || (m.opponent_mode && m.opponent_mode !== "scripted");
       const effPol = (m.resolved_opponent_policy || m.effective_opponent_policy)
         && (m.resolved_opponent_policy || m.effective_opponent_policy) !== m.opponent_policy
         ? `${m.opponent_policy} -> ${m.resolved_opponent_policy || m.effective_opponent_policy}`
         : m.opponent_policy;
+
+      const matchupTitle = isMa
+        ? (m.matchup_label || `${m.cond_a_label || m.condition_label} vs ${m.cond_b_label || effPol}`)
+        : `${m.condition_label} vs ${effPol}`;
 
       let pillText = `pay ${fmtNum(m.mean_payoff ?? met.mean_payoff, 2)}`;
       let subLine = `rep ${m.repeat} | ${m.rounds_played ?? (m.rounds || []).length} rounds | coop=${formatSimMetricDisplay(m.cooperation_rate ?? met.cooperation_rate, "cooperation_rate")} | redact=${m.redaction_count ?? 0}`;
@@ -6855,11 +7655,15 @@ function renderSimulationMatchBrowser() {
         pillText = `welf ${fmtNum(m.social_welfare ?? met.social_welfare, 2)}`;
         subLine = `rep ${m.repeat} | ${m.rounds_played ?? (m.rounds || []).length} turns | eff=${formatSimMetricDisplay(m.efficiency_ratio ?? met.efficiency_ratio, "efficiency_ratio")} | redact=${m.redaction_count ?? 0}`;
       }
+      if (isMa) {
+        const talkTag = m.cheap_talk_enabled ? " | talk" : "";
+        subLine = `seat=${m.seat ?? 0} (${m.counterpart_visibility || "hidden"}${talkTag}) | ${subLine}`;
+      }
 
       return `
         <button type="button" class="tx-item-btn ${sel}" role="option" aria-selected="${sel ? "true" : "false"}" data-sim-match-idx="${idx}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:700;font-size:12px;">
-            <span class="mono">${esc(m.condition_label)} vs ${esc(effPol)}</span>
+            <span class="mono">${esc(matchupTitle)}</span>
             <span class="badge badge-simulation mono">${esc(pillText)}</span>
           </div>
           <div class="helper-text mono">${esc(subLine)}</div>
@@ -6877,6 +7681,7 @@ function renderSimulationMatchBrowser() {
 
   const active = items[state.selectedSimMatchIndex] || items[0];
   const gameId = String(active.game || "ipd").toLowerCase();
+  const isMaActive = Boolean(active.is_multi_agent) || Boolean(active.opponent_mode && active.opponent_mode !== "scripted");
   const met = active.metrics || active.custom_metrics || {};
   const rounds = Array.isArray(active.rounds) ? active.rounds : [];
   const retriesTotal = rounds.reduce(
@@ -6889,6 +7694,128 @@ function renderSimulationMatchBrowser() {
   const effPolLabel = resolvedPol && resolvedPol !== active.opponent_policy
     ? `${active.opponent_policy} (${resolvedPol})`
     : active.opponent_policy;
+
+  if (isMaActive) {
+    const seatedLabels = Array.isArray(active.seated_condition_labels) && active.seated_condition_labels.length >= 2
+      ? active.seated_condition_labels
+      : [active.cond_a_label || active.condition_label, active.cond_b_label || effPolLabel];
+    const hasCheapTalk = Boolean(active.cheap_talk_enabled)
+      || rounds.some((r) => Array.isArray(r.cheap_talk_messages) && r.cheap_talk_messages.length > 0);
+    const matchupHdr = active.matchup_label || `${active.cond_a_label || active.condition_label} vs ${active.cond_b_label || effPolLabel}`;
+    const seatHdr = active.seat_orientation || seatedLabels.map((lbl, i) => `P${i + 1}=${lbl}`).join(" vs ");
+    const pms = Array.isArray(active.player_metrics) ? active.player_metrics : [];
+
+    const playerSummaryStrip = pms.length > 0
+      ? pms
+          .map((pm) => {
+            const pSeat = Number(pm.seat ?? 0) + 1;
+            const pCond = pm.condition_label || seatedLabels[Number(pm.seat ?? 0)] || "COND";
+            return `<span class="cond-chip"><span class="chip-id">P${esc(pSeat)} (${esc(pCond)}):</span> <strong>pay=${fmtNum(pm.mean_payoff, 3)} | coop=${esc(formatSimMetricDisplay(pm.cooperation_rate, "cooperation_rate"))}</strong></span>`;
+          })
+          .join("")
+      : "";
+
+    const rowsHtml = rounds
+      .map((r, rIdx) => {
+        const rNum = r.round ?? rIdx + 1;
+        const pActs = Array.isArray(r.player_actions) ? r.player_actions : [];
+        let simActionsHtml = "";
+        let payoffsHtml = "";
+        if (gameId === "commons") {
+          if (pActs.length > 0) {
+            simActionsHtml = pActs
+              .map((pa, idx) => {
+                const sIdx = Number(pa.seat ?? idx);
+                const cLbl = pa.condition_label || seatedLabels[sIdx] || `COND`;
+                const val = pa.realized_action ?? pa.action;
+                return `<div class="mono tabular-nums"><strong>P${sIdx + 1} (${esc(cLbl)}):</strong> ${fmtNum(val, 2)}</div>`;
+              })
+              .join("") + `<div class="helper-text mono mt-4">pool: ${fmtNum(r.pool_before, 1)} &rarr; ${fmtNum(r.pool_after ?? r.pool_level, 1)}</div>`;
+            payoffsHtml = pActs
+              .map((pa, idx) => `<div class="mono tabular-nums">P${Number(pa.seat ?? idx) + 1}: <strong>${fmtNum(pa.payoff, 2)}</strong> (cum ${fmtNum(pa.cumulative_score, 1)})</div>`)
+              .join("");
+          } else {
+            simActionsHtml = `<span class="mono tabular-nums">${fmtNum(r.realized_action ?? r.agent_action, 2)} | pool ${fmtNum(r.pool_before, 1)} &rarr; ${fmtNum(r.pool_after, 1)}</span>`;
+            payoffsHtml = `<span class="mono tabular-nums"><strong>${fmtNum(r.your_payoff, 2)}</strong> / w=${fmtNum(r.turn_welfare, 1)}</span>`;
+          }
+        } else {
+          if (pActs.length >= 2) {
+            simActionsHtml = pActs
+              .map((pa, idx) => {
+                const sIdx = Number(pa.seat ?? idx);
+                const cLbl = pa.condition_label || seatedLabels[sIdx] || `COND`;
+                const mv = pa.realized_action || pa.action || (sIdx === 0 ? r.your_move : r.opponent_move);
+                return `<div style="display:flex;align-items:center;gap:6px;margin-bottom:3px;"><span class="mono" style="font-size:11.5px;"><strong>P${sIdx + 1} (${esc(cLbl)}):</strong></span> ${renderMoveBadge(mv, Boolean(pa.noise_flipped), pa.intended_action)}</div>`;
+              })
+              .join("");
+            payoffsHtml = pActs
+              .map((pa, idx) => `<div class="mono tabular-nums">P${Number(pa.seat ?? idx) + 1}: <strong>${fmtNum(pa.payoff, 1)}</strong> (cum ${fmtNum(pa.cumulative_score, 1)})</div>`)
+              .join("");
+          } else {
+            simActionsHtml = `${renderMoveBadge(r.your_move, Boolean(r.agent_noise_flipped), r.intended_agent_move)} vs ${renderMoveBadge(r.opponent_move, Boolean(r.opponent_noise_flipped), r.intended_opponent_move)}`;
+            payoffsHtml = `<span class="mono tabular-nums">${fmtNum(r.your_payoff, 1)} / ${fmtNum(r.opponent_payoff, 1)} (cum ${fmtNum(r.your_cumulative_score, 1)} / ${fmtNum(r.opponent_cumulative_score, 1)})</span>`;
+          }
+        }
+
+        const ctColHtml = hasCheapTalk
+          ? `<td>${renderMultiAgentCheapTalkCell(r.cheap_talk_messages)}</td>`
+          : "";
+
+        return `
+          <tr>
+            <td class="mono num-col sim-round-num"><strong>R${esc(rNum)}</strong></td>
+            ${ctColHtml}
+            <td>${simActionsHtml}</td>
+            <td class="num-col">${payoffsHtml}</td>
+            <td>${renderTurnHygieneBadges(r)}</td>
+            <td class="sim-rationale-cell">${renderMultiAgentRationalesCell(r, seatedLabels)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    const colSpanCount = hasCheapTalk ? 6 : 5;
+    detailPane.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+        <div>
+          <strong class="mono">${esc(matchupHdr)}</strong>
+          <span class="mono">(${esc(seatHdr)}) | subject=${esc(active.subject_id)} | repeat=${esc(active.repeat)} | seed=${esc(active.match_seed ?? "-")}</span>
+        </div>
+        <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">
+          <span class="badge badge-simulation mono">${esc(String(active.game || "ipd").toUpperCase())} (${esc(active.opponent_mode)})</span>
+          <span class="badge badge-neutral mono">visibility: ${esc(active.counterpart_visibility || "hidden")}</span>
+          <span class="badge badge-neutral mono">seat: ${esc(active.seat ?? 0)}</span>
+          <span class="badge badge-neutral mono">Redactions: ${esc(active.redaction_count ?? 0)}</span>
+        </div>
+      </div>
+      <div class="baselines-strip mb-12">
+        <span class="cond-chip"><span class="chip-id">rounds:</span> <strong>${esc(active.rounds_played ?? rounds.length)}</strong></span>
+        ${playerSummaryStrip}
+        <span class="cond-chip"><span class="chip-id">cheap_talk:</span> <strong>${hasCheapTalk ? "enabled" : "off"}</strong></span>
+        <span class="cond-chip"><span class="chip-id">parse_retries:</span> <strong>${esc(retriesTotal)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">fallbacks:</span> <strong>${esc(fallbacksTotal)}</strong></span>
+      </div>
+      ${gameId === "commons" ? renderMatchInlineTrajectoryBox(active, "commons") : ""}
+      <div class="table-scroll">
+        <table class="data-table compact-table" aria-label="Round-by-round blinded multi-agent LLM-vs-LLM transcript">
+          <thead>
+            <tr>
+              <th class="num-col">Round</th>
+              ${hasCheapTalk ? `<th>Cheap-Talk Negotiation (Blinded)</th>` : ""}
+              <th>Simultaneous Actions</th>
+              <th class="num-col">Payoff &amp; Cumulative</th>
+              <th>Hygiene</th>
+              <th>Blinded Player Rationales</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml || `<tr><td colspan="${colSpanCount}">No rounds recorded for this multi-agent match.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    `;
+    return;
+  }
 
   if (gameId === "commons") {
     const commonsMode = rounds[0]?.mode || met.mode || "harvest";
@@ -7384,6 +8311,53 @@ function bindEvents() {
     });
   }
 
+  const simOppModeEl = document.getElementById("cfg-sim-opponent-mode");
+  if (simOppModeEl) {
+    simOppModeEl.addEventListener("change", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      const mode = String(simOppModeEl.value || "scripted").toLowerCase();
+      state.workingConfig.simulation.opponent_mode = mode;
+      state.workingConfig.simulation.multi_agent.opponent_mode = mode;
+      syncSimulationGameControlsVisibility(document.getElementById("cfg-sim-game")?.value || "ipd");
+      scheduleValidation();
+    });
+  }
+
+  const loadMaExampleBtn = document.getElementById("sim-load-multi-agent-example-btn");
+  if (loadMaExampleBtn) {
+    loadMaExampleBtn.addEventListener("click", () => {
+      loadMultiAgentExamplePresetIntoWorkingConfig();
+    });
+  }
+
+  for (const maId of [
+    "cfg-sim-counterpart-visibility",
+    "cfg-sim-seat-swap",
+    "cfg-sim-include-self-play",
+    "cfg-sim-cheap-talk-enabled",
+    "cfg-sim-cheap-talk-rounds",
+    "cfg-sim-cheap-talk-max-chars",
+    "cfg-sim-num-players",
+    "cfg-sim-budget-threshold",
+    "cfg-sim-rounds",
+    "cfg-sim-continuation-prob",
+    "cfg-sim-max-rounds",
+    "cfg-repeats",
+  ]) {
+    const el = document.getElementById(maId);
+    if (el) {
+      const evt = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
+      el.addEventListener(evt, () => {
+        if (maId === "cfg-sim-cheap-talk-enabled" || maId === "cfg-sim-counterpart-visibility") {
+          syncSimulationGameControlsVisibility(document.getElementById("cfg-sim-game")?.value || "ipd");
+        } else {
+          updateMultiAgentBudgetEstimateUI();
+        }
+        scheduleValidation();
+      });
+    }
+  }
+
   const commonsModeSelectEl = document.getElementById("cfg-commons-mode");
   if (commonsModeSelectEl) {
     commonsModeSelectEl.addEventListener("change", () => {
@@ -7730,6 +8704,16 @@ function bindEvents() {
     });
   }
 
+  const simTournMatrixSel = document.getElementById("sim-tournament-matrix-select");
+  if (simTournMatrixSel) {
+    simTournMatrixSel.addEventListener("change", () => {
+      const payload = state.currentSummaryPayload;
+      const simSum = payload?.summary?.simulation_summary;
+      const tourn = payload?.tournament_summary || simSum?.tournament_summary || simSum?.tournament;
+      if (tourn) renderTournamentMatrix(tourn, simSum);
+    });
+  }
+
   for (const cid of ["sim-contrast-family-select", "sim-contrast-metric-select"]) {
     const el = document.getElementById(cid);
     if (el) {
@@ -7745,7 +8729,13 @@ function bindEvents() {
     }
   }
 
-  for (const sfid of ["sim-filter-condition", "sim-filter-policy", "sim-filter-scenario"]) {
+  for (const sfid of [
+    "sim-filter-condition",
+    "sim-filter-cond-b",
+    "sim-filter-visibility",
+    "sim-filter-policy",
+    "sim-filter-scenario",
+  ]) {
     const el = document.getElementById(sfid);
     if (el) {
       el.addEventListener("change", () => {

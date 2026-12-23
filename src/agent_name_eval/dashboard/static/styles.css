@@ -2892,3 +2892,131 @@ body {
 .research-row-clickable:hover {
   background: var(--accent-soft);
 }
+
+/* Multi-Agent LLM-vs-LLM Budget Banner, Tournament Leaderboard & Cheap-Talk Transcript */
+.ma-budget-banner {
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1e3a8a;
+}
+
+.ma-budget-banner.warn {
+  border-color: #d97706;
+  background: #fffbeb;
+  color: #78350f;
+}
+
+.ma-budget-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 6px;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
+.ma-symmetry-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  color: #0f172a;
+  font-size: 12.5px;
+}
+
+.ma-rank-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 11.5px;
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+.ma-rank-pill.rank-1 {
+  background: #1e3a8a;
+  color: #ffffff;
+}
+
+.ma-rank-pill.rank-2 {
+  background: #065f46;
+  color: #ffffff;
+}
+
+.ma-rank-pill.rank-3 {
+  background: #334155;
+  color: #ffffff;
+}
+
+.ma-diagonal-cell {
+  background: #f1f5f9 !important;
+  color: #475569 !important;
+}
+
+.ma-cheap-talk-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ma-cheap-talk-msg {
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #0f172a;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ma-cheap-talk-msg.seat-0 {
+  border-left: 3px solid #1d4ed8;
+  background: #eff6ff;
+}
+
+.ma-cheap-talk-msg.seat-1 {
+  border-left: 3px solid #047857;
+  background: #ecfdf5;
+}
+
+.ma-cheap-talk-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1e293b;
+  margin-bottom: 2px;
+}
+
+.ma-rationale-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ma-rationale-item {
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  color: #0f172a;
+  font-size: 12px;
+  line-height: 1.4;
+}
+

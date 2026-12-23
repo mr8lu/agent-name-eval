@@ -46,13 +46,33 @@ def trajectory_key(rec: dict[str, Any]) -> tuple[str, str, str, int]:
     return (subj, cond, task, rep)
 
 
-def simulation_match_key(rec: dict[str, Any]) -> tuple[str, str, str, str, int]:
-    """Canonical key for simulation_matches.jsonl: (subject_id, condition_id, scenario_id, opponent_policy, repeat)."""
+def simulation_match_key(rec: dict[str, Any]) -> tuple[Any, ...]:
+    """Canonical key for simulation_matches.jsonl.
+
+    - Scripted mode: `(subject_id, condition_id, scenario_id, opponent_policy, repeat)`
+    - Multi-agent mode: `(subject_id, cond_a, cond_b, scenario_id, repeat, seat)`
+    """
     subj = str(rec["subject_id"])
-    cond = str(rec["condition_id"])
     scenario = str(rec.get("scenario_id") or rec.get("game") or rec.get("task_id") or "ipd")
-    policy = str(rec["opponent_policy"])
     rep = int(rec["repeat"] if "repeat" in rec else rec.get("repeat_idx", 0))
+    opp_mode = str(rec.get("opponent_mode") or "scripted").strip().lower()
+    if (
+        opp_mode != "scripted"
+        or rec.get("condition_b_id") is not None
+        or rec.get("seat") is not None
+    ):
+        cond_a = str(rec.get("condition_a_id") or rec["condition_id"])
+        cond_b = str(
+            rec.get("condition_b_id")
+            or rec.get("opponent_condition_id")
+            or rec.get("opponent_policy")
+            or "none"
+        )
+        seat = int(rec.get("seat", 0))
+        return (subj, cond_a, cond_b, scenario, rep, seat)
+
+    cond = str(rec["condition_id"])
+    policy = str(rec["opponent_policy"])
     return (subj, cond, scenario, policy, rep)
 
 
@@ -239,6 +259,39 @@ class RunCheckpoint:
         self.phase_timings_path = self.run_dir / "phase_timings.json"
         self.failed_tasks_path = self.run_dir / "failed_tasks.jsonl"
         self.agentic_checkpoints_dir = self.run_dir / "agentic_checkpoints"
+        self.sim_round_checkpoints_dir = self.run_dir / "sim_round_checkpoints"
+
+    def simulation_round_checkpoint_path(
+        self,
+        subject_id: str,
+        cond_a: str,
+        cond_b: str,
+        scenario_id: str,
+        repeat: int,
+        seat: int,
+    ) -> Path:
+        """Return a collision-free per-match round checkpoint JSONL path inside run_dir/sim_round_checkpoints."""
+        key_digest = hashlib.sha256(
+            json.dumps(
+                [
+                    str(subject_id),
+                    str(cond_a),
+                    str(cond_b),
+                    str(scenario_id),
+                    int(repeat),
+                    int(seat),
+                ],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        fname = (
+            f"{_sanitize_filename_token(subject_id)}__"
+            f"{_sanitize_filename_token(cond_a)}__"
+            f"{_sanitize_filename_token(cond_b)}__"
+            f"{_sanitize_filename_token(scenario_id)}__"
+            f"r{int(repeat)}__s{int(seat)}__{key_digest}.jsonl"
+        )
+        return self.sim_round_checkpoints_dir / fname
 
     def step_checkpoint_path(
         self,
@@ -289,6 +342,8 @@ class RunCheckpoint:
                 path.unlink()
         if self.agentic_checkpoints_dir.exists():
             shutil.rmtree(self.agentic_checkpoints_dir)
+        if self.sim_round_checkpoints_dir.exists():
+            shutil.rmtree(self.sim_round_checkpoints_dir)
 
     def load_failed_tasks(self, *, repair_truncated: bool = True) -> dict[Any, dict[str, Any]]:
         if not self.failed_tasks_path.exists():

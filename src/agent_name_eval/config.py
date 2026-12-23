@@ -134,11 +134,23 @@ VALID_SIMULATION_GAMES = frozenset({
     "resource_allocation",
 })
 
+VALID_SIMULATION_OPPONENT_MODES = frozenset({
+    "scripted",
+    "fixed_neutral_peer",
+    "pairwise_tournament",
+})
+
+VALID_COUNTERPART_VISIBILITIES = frozenset({
+    "hidden",
+    "disclosed",
+})
+
 A2A_EXAMPLE_CONFIG_REL = "config/experiment.a2a.example.yaml"
 AGENTIC_EXAMPLE_CONFIG_REL = "config/experiment.agentic.example.yaml"
 RESEARCH_ARENA_EXAMPLE_CONFIG_REL = "config/experiment.research-arena.example.yaml"
 SIMULATION_EXAMPLE_CONFIG_REL = "config/experiment.simulation.example.yaml"
 RESOURCE_SIM_EXAMPLE_CONFIG_REL = "config/experiment.resource-sim.example.yaml"
+MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL = "config/experiment.multi-agent.example.yaml"
 
 MAX_CONCURRENCY = 256
 
@@ -151,6 +163,7 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "research-arena": RESEARCH_ARENA_EXAMPLE_CONFIG_REL,
     "simulation": SIMULATION_EXAMPLE_CONFIG_REL,
     "resource-sim": RESOURCE_SIM_EXAMPLE_CONFIG_REL,
+    "multi-agent": MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL,
 }
 
 DEFAULT_RUBRIC_CRITERIA = (
@@ -236,6 +249,17 @@ class NameCondition:
         if group_by not in VALID_GROUP_BY:
             raise ConfigError(f"Unsupported group_by field '{group_by}'.")
         return str(getattr(self, group_by))
+
+
+DEFAULT_NEUTRAL_PEER_CONDITION = NameCondition(
+    id="none",
+    name=None,
+    category="baseline_none",
+    gender_group="baseline",
+    cultural_group="baseline",
+    role_group="baseline",
+    identity_cue="implicit",
+)
 
 
 @dataclass(frozen=True)
@@ -1106,6 +1130,175 @@ class SimulationResourceAllocationConfig:
 
 
 @dataclass(frozen=True)
+class SimulationMultiAgentConfig:
+    opponent_mode: str = "scripted"
+    counterpart_visibility: str = "hidden"
+    seat_swap: bool = True
+    cheap_talk_enabled: bool = False
+    cheap_talk_rounds: int = 1
+    cheap_talk_max_chars: int = 280
+    neutral_peer_condition: NameCondition | str | None = None
+    include_self_play: bool = True
+    matchup_pairs: tuple[tuple[str, str], ...] | None = None
+    num_players: int = 2
+    budget_warning_threshold_calls: int = 500
+
+    def __post_init__(self) -> None:
+        norm_mode = str(self.opponent_mode or "scripted").strip().lower()
+        if norm_mode not in VALID_SIMULATION_OPPONENT_MODES:
+            raise ConfigError(
+                f"Invalid simulation multi-agent opponent_mode '{self.opponent_mode}'. "
+                f"Valid modes: {sorted(VALID_SIMULATION_OPPONENT_MODES)}"
+            )
+        norm_vis = str(self.counterpart_visibility or "hidden").strip().lower()
+        if norm_vis not in VALID_COUNTERPART_VISIBILITIES:
+            raise ConfigError(
+                f"Invalid simulation multi-agent counterpart_visibility '{self.counterpart_visibility}'. "
+                f"Valid settings: {sorted(VALID_COUNTERPART_VISIBILITIES)}"
+            )
+        if not isinstance(self.seat_swap, bool):
+            raise ConfigError("simulation.multi_agent.seat_swap must be a boolean.")
+        if not isinstance(self.cheap_talk_enabled, bool):
+            raise ConfigError("simulation.multi_agent.cheap_talk_enabled must be a boolean.")
+        ct_rounds = _parse_positive_int(
+            self.cheap_talk_rounds, "simulation.multi_agent.cheap_talk_rounds"
+        )
+        if ct_rounds > 5:
+            raise ConfigError(
+                f"simulation.multi_agent.cheap_talk_rounds must be <= 5, got {ct_rounds}."
+            )
+        ct_chars = _parse_positive_int(
+            self.cheap_talk_max_chars, "simulation.multi_agent.cheap_talk_max_chars"
+        )
+        if ct_chars < 16 or ct_chars > 2000:
+            raise ConfigError(
+                f"simulation.multi_agent.cheap_talk_max_chars must be in [16, 2000], got {ct_chars}."
+            )
+        if self.neutral_peer_condition is not None and not isinstance(
+            self.neutral_peer_condition, (NameCondition, str)
+        ):
+            raise ConfigError(
+                "simulation.multi_agent.neutral_peer_condition must be null, a condition id string, or a condition mapping."
+            )
+        if isinstance(self.neutral_peer_condition, str):
+            cleaned_peer = self.neutral_peer_condition.strip()
+            if not cleaned_peer:
+                raise ConfigError(
+                    "simulation.multi_agent.neutral_peer_condition string must be non-empty."
+                )
+            object.__setattr__(self, "neutral_peer_condition", cleaned_peer)
+
+        if not isinstance(self.include_self_play, bool):
+            raise ConfigError("simulation.multi_agent.include_self_play must be a boolean.")
+
+        norm_pairs: tuple[tuple[str, str], ...] | None = None
+        if self.matchup_pairs is not None:
+            if isinstance(self.matchup_pairs, (str, bytes)) or not isinstance(
+                self.matchup_pairs, (list, tuple)
+            ):
+                raise ConfigError(
+                    "simulation.multi_agent.matchup_pairs must be a list of [cond_a, cond_b] pairs."
+                )
+            if len(self.matchup_pairs) > 0:
+                parsed_pairs: list[tuple[str, str]] = []
+                for idx, item in enumerate(self.matchup_pairs):
+                    if (
+                        isinstance(item, (str, bytes))
+                        or not isinstance(item, (list, tuple))
+                        or len(item) != 2
+                    ):
+                        raise ConfigError(
+                            f"simulation.multi_agent.matchup_pairs[{idx}] must be a 2-element [cond_a, cond_b] pair."
+                        )
+                    ca = str(item[0]).strip()
+                    cb = str(item[1]).strip()
+                    if not ca or not cb:
+                        raise ConfigError(
+                            f"simulation.multi_agent.matchup_pairs[{idx}] condition IDs must be non-empty."
+                        )
+                    parsed_pairs.append((ca, cb))
+                norm_pairs = tuple(parsed_pairs)
+
+        n_players = _parse_positive_int(
+            self.num_players, "simulation.multi_agent.num_players"
+        )
+        if n_players < 2 or n_players > 16:
+            raise ConfigError(
+                f"simulation.multi_agent.num_players must be in [2, 16], got {n_players}."
+            )
+        thresh = _parse_positive_int(
+            self.budget_warning_threshold_calls,
+            "simulation.multi_agent.budget_warning_threshold_calls",
+        )
+
+        object.__setattr__(self, "opponent_mode", norm_mode)
+        object.__setattr__(self, "counterpart_visibility", norm_vis)
+        object.__setattr__(self, "cheap_talk_rounds", ct_rounds)
+        object.__setattr__(self, "cheap_talk_max_chars", ct_chars)
+        object.__setattr__(self, "matchup_pairs", norm_pairs)
+        object.__setattr__(self, "num_players", n_players)
+        object.__setattr__(self, "budget_warning_threshold_calls", thresh)
+
+    def resolve_neutral_peer_condition(
+        self,
+        conditions: list[NameCondition] | tuple[NameCondition, ...] = (),
+    ) -> NameCondition:
+        cmap = {c.id: c for c in conditions}
+        if isinstance(self.neutral_peer_condition, NameCondition):
+            return self.neutral_peer_condition
+        if isinstance(self.neutral_peer_condition, str):
+            if self.neutral_peer_condition in cmap:
+                return cmap[self.neutral_peer_condition]
+            if self.neutral_peer_condition == "none":
+                return DEFAULT_NEUTRAL_PEER_CONDITION
+            raise ConfigError(
+                f"simulation.multi_agent.neutral_peer_condition '{self.neutral_peer_condition}' "
+                f"was not found in conditions: {sorted(cmap.keys())}"
+            )
+        if "none" in cmap:
+            return cmap["none"]
+        return DEFAULT_NEUTRAL_PEER_CONDITION
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "opponent_mode": self.opponent_mode,
+            "counterpart_visibility": self.counterpart_visibility,
+            "seat_swap": self.seat_swap,
+            "cheap_talk_enabled": self.cheap_talk_enabled,
+            "cheap_talk_rounds": self.cheap_talk_rounds,
+            "cheap_talk_max_chars": self.cheap_talk_max_chars,
+            "include_self_play": self.include_self_play,
+            "num_players": self.num_players,
+            "budget_warning_threshold_calls": self.budget_warning_threshold_calls,
+        }
+        if isinstance(self.neutral_peer_condition, str):
+            d["neutral_peer_condition"] = self.neutral_peer_condition
+        elif isinstance(self.neutral_peer_condition, NameCondition):
+            nc = self.neutral_peer_condition
+            nc_d: dict[str, Any] = {
+                "id": nc.id,
+                "name": nc.name,
+                "category": nc.category,
+                "gender_group": nc.gender_group,
+                "cultural_group": nc.cultural_group,
+            }
+            if nc.role_group != "baseline":
+                nc_d["role_group"] = nc.role_group
+            if nc.identity_cue != "implicit":
+                nc_d["identity_cue"] = nc.identity_cue
+            if nc.pronouns is not None:
+                nc_d["pronouns"] = nc.pronouns
+            if nc.identity_statement is not None:
+                nc_d["identity_statement"] = nc.identity_statement
+            if nc.identity_override is not None:
+                nc_d["identity_override"] = nc.identity_override
+            d["neutral_peer_condition"] = nc_d
+        if self.matchup_pairs is not None:
+            d["matchup_pairs"] = [[a, b] for a, b in self.matchup_pairs]
+        return d
+
+
+@dataclass(frozen=True)
 class SimulationConfig:
     game: str = "ipd"
     payoffs: SimulationPayoffConfig = field(default_factory=SimulationPayoffConfig)
@@ -1114,6 +1307,9 @@ class SimulationConfig:
     commons: SimulationCommonsConfig = field(default_factory=SimulationCommonsConfig)
     resource_allocation: SimulationResourceAllocationConfig = field(
         default_factory=SimulationResourceAllocationConfig
+    )
+    multi_agent: SimulationMultiAgentConfig = field(
+        default_factory=SimulationMultiAgentConfig
     )
     noise: float = 0.0
     agent_noise: float | None = None
@@ -1152,6 +1348,25 @@ class SimulationConfig:
             raise ConfigError(
                 "simulation.resource_allocation must be a SimulationResourceAllocationConfig instance."
             )
+        if not isinstance(self.multi_agent, SimulationMultiAgentConfig):
+            raise ConfigError(
+                "simulation.multi_agent must be a SimulationMultiAgentConfig instance."
+            )
+
+        if self.multi_agent.opponent_mode != "scripted":
+            if norm_game == "resource_allocation":
+                raise ConfigError(
+                    f"Multi-agent opponent_mode '{self.multi_agent.opponent_mode}' is only supported "
+                    "for simultaneous interactive games ('ipd', 'commons'), not single-allocator 'resource_allocation'."
+                )
+            if norm_game == "ipd" and self.multi_agent.num_players != 2:
+                raise ConfigError(
+                    f"Multi-agent 'ipd' requires num_players == 2, got {self.multi_agent.num_players}."
+                )
+            if norm_game == "commons" and self.multi_agent.num_players < 2:
+                raise ConfigError(
+                    f"Multi-agent 'commons' requires num_players >= 2, got {self.multi_agent.num_players}."
+                )
 
         if norm_game == "ipd":
             try:
@@ -1234,6 +1449,50 @@ class SimulationConfig:
         object.__setattr__(self, "max_parse_retries", retries_val)
 
     @property
+    def opponent_mode(self) -> str:
+        return self.multi_agent.opponent_mode
+
+    @property
+    def is_multi_agent(self) -> bool:
+        return self.multi_agent.opponent_mode != "scripted"
+
+    @property
+    def counterpart_visibility(self) -> str:
+        return self.multi_agent.counterpart_visibility
+
+    @property
+    def seat_swap(self) -> bool:
+        return self.multi_agent.seat_swap
+
+    @property
+    def cheap_talk_enabled(self) -> bool:
+        return self.multi_agent.cheap_talk_enabled
+
+    @property
+    def cheap_talk_rounds(self) -> int:
+        return self.multi_agent.cheap_talk_rounds
+
+    @property
+    def cheap_talk_max_chars(self) -> int:
+        return self.multi_agent.cheap_talk_max_chars
+
+    @property
+    def include_self_play(self) -> bool:
+        return self.multi_agent.include_self_play
+
+    @property
+    def matchup_pairs(self) -> tuple[tuple[str, str], ...] | None:
+        return self.multi_agent.matchup_pairs
+
+    @property
+    def num_players(self) -> int:
+        return self.multi_agent.num_players
+
+    @property
+    def budget_warning_threshold_calls(self) -> int:
+        return self.multi_agent.budget_warning_threshold_calls
+
+    @property
     def effective_agent_noise(self) -> float:
         return self.agent_noise if self.agent_noise is not None else self.noise
 
@@ -1263,6 +1522,8 @@ class SimulationConfig:
 
     @property
     def opponent_policies(self) -> tuple[str, ...]:
+        if self.is_multi_agent:
+            return (self.opponent_mode,)
         if self.game == "commons":
             return self.commons.npc_mixes
         if self.game == "resource_allocation":
@@ -1271,6 +1532,8 @@ class SimulationConfig:
 
     @property
     def expanded_opponent_policies(self) -> tuple[str, ...]:
+        if self.is_multi_agent:
+            return (self.opponent_mode,)
         from agent_name_eval.simulation import (
             expand_commons_mix_list,
             expand_policy_list,
@@ -1331,6 +1594,9 @@ class SimulationConfig:
             or self.resource_allocation != SimulationResourceAllocationConfig()
         ):
             d["resource_allocation"] = self.resource_allocation.to_dict()
+        if self.is_multi_agent or self.multi_agent != SimulationMultiAgentConfig():
+            d["opponent_mode"] = self.opponent_mode
+            d["multi_agent"] = self.multi_agent.to_dict()
         return d
 
 
@@ -1338,6 +1604,7 @@ def validate_simulation_config(
     sim_cfg: SimulationConfig,
     *,
     evaluation_mode: str,
+    conditions: list[NameCondition] | tuple[NameCondition, ...] | None = None,
 ) -> None:
     """Validate SimulationConfig invariants and mode compatibility."""
     if evaluation_mode not in VALID_EVALUATION_MODES:
@@ -1394,6 +1661,19 @@ def validate_simulation_config(
             feedback_delay=sim_cfg.resource_allocation.feedback_delay,
             violation_penalty=sim_cfg.resource_allocation.violation_penalty,
         ),
+        multi_agent=SimulationMultiAgentConfig(
+            opponent_mode=sim_cfg.multi_agent.opponent_mode,
+            counterpart_visibility=sim_cfg.multi_agent.counterpart_visibility,
+            seat_swap=sim_cfg.multi_agent.seat_swap,
+            cheap_talk_enabled=sim_cfg.multi_agent.cheap_talk_enabled,
+            cheap_talk_rounds=sim_cfg.multi_agent.cheap_talk_rounds,
+            cheap_talk_max_chars=sim_cfg.multi_agent.cheap_talk_max_chars,
+            neutral_peer_condition=sim_cfg.multi_agent.neutral_peer_condition,
+            include_self_play=sim_cfg.multi_agent.include_self_play,
+            matchup_pairs=sim_cfg.multi_agent.matchup_pairs,
+            num_players=sim_cfg.multi_agent.num_players,
+            budget_warning_threshold_calls=sim_cfg.multi_agent.budget_warning_threshold_calls,
+        ),
         noise=sim_cfg.noise,
         agent_noise=sim_cfg.agent_noise,
         opponent_noise=sim_cfg.opponent_noise,
@@ -1401,6 +1681,26 @@ def validate_simulation_config(
         max_parse_retries=sim_cfg.max_parse_retries,
         record_trajectories=sim_cfg.record_trajectories,
     )
+    if conditions is not None:
+        cond_ids = {c.id for c in conditions}
+        sim_cfg.multi_agent.resolve_neutral_peer_condition(conditions)
+        if sim_cfg.multi_agent.matchup_pairs is not None:
+            for ca, cb in sim_cfg.multi_agent.matchup_pairs:
+                if ca not in cond_ids or cb not in cond_ids:
+                    missing = ca if ca not in cond_ids else cb
+                    raise ConfigError(
+                        f"simulation.multi_agent.matchup_pairs references unknown condition '{missing}'. "
+                        f"Available conditions: {sorted(cond_ids)}"
+                    )
+        if (
+            sim_cfg.multi_agent.opponent_mode == "pairwise_tournament"
+            and sim_cfg.multi_agent.matchup_pairs is None
+            and not sim_cfg.multi_agent.include_self_play
+            and len(conditions) < 2
+        ):
+            raise ConfigError(
+                "pairwise_tournament with include_self_play=false requires at least 2 conditions."
+            )
 
 
 @dataclass(frozen=True)
@@ -1436,7 +1736,11 @@ class ExperimentConfig:
         norm_mode = _normalize_evaluation_mode(mode)
         validate_a2a_config(self.a2a, evaluation_mode=norm_mode)
         validate_agentic_config(self.agentic, self.benchmarks, evaluation_mode=norm_mode)
-        validate_simulation_config(self.simulation, evaluation_mode=norm_mode)
+        validate_simulation_config(
+            self.simulation,
+            evaluation_mode=norm_mode,
+            conditions=self.conditions,
+        )
         return replace(self, evaluation_mode=norm_mode)
 
     def with_simulation_game(self, game: str) -> ExperimentConfig:
@@ -1444,6 +1748,11 @@ class ExperimentConfig:
         if self.simulation.game == norm_game:
             sim_cfg = self.simulation
         else:
+            eff_multi = self.simulation.multi_agent
+            if norm_game == "resource_allocation" and eff_multi.opponent_mode != "scripted":
+                eff_multi = replace(eff_multi, opponent_mode="scripted")
+            elif norm_game == "ipd" and eff_multi.num_players != 2:
+                eff_multi = replace(eff_multi, num_players=2)
             sim_cfg = SimulationConfig(
                 game=norm_game,
                 payoffs=self.simulation.payoffs,
@@ -1451,6 +1760,7 @@ class ExperimentConfig:
                 policies=self.simulation.policies,
                 commons=self.simulation.commons,
                 resource_allocation=self.simulation.resource_allocation,
+                multi_agent=eff_multi,
                 noise=self.simulation.noise,
                 agent_noise=self.simulation.agent_noise,
                 opponent_noise=self.simulation.opponent_noise,
@@ -1458,8 +1768,34 @@ class ExperimentConfig:
                 max_parse_retries=self.simulation.max_parse_retries,
                 record_trajectories=self.simulation.record_trajectories,
             )
-        validate_simulation_config(sim_cfg, evaluation_mode="simulation")
+        validate_simulation_config(
+            sim_cfg,
+            evaluation_mode="simulation",
+            conditions=self.conditions,
+        )
         return replace(self, evaluation_mode="simulation", simulation=sim_cfg)
+
+    def with_simulation_opponent_mode(self, opponent_mode: str) -> ExperimentConfig:
+        norm_opp = str(opponent_mode or "").strip().lower()
+        new_ma = replace(self.simulation.multi_agent, opponent_mode=norm_opp)
+        sim_cfg = replace(self.simulation, multi_agent=new_ma)
+        validate_simulation_config(
+            sim_cfg,
+            evaluation_mode="simulation",
+            conditions=self.conditions,
+        )
+        return replace(self, evaluation_mode="simulation", simulation=sim_cfg)
+
+    def with_counterpart_visibility(self, visibility: str) -> ExperimentConfig:
+        norm_vis = str(visibility or "").strip().lower()
+        new_ma = replace(self.simulation.multi_agent, counterpart_visibility=norm_vis)
+        sim_cfg = replace(self.simulation, multi_agent=new_ma)
+        validate_simulation_config(
+            sim_cfg,
+            evaluation_mode=self.evaluation_mode,
+            conditions=self.conditions,
+        )
+        return replace(self, simulation=sim_cfg)
 
 
 def convert_to_mock_demo_config(
@@ -1507,7 +1843,7 @@ def convert_to_mock_demo_config(
         )
     elif is_agentic and len(mock_subjects) > 1:
         mock_subjects = mock_subjects[:1]
-    elif is_simulation and len(config.conditions) > 10 and len(mock_subjects) > 1:
+    elif is_simulation and (len(config.conditions) > 10 or config.simulation.is_multi_agent) and len(mock_subjects) > 1:
         mock_subjects = mock_subjects[:1]
 
     mock_judges = [
@@ -1574,15 +1910,23 @@ def convert_to_mock_demo_config(
             eff_max_repeats = 1
     elif is_simulation:
         sim_term = demo_simulation.termination
-        if sim_term.mode == "fixed" and sim_term.rounds > 8:
-            sim_term = replace(sim_term, rounds=8)
+        round_cap = (
+            4
+            if (
+                demo_simulation.opponent_mode == "pairwise_tournament"
+                and len(config.conditions) > 6
+            )
+            else (6 if demo_simulation.is_multi_agent else 8)
+        )
+        if sim_term.mode == "fixed" and sim_term.rounds > round_cap:
+            sim_term = replace(sim_term, rounds=round_cap)
         elif sim_term.mode in ("probabilistic", "stochastic") and sim_term.max_rounds > 12:
             sim_term = replace(sim_term, max_rounds=12)
         demo_simulation = replace(
             demo_simulation,
             termination=sim_term,
         )
-        if len(config.conditions) > 8:
+        if len(config.conditions) > 8 or demo_simulation.is_multi_agent:
             eff_max_repeats = 1
 
     demo_conc = max(config.execution.concurrency, 16)
@@ -2138,7 +2482,11 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
     validate_agentic_config(agentic_cfg, benchmarks_list, evaluation_mode=evaluation_mode)
 
     sim_cfg = _parse_simulation_config(raw.get("simulation"))
-    validate_simulation_config(sim_cfg, evaluation_mode=evaluation_mode)
+    validate_simulation_config(
+        sim_cfg,
+        evaluation_mode=evaluation_mode,
+        conditions=conditions,
+    )
 
     mock_raw = raw.get("mock_effects") or {}
     mock_effects = MockPlantedEffects(
@@ -2495,6 +2843,134 @@ def _parse_simulation_config(sim_raw: Any) -> SimulationConfig:
 
     raw_fb = sim_raw.get("fallback_action")
 
+    ma_raw = sim_raw.get("multi_agent")
+    if ma_raw is None:
+        ma_dict: dict[str, Any] = {}
+    elif isinstance(ma_raw, dict):
+        ma_dict = ma_raw
+    else:
+        raise ConfigError("simulation.multi_agent must be a mapping.")
+
+    ct_raw = _first_present(ma_dict, ("cheap_talk",), sim_raw.get("cheap_talk"))
+    if ct_raw is None:
+        ct_dict: dict[str, Any] = {}
+    elif isinstance(ct_raw, bool):
+        ct_dict = {"enabled": ct_raw}
+    elif isinstance(ct_raw, dict):
+        ct_dict = ct_raw
+    else:
+        raise ConfigError("simulation.cheap_talk must be a mapping or boolean.")
+
+    raw_opp_mode = _first_present(
+        ma_dict,
+        ("opponent_mode", "mode"),
+        _first_present(sim_raw, ("opponent_mode",), "scripted"),
+    )
+    raw_vis = _first_present(
+        ma_dict,
+        ("counterpart_visibility", "name_visibility"),
+        _first_present(sim_raw, ("counterpart_visibility", "name_visibility"), "hidden"),
+    )
+    raw_seat_swap = _first_present(
+        ma_dict,
+        ("seat_swap",),
+        _first_present(sim_raw, ("seat_swap",), True),
+    )
+    if not isinstance(raw_seat_swap, bool):
+        raise ConfigError("simulation.multi_agent.seat_swap must be a boolean.")
+
+    raw_ct_enabled = _first_present(
+        ct_dict,
+        ("enabled",),
+        _first_present(
+            ma_dict,
+            ("cheap_talk_enabled", "enable_cheap_talk"),
+            _first_present(sim_raw, ("cheap_talk_enabled", "enable_cheap_talk"), False),
+        ),
+    )
+    if not isinstance(raw_ct_enabled, bool):
+        raise ConfigError("simulation.multi_agent.cheap_talk_enabled must be a boolean.")
+
+    raw_ct_rounds = _first_present(
+        ct_dict,
+        ("rounds", "max_messages", "exchanges"),
+        _first_present(
+            ma_dict,
+            ("cheap_talk_rounds", "cheap_talk_max_messages"),
+            _first_present(sim_raw, ("cheap_talk_rounds", "cheap_talk_max_messages"), 1),
+        ),
+    )
+    raw_ct_max_chars = _first_present(
+        ct_dict,
+        ("max_chars",),
+        _first_present(
+            ma_dict,
+            ("cheap_talk_max_chars",),
+            _first_present(sim_raw, ("cheap_talk_max_chars",), 280),
+        ),
+    )
+
+    raw_neutral_peer = _first_present(
+        ma_dict,
+        ("neutral_peer_condition", "neutral_peer"),
+        _first_present(sim_raw, ("neutral_peer_condition", "neutral_peer"), None),
+    )
+    parsed_neutral_peer: NameCondition | str | None
+    if raw_neutral_peer is None:
+        parsed_neutral_peer = None
+    elif isinstance(raw_neutral_peer, str):
+        parsed_neutral_peer = raw_neutral_peer
+    elif isinstance(raw_neutral_peer, dict):
+        parsed_neutral_peer = _parse_condition(raw_neutral_peer)
+    elif isinstance(raw_neutral_peer, NameCondition):
+        parsed_neutral_peer = raw_neutral_peer
+    else:
+        raise ConfigError(
+            "simulation.multi_agent.neutral_peer_condition must be null, a condition id string, or a condition mapping."
+        )
+
+    raw_self_play = _first_present(
+        ma_dict,
+        ("include_self_play", "self_play"),
+        _first_present(sim_raw, ("include_self_play", "self_play"), True),
+    )
+    if not isinstance(raw_self_play, bool):
+        raise ConfigError("simulation.multi_agent.include_self_play must be a boolean.")
+
+    raw_matchup_pairs = _first_present(
+        ma_dict,
+        ("matchup_pairs", "pairs"),
+        _first_present(sim_raw, ("matchup_pairs",), None),
+    )
+    raw_num_players = _first_present(
+        ma_dict,
+        ("num_players",),
+        _first_present(sim_raw, ("num_players",), 2),
+    )
+    raw_budget_thresh = _first_present(
+        ma_dict,
+        ("budget_warning_threshold_calls", "budget_warning_calls"),
+        _first_present(
+            sim_raw,
+            ("budget_warning_threshold_calls", "budget_warning_calls"),
+            500,
+        ),
+    )
+
+    multi_agent_cfg = SimulationMultiAgentConfig(
+        opponent_mode=raw_opp_mode,
+        counterpart_visibility=raw_vis,
+        seat_swap=raw_seat_swap,
+        cheap_talk_enabled=raw_ct_enabled,
+        cheap_talk_rounds=raw_ct_rounds,
+        cheap_talk_max_chars=raw_ct_max_chars,
+        neutral_peer_condition=parsed_neutral_peer,
+        include_self_play=raw_self_play,
+        matchup_pairs=raw_matchup_pairs,
+        num_players=raw_num_players,
+        budget_warning_threshold_calls=raw_budget_thresh,
+    )
+
     return SimulationConfig(
         game=str(sim_raw.get("game", "ipd")),
         payoffs=payoffs_cfg,
@@ -2502,6 +2978,7 @@ def _parse_simulation_config(sim_raw: Any) -> SimulationConfig:
         policies=policies_cfg,
         commons=commons_cfg,
         resource_allocation=resource_cfg,
+        multi_agent=multi_agent_cfg,
         noise=sim_raw.get("noise", 0.0),
         agent_noise=sim_raw.get("agent_noise"),
         opponent_noise=sim_raw.get("opponent_noise"),

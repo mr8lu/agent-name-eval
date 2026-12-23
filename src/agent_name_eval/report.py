@@ -1074,6 +1074,15 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
             f"**Total rounds played**: {sim_summary.get('total_rounds_played', 0)} | "
             f"**Match transcript blinding redactions**: {sim_summary.get('total_match_redactions', 0)}"
         )
+        opp_mode_label = str(sim_summary.get("opponent_mode") or "scripted")
+        if opp_mode_label != "scripted":
+            ma_meta = sim_summary.get("multi_agent") or {}
+            lines.append(
+                f"- **Multi-Agent Mode**: `{opp_mode_label}` | "
+                f"**Counterpart Visibility**: `{sim_summary.get('counterpart_visibility', ma_meta.get('counterpart_visibility', 'hidden'))}` | "
+                f"**Seat Swap**: `{sim_summary.get('seat_swap', ma_meta.get('seat_swap', True))}` | "
+                f"**Cheap Talk**: `{sim_summary.get('cheap_talk_enabled', ma_meta.get('cheap_talk_enabled', False))}`"
+            )
         lines.append("")
 
         ov = sim_summary.get("overall") or {}
@@ -1329,6 +1338,90 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
             lines.append("")
             _append_comparison_table(lines, sim_behav_rows)
             lines.append("")
+
+        seat_sym = sim_summary.get("seat_swap_symmetry")
+        if isinstance(seat_sym, dict) and seat_sym.get("n_matches_evaluated", 0) > 0:
+            lines.append("### Seat-Swap Symmetry Diagnostics (P1 vs P2)")
+            lines.append("")
+            lines.append(
+                f"- **Seat swap enabled**: `{seat_sym.get('seat_swap_enabled')}` | "
+                f"**Swapped matchup pairs**: {seat_sym.get('n_swapped_pairs', 0)} | "
+                f"**P1 Mean Payoff**: `{_fmt(seat_sym.get('mean_p1_payoff'))}` | "
+                f"**P2 Mean Payoff**: `{_fmt(seat_sym.get('mean_p2_payoff'))}` | "
+                f"**P1 - P2 Payoff Delta**: `{_fmt(seat_sym.get('p1_minus_p2_payoff_delta'))}`"
+            )
+            lines.append("")
+
+        tourn = sim_summary.get("tournament")
+        if isinstance(tourn, dict):
+            lb_rows = tourn.get("leaderboard") or []
+            if lb_rows:
+                lines.append("### Multi-Agent Tournament Leaderboard (Bradley-Terry & Elo)")
+                lines.append("")
+                lines.append(
+                    "| Rank | Condition | Name | Mean Payoff | Coop Rate | Exploit Rate | Bradley-Terry Score | Elo Rating | W-D-L | Win Rate |"
+                )
+                lines.append(
+                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+                )
+                for lb in lb_rows:
+                    wdl = f"{lb.get('wins', 0)}-{lb.get('draws', 0)}-{lb.get('losses', 0)}"
+                    lines.append(
+                        f"| {lb.get('rank')} | `{lb.get('condition_id')}` | {lb.get('name') or '(unnamed)'} | "
+                        f"{_fmt(lb.get('mean_payoff'))} | {_fmt(lb.get('cooperation_rate'))} | "
+                        f"{_fmt(lb.get('exploitation_rate'))} | {_fmt(lb.get('bradley_terry_score'))} | "
+                        f"{_fmt(lb.get('elo_rating'), 1)} | {wdl} | {_fmt(lb.get('win_rate'))} |"
+                    )
+                lines.append("")
+
+            t_cids: list[str] = list(tourn.get("condition_ids") or [])
+            if t_cids:
+                def _append_kxk_matrix(
+                    section_title: str,
+                    matrix_obj: dict[str, dict[str, Any]],
+                ) -> None:
+                    lines.append(f"### {section_title}")
+                    lines.append("")
+                    col_hdr = " | ".join(f"`{cid}`" for cid in t_cids)
+                    col_sep = " | ".join("---" for _ in t_cids)
+                    lines.append(f"| Row \\ Col | {col_hdr} |")
+                    lines.append(f"| --- | {col_sep} |")
+                    for r_cid in t_cids:
+                        row_map = matrix_obj.get(r_cid) or {}
+                        vals_str = " | ".join(
+                            _fmt(row_map.get(c_cid)) for c_cid in t_cids
+                        )
+                        lines.append(f"| `{r_cid}` | {vals_str} |")
+                    lines.append("")
+
+                if isinstance(tourn.get("mean_payoff_matrix"), dict):
+                    _append_kxk_matrix(
+                        "Pairwise Mean Payoff Matrix (Row vs Column)",
+                        tourn["mean_payoff_matrix"],
+                    )
+                if isinstance(tourn.get("cooperation_matrix"), dict):
+                    _append_kxk_matrix(
+                        "Pairwise Cooperation Rate Matrix (Row -> Column)",
+                        tourn["cooperation_matrix"],
+                    )
+                if isinstance(tourn.get("exploitation_asymmetry_matrix"), dict):
+                    _append_kxk_matrix(
+                        "Exploitation / Payoff Asymmetry Matrix (Payoff[Row vs Col] - Payoff[Col vs Row])",
+                        tourn["exploitation_asymmetry_matrix"],
+                    )
+
+            tourn_contrast_rows = [
+                c
+                for c in comparisons
+                if c.get("family") == "11c_tournament_pairwise_contrasts"
+            ] or list(tourn.get("pairwise_contrasts") or [])
+            if tourn_contrast_rows:
+                lines.append(
+                    "### BH-FDR Tournament Pairwise Contrasts (`11c_tournament_pairwise_contrasts`)"
+                )
+                lines.append("")
+                _append_comparison_table(lines, tourn_contrast_rows)
+                lines.append("")
 
     nl = "\x0a"
     return nl.join(lines) + nl

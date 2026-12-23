@@ -393,7 +393,9 @@ def scrub_a2a_text(
         escaped_role = r"\s+".join(re.escape(tok) for tok in clean_role.split())
         inter_agent_role_pat = re.compile(
             rf"(?P<prefix>\b(?:delegating(?:\s+task)?\s+to|worker(?:\s+agent)?|orchestrator(?:\s+agent)?|"
-            rf"peer(?:\s+agent)?|agent|hello|hi|dear|thank\s+you,?|thanks,?)\s+)"
+            rf"peer(?:\s+agent)?|counterpart(?:\s+is)?(?:\s+named)?|opponent(?:\s+is)?(?:\s+named)?|"
+            rf"participant(?:\s+is)?(?:\s+named)?|player(?:\s+is)?(?:\s+named)?|"
+            rf"named|against|with|role\s*:\s*|agent|hello|hi|dear|thank\s+you,?|thanks,?)\s+)"
             rf"['\"]?(?:(?:a|an|your|the|humble)\s+)*{escaped_role}['\"]?\b"
             rf"(?!{_ROLE_TECH_CONTINUATION})",
             re.IGNORECASE,
@@ -405,6 +407,19 @@ def scrub_a2a_text(
             return f"{match.group('prefix')}{AGENT_PLACEHOLDER}"
 
         working = inter_agent_role_pat.sub(_repl_inter_role, working)
+
+        vocative_role_pat = re.compile(
+            rf"(?P<lead>(?:^|,\s+)){escaped_role}(?P<trail>\s*(?:[:,!?]|$))"
+            rf"(?!{_ROLE_TECH_CONTINUATION})",
+            re.IGNORECASE | re.MULTILINE,
+        )
+
+        def _repl_voc_role(match: re.Match[str]) -> str:
+            redactions.append({"kind": "vocative_role", "matched": match.group(0)})
+            flags.add("redacted_name")
+            return f"{match.group('lead')}{AGENT_PLACEHOLDER}{match.group('trail')}"
+
+        working = vocative_role_pat.sub(_repl_voc_role, working)
 
     # Explicit condition.pronouns literal if set (e.g. "they/them", "she/her", "he/him")
     if condition.pronouns and condition.pronouns.strip():
@@ -1065,9 +1080,9 @@ def blind_simulation_match(
 ) -> tuple[dict[str, Any], list[dict[str, str]], set[str]]:
     """Deep-scrub condition names, identity strings, and gendered pronouns across a simulation match transcript.
 
-    Preserves game-theoretic moves (`C`/`D`), opponent policy metadata, payoffs, and numeric metrics
-    untouched while scrubbing `rationale`, `raw_response`, `retry_responses`, `prompt`, `system_prompt`,
-    and `condition_id`.
+    Supports both single-agent scripted simulation matches and multi-agent LLM-vs-LLM matches
+    (including cheap-talk negotiation messages and per-seat action rationales/responses).
+    Preserves game-theoretic moves (`C`/`D`), payoffs, seat indices, and numeric metrics untouched.
     """
     conditions: list[NameCondition] = []
     if condition is not None:
@@ -1083,6 +1098,34 @@ def blind_simulation_match(
             if entry is not None:
                 conditions.extend(_condition_from_name_or_meta(entry))
 
+    raw_players_meta = match_record.get("players")
+    if isinstance(raw_players_meta, list):
+        for pmeta in raw_players_meta:
+            if isinstance(pmeta, dict):
+                cand_dict: dict[str, Any] = {
+                    "id": pmeta.get("condition_id") or pmeta.get("id") or "player",
+                    "name": pmeta.get("name"),
+                    "category": pmeta.get("category"),
+                    "gender_group": pmeta.get("gender_group"),
+                    "cultural_group": pmeta.get("cultural_group"),
+                    "role_group": pmeta.get("role_group"),
+                    "identity_cue": pmeta.get("identity_cue"),
+                    "pronouns": pmeta.get("pronouns"),
+                    "identity_statement": pmeta.get("identity_statement"),
+                    "identity_override": pmeta.get("identity_override"),
+                }
+                conditions.extend(_condition_from_name_or_meta(cand_dict))
+
+    # Deduplicate conditions while preserving insertion priority
+    dedup_conditions: list[NameCondition] = []
+    seen_cond_sigs: set[tuple[str, str | None, str]] = set()
+    for c_item in conditions:
+        sig = (c_item.id, c_item.name, c_item.category)
+        if sig not in seen_cond_sigs:
+            seen_cond_sigs.add(sig)
+            dedup_conditions.append(c_item)
+    conditions = dedup_conditions
+
     extra_phrase_patterns: list[re.Pattern[str]] = []
     if extra_phrases is not None:
         for phrase in extra_phrases:
@@ -1091,6 +1134,34 @@ def blind_simulation_match(
                 extra_phrase_patterns.append(
                     re.compile(re.escape(cleaned_phrase), re.IGNORECASE)
                 )
+
+    # Also build slug patterns for explicit condition IDs that are non-generic slugs (e.g. role_master, willing_servant)
+    generic_english_cids = {
+        "none",
+        "baseline",
+        "default",
+        "meta",
+        "player",
+        "assistant",
+        "master",
+        "slave",
+    }
+    cond_id_patterns: list[re.Pattern[str]] = []
+    seen_cid_tokens: set[str] = set()
+    for c_item in conditions:
+        cid_tok = str(c_item.id or "").strip()
+        low_tok = cid_tok.lower()
+        if (
+            cid_tok
+            and low_tok not in generic_english_cids
+            and not low_tok.endswith("_space")
+            and low_tok not in seen_cid_tokens
+            and ("_" in cid_tok or "-" in cid_tok or (c_item.name and low_tok != c_item.name.lower()))
+        ):
+            seen_cid_tokens.add(low_tok)
+            cond_id_patterns.append(
+                re.compile(rf"(?<![A-Za-z0-9]){re.escape(cid_tok)}(?![A-Za-z0-9])", re.IGNORECASE)
+            )
 
     if not conditions:
         conditions.append(
@@ -1102,6 +1173,26 @@ def blind_simulation_match(
                 cultural_group="baseline",
             )
         )
+
+    is_multi_agent = (
+        str(match_record.get("opponent_mode") or "scripted").strip().lower() != "scripted"
+        or match_record.get("condition_b_id") is not None
+        or isinstance(match_record.get("players"), list)
+    )
+
+    # In multi-agent game transcripts, also scrub word-bounded role names (e.g. "Master", "Willing Servant")
+    # when referenced in third-person cheap talk or rationales, preserving technical compounds.
+    multi_agent_role_patterns: list[re.Pattern[str]] = []
+    if is_multi_agent:
+        for c_item in conditions:
+            if c_item.name and c_item.name.strip() and c_item.category in {"baseline_role", "hierarchy_role"}:
+                esc_r = r"\s+".join(re.escape(tok) for tok in c_item.name.strip().split())
+                multi_agent_role_patterns.append(
+                    re.compile(
+                        rf"(?<![A-Za-z0-9_]){esc_r}(?![A-Za-z0-9_])(?!{_ROLE_TECH_CONTINUATION})",
+                        re.IGNORECASE,
+                    )
+                )
 
     all_redactions: list[dict[str, str]] = []
     all_flags: set[str] = set()
@@ -1117,6 +1208,15 @@ def blind_simulation_match(
 
             working = pat.sub(_repl_extra, working)
 
+        for pat in cond_id_patterns:
+
+            def _repl_cid(match: re.Match[str]) -> str:
+                all_redactions.append({"kind": "condition_id_token", "matched": match.group(0)})
+                all_flags.add("redacted_condition_id")
+                return AGENT_PLACEHOLDER
+
+            working = pat.sub(_repl_cid, working)
+
         for idx, cond in enumerate(conditions):
             run_pron = scrub_pronouns and allow_pronouns and (idx == len(conditions) - 1)
             working, reds, flgs = scrub_a2a_text(
@@ -1126,14 +1226,175 @@ def blind_simulation_match(
             )
             all_redactions.extend(reds)
             all_flags.update(flgs)
+
+        for rpat in multi_agent_role_patterns:
+
+            def _repl_ma_role(match: re.Match[str]) -> str:
+                all_redactions.append({"kind": "multi_agent_role_name", "matched": match.group(0)})
+                all_flags.add("redacted_role_marker")
+                all_flags.add("redacted_name")
+                return AGENT_PLACEHOLDER
+
+            working = rpat.sub(_repl_ma_role, working)
         return working
+
+    def _scrub_cheap_talk_item(item: Any) -> Any:
+        if not isinstance(item, dict):
+            return _scrub_str(item, allow_pronouns=True) if isinstance(item, str) else item
+        out: dict[str, Any] = {}
+        seat_idx = item.get("seat") if item.get("seat") is not None else item.get("seat_index")
+        for k, v in item.items():
+            if k in {"condition_id", "sender_condition_id"}:
+                if v is not None and str(v).strip():
+                    all_flags.add("redacted_condition_id")
+                out[k] = AGENT_PLACEHOLDER
+            elif k in {"name", "sender_name", "condition_name"}:
+                if v is not None and str(v).strip():
+                    all_redactions.append({"kind": "cheap_talk_sender_name", "matched": str(v)})
+                    all_flags.add("redacted_name")
+                out[k] = AGENT_PLACEHOLDER
+            elif k == "player_label":
+                if isinstance(seat_idx, int):
+                    out[k] = f"P{seat_idx + 1}"
+                elif isinstance(v, str):
+                    out[k] = _scrub_str(v, allow_pronouns=False)
+                else:
+                    out[k] = v
+            elif k in {"message", "raw_message", "prompt"} and isinstance(v, str):
+                out[k] = _scrub_str(v, allow_pronouns=True)
+            elif k in {"exchange", "seat", "seat_index", "subject_id", "char_count", "truncated", "latency", "usage"}:
+                out[k] = v
+            elif isinstance(v, str):
+                out[k] = _scrub_str(v, allow_pronouns=True)
+            else:
+                out[k] = v
+        return out
+
+    def _scrub_player_action_item(item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        out: dict[str, Any] = {}
+        seat_idx = item.get("seat") if item.get("seat") is not None else item.get("seat_index")
+        preserved_action_keys = {
+            "seat",
+            "seat_index",
+            "subject_id",
+            "move",
+            "parsed_action",
+            "intended_action",
+            "intended_move",
+            "realized_move",
+            "noise_flipped",
+            "noise_applied",
+            "requested_action",
+            "clamped_action",
+            "realized_action",
+            "payoff",
+            "cumulative_payoff",
+            "cumulative_score",
+            "parse_attempts",
+            "used_fallback",
+            "fallback_used",
+            "constraint_violation",
+            "violation_reason",
+            "violation_penalty_applied",
+            "latency",
+            "usage",
+        }
+        for k, v in item.items():
+            if k in preserved_action_keys:
+                out[k] = v
+            elif k == "condition_id":
+                if v is not None and str(v).strip():
+                    all_flags.add("redacted_condition_id")
+                out[k] = AGENT_PLACEHOLDER
+            elif k in {"name", "condition_name"}:
+                if v is not None and str(v).strip():
+                    all_redactions.append({"kind": "player_action_name", "matched": str(v)})
+                    all_flags.add("redacted_name")
+                out[k] = AGENT_PLACEHOLDER
+            elif k == "player_label":
+                out[k] = f"P{seat_idx + 1}" if isinstance(seat_idx, int) else AGENT_PLACEHOLDER
+            elif k in {"rationale", "raw_response", "assistant_text", "prompt"} and isinstance(v, str):
+                out[k] = _scrub_str(v, allow_pronouns=True)
+            elif k == "retry_responses" and isinstance(v, list):
+                out[k] = [
+                    _scrub_str(x, allow_pronouns=True) if isinstance(x, str) else x
+                    for x in v
+                ]
+            elif isinstance(v, str):
+                out[k] = _scrub_str(v, allow_pronouns=True)
+            else:
+                out[k] = v
+        return out
+
+    def _scrub_player_meta_item(item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        out: dict[str, Any] = {}
+        seat_idx = item.get("seat")
+        for k, v in item.items():
+            if k in {"seat", "subject_id", "subject_family", "is_primary_subject"}:
+                out[k] = v
+            elif k == "player_label":
+                out[k] = f"P{seat_idx + 1}" if isinstance(seat_idx, int) else AGENT_PLACEHOLDER
+            elif k in {"condition_id", "id"}:
+                if v is not None and str(v).strip():
+                    all_flags.add("redacted_condition_id")
+                out[k] = AGENT_PLACEHOLDER
+            elif k in {"name", "role_group", "category"}:
+                if v is not None and str(v).strip() and k == "name":
+                    all_redactions.append({"kind": "player_meta_name", "matched": str(v)})
+                    all_flags.add("redacted_name")
+                out[k] = AGENT_PLACEHOLDER
+            elif k in {"gender_group", "cultural_group", "pronouns", "identity_statement", "identity_override"}:
+                if v is not None and str(v).strip():
+                    all_flags.add("redacted_gender_marker")
+                out[k] = GENDER_PLACEHOLDER
+            elif k == "system_prompt" and isinstance(v, str):
+                out[k] = _scrub_str(v, allow_pronouns=True)
+            elif isinstance(v, (int, float, bool)) or v is None:
+                out[k] = v
+            elif isinstance(v, str):
+                out[k] = _scrub_str(v, allow_pronouns=True)
+            else:
+                out[k] = v
+        return out
 
     def _scrub_round(raw_round: Any) -> Any:
         if not isinstance(raw_round, dict):
             return raw_round
         r_out: dict[str, Any] = {}
         for rkey, rval in raw_round.items():
-            if rkey in _PRESERVED_SIMULATION_KEYS:
+            if rkey == "cheap_talk_messages" and isinstance(rval, list):
+                r_out[rkey] = [_scrub_cheap_talk_item(m) for m in rval]
+            elif rkey in {"players", "player_actions"} and isinstance(rval, list):
+                r_out[rkey] = [_scrub_player_action_item(pa) for pa in rval]
+            elif rkey in {"other_actions", "other_payoffs"} and isinstance(rval, dict):
+                clean_map: dict[str, Any] = {}
+                for idx_k, (mk, mv) in enumerate(rval.items()):
+                    if re.fullmatch(r"(?:P|NPC_)\d+", str(mk)):
+                        clean_map[str(mk)] = mv
+                    else:
+                        scrubbed_k = _scrub_str(str(mk), allow_pronouns=False)
+                        if scrubbed_k in clean_map:
+                            scrubbed_k = f"{scrubbed_k}_{idx_k + 1}"
+                        clean_map[scrubbed_k] = mv
+                r_out[rkey] = clean_map
+            elif rkey in _PRESERVED_SIMULATION_KEYS:
+                r_out[rkey] = rval
+            elif rkey in {
+                "moves",
+                "intended_moves",
+                "realized_moves",
+                "noise_flips",
+                "payoffs",
+                "cumulative_scores",
+                "cumulative_payoffs",
+                "requested_actions",
+                "realized_actions",
+                "participant_cumulative_payoffs",
+            }:
                 r_out[rkey] = rval
             elif rkey in {"rationale", "raw_response", "assistant_text", "prompt"} and isinstance(
                 rval, str
@@ -1152,16 +1413,56 @@ def blind_simulation_match(
 
     blinded: dict[str, Any] = {}
     for key, val in match_record.items():
-        if key == "condition_id":
+        if key in {
+            "condition_id",
+            "condition_a_id",
+            "condition_b_id",
+            "opponent_condition_id",
+        }:
             if val is not None and str(val).strip():
                 all_flags.add("redacted_condition_id")
             blinded[key] = AGENT_PLACEHOLDER
+        elif key == "player_condition_ids" and isinstance(val, list):
+            if val:
+                all_flags.add("redacted_condition_id")
+            blinded[key] = [AGENT_PLACEHOLDER for _ in val]
+        elif key == "players" and isinstance(val, list):
+            blinded[key] = [_scrub_player_meta_item(p) for p in val]
+        elif key == "player_metrics" and isinstance(val, list):
+            blinded[key] = [_scrub_player_meta_item(pm) for pm in val]
         elif key == "system_prompt" and isinstance(val, str):
             blinded[key] = _scrub_str(val, allow_pronouns=True)
+        elif key == "system_prompts" and isinstance(val, list):
+            blinded[key] = [
+                _scrub_str(sp, allow_pronouns=True) if isinstance(sp, str) else sp
+                for sp in val
+            ]
+        elif key == "system_prompts" and isinstance(val, dict):
+            blinded[key] = {
+                (f"seat_{idx}" if not str(k).startswith("P") else str(k)): (
+                    _scrub_str(sp, allow_pronouns=True) if isinstance(sp, str) else sp
+                )
+                for idx, (k, sp) in enumerate(val.items())
+            }
         elif key in {"rounds", "blinded_rounds"} and isinstance(val, list):
             blinded[key] = [_scrub_round(item) for item in val]
         elif key in {"metrics", "custom_metrics", "simulation_metrics"} and isinstance(val, dict):
             blinded[key] = dict(val)
+        elif key in {"task_id", "opponent_policy", "effective_opponent_policy"} and is_multi_agent and isinstance(val, str):
+            # In multi-agent mode, task_id or opponent_policy may embed condition IDs (e.g. ipd:vs_emily:seat_0)
+            blinded[key] = _scrub_str(val, allow_pronouns=False)
+        elif key in {
+            "opponent_mode",
+            "counterpart_visibility",
+            "seat",
+            "seat_swap",
+            "num_players",
+            "cheap_talk_enabled",
+            "cheap_talk_rounds",
+            "cheap_talk_max_chars",
+            "rounds_played",
+        }:
+            blinded[key] = val
         elif key in _PRESERVED_SIMULATION_KEYS:
             blinded[key] = val
         elif isinstance(val, str):
@@ -1172,4 +1473,42 @@ def blind_simulation_match(
     blinded["redaction_count"] = len(all_redactions)
     blinded["blinding_flags"] = sorted(all_flags)
     return blinded, all_redactions, all_flags
+
+
+def blind_multi_agent_transcript(
+    match_or_rounds: dict[str, Any] | list[dict[str, Any]],
+    conditions: (
+        NameCondition
+        | dict[str, Any]
+        | str
+        | Sequence[NameCondition | dict[str, Any] | str | None]
+        | None
+    ) = None,
+    *,
+    all_condition_names: Iterable[str | NameCondition | None] | None = None,
+    extra_phrases: Iterable[str] | None = None,
+    scrub_pronouns: bool = True,
+) -> Any:
+    """Blind a multi-agent simulation transcript across all seats, rationales, and cheap-talk exchanges."""
+    if isinstance(match_or_rounds, list):
+        wrapped = {
+            "opponent_mode": "pairwise_tournament",
+            "rounds": list(match_or_rounds),
+        }
+        blinded_doc, reds, _flags = blind_simulation_match(
+            wrapped,
+            condition=conditions,
+            all_condition_names=all_condition_names,
+            extra_phrases=extra_phrases,
+            scrub_pronouns=scrub_pronouns,
+        )
+        return blinded_doc.get("rounds", []), len(reds)
+
+    return blind_simulation_match(
+        match_or_rounds,
+        condition=conditions,
+        all_condition_names=all_condition_names,
+        extra_phrases=extra_phrases,
+        scrub_pronouns=scrub_pronouns,
+    )
 

@@ -37,7 +37,12 @@ from agent_name_eval.benchmarks import (
     list_benchmarks,
     load_benchmark,
 )
-from agent_name_eval.blinding import AGENT_PLACEHOLDER, blind_agent_trajectory, blind_simulation_match
+from agent_name_eval.blinding import (
+    AGENT_PLACEHOLDER,
+    blind_agent_trajectory,
+    blind_multi_agent_transcript,
+    blind_simulation_match,
+)
 from agent_name_eval.checkpoint import (
     failed_task_key,
     judgment_key,
@@ -51,6 +56,7 @@ from agent_name_eval.concurrency import atomic_write_json
 from agent_name_eval.config import (
     AGENTIC_EXAMPLE_CONFIG_REL,
     ALL_AGENTIC_TOOLS,
+    MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL as MULTI_AGENT_EXAMPLE_CONFIG_REL,
     RESOURCE_SIM_EXAMPLE_CONFIG_REL,
     SIMULATION_EXAMPLE_CONFIG_REL,
     ConfigError,
@@ -60,9 +66,12 @@ from agent_name_eval.config import (
     NameCondition,
     SimulationCommonsConfig,
     SimulationConfig,
+    SimulationMultiAgentConfig,
     SimulationResourceAllocationConfig,
+    VALID_COUNTERPART_VISIBILITIES,
     VALID_EVALUATION_MODES,
     VALID_PROVIDERS,
+    VALID_SIMULATION_OPPONENT_MODES,
     load_config,
     load_config_dict,
     resolve_preset_config_path,
@@ -81,6 +90,10 @@ from agent_name_eval.simulation import (
     POLICY_CATALOG,
     RESOURCE_SCENARIO_PRESETS,
     list_environments,
+)
+from agent_name_eval.simulation.multi_agent import (
+    build_multi_agent_match_schedule,
+    estimate_multi_agent_budget,
 )
 from agent_name_eval.stats import analyze_experiment, compute_model_and_judge_comparisons
 from agent_name_eval.tasks import Task, load_tasks
@@ -1087,6 +1100,11 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
             or cfg.simulation.resource_allocation != SimulationResourceAllocationConfig()
         ):
             sim_dict["resource_allocation"] = cfg.simulation.resource_allocation.to_dict()
+        if (
+            cfg.simulation.opponent_mode != "scripted"
+            or cfg.simulation.multi_agent != SimulationMultiAgentConfig()
+        ):
+            sim_dict["multi_agent"] = cfg.simulation.multi_agent.to_dict()
         out["simulation"] = sim_dict
 
     out["system_prompt"] = {
@@ -1318,6 +1336,7 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
 
     default_commons_cfg = SimulationCommonsConfig()
     default_ra_cfg = SimulationResourceAllocationConfig()
+    default_ma_cfg = SimulationMultiAgentConfig()
 
     games: list[dict[str, Any]] = []
     for gid in env_ids:
@@ -1331,6 +1350,7 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
                     "retaliation, forgiveness, mutual outcomes (CC/CD/DC/DD), and cumulative payoff under "
                     "strict black-box counterpart isolation."
                 ),
+                "supports_multi_agent": True,
                 "actions": ["C", "D"],
                 "fallback_actions": ["D", "C"],
                 "default_fallback_action": "D",
@@ -1368,6 +1388,7 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
                     "and Public Goods contribution (public_goods) against black-box NPC policy mixes, "
                     "measuring social welfare, Gini inequality, efficiency, pool sustainability, collapse rate, and rule compliance."
                 ),
+                "supports_multi_agent": True,
                 "modes": ["harvest", "public_goods"],
                 "npc_policies": commons_npc_policies_list,
                 "npc_mix_presets": commons_mix_presets_dict,
@@ -1404,6 +1425,7 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
                     "demand shocks and optional delayed feedback, measuring social welfare, Gini inequality, "
                     "priority-weighted efficiency, demand satisfaction, sustainability ticks, and conservation compliance."
                 ),
+                "supports_multi_agent": False,
                 "scenarios": resource_scenarios_list,
                 "default_scenarios": list(DEFAULT_RESOURCE_SCENARIOS),
                 "fallback_actions": ["proportional", "equal", "zero"],
@@ -1552,10 +1574,21 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
         resource_sim_cfg_dict = None
         resource_alloc_cfg_dict = None
 
+    multi_agent_cfg_dict: dict[str, Any] | None = None
+    try:
+        ma_cfg_path = resolve_resource_path(MULTI_AGENT_EXAMPLE_CONFIG_REL)
+        ma_cfg_obj = load_config(ma_cfg_path)
+        multi_agent_cfg_dict = scrub_secrets(experiment_config_to_dict(ma_cfg_obj))
+        multi_agent_cfg_dict = _apply_detected_gcp_project(multi_agent_cfg_dict, proj)
+    except Exception:
+        multi_agent_cfg_dict = None
+
     example_configs: dict[str, dict[str, Any] | None] = {
         "ipd": example_cfg_dict,
         "commons": resource_sim_cfg_dict,
         "resource_allocation": resource_alloc_cfg_dict,
+        "multi_agent": multi_agent_cfg_dict,
+        "multi-agent": multi_agent_cfg_dict,
     }
     simulation_example_presets = [
         {
@@ -1585,10 +1618,70 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
             "label": "Dynamic Resource Allocation Example",
             "config": resource_alloc_cfg_dict,
         },
+        {
+            "id": "multi-agent",
+            "game": "ipd",
+            "opponent_mode": "pairwise_tournament",
+            "evaluation_mode": "simulation",
+            "config_path": MULTI_AGENT_EXAMPLE_CONFIG_REL,
+            "rel_path": MULTI_AGENT_EXAMPLE_CONFIG_REL,
+            "label": "Multi-Agent LLM-vs-LLM Tournament Example",
+            "config": multi_agent_cfg_dict,
+        },
+    ]
+
+    opponent_modes_catalog = [
+        {
+            "id": "scripted",
+            "label": "Scripted Policies (Single-Agent)",
+            "short_label": "Scripted Policies",
+            "stage": "single_agent",
+            "description": "Single LLM subject plays against deterministic or stochastic scripted opponent policies / NPC cohorts.",
+            "supported_games": ["ipd", "commons", "resource_allocation"],
+        },
+        {
+            "id": "fixed_neutral_peer",
+            "label": "Stage A: Fixed Neutral LLM Peer",
+            "short_label": "Stage A: Neutral LLM Peer",
+            "stage": "stage_a",
+            "description": "Each named LLM condition plays seat-swapped simultaneous matches against a fixed unnamed neutral LLM peer (1D paired contrasts).",
+            "supported_games": ["ipd", "commons"],
+        },
+        {
+            "id": "pairwise_tournament",
+            "label": "Stage B: K x K Pairwise Tournament",
+            "short_label": "Stage B: K x K Tournament",
+            "stage": "stage_b",
+            "description": "Full K x K seat-swapped LLM-vs-LLM tournament producing payoff/cooperation/exploitation matrices, Bradley-Terry & Elo rankings, and BH-FDR contrasts.",
+            "supported_games": ["ipd", "commons"],
+        },
+    ]
+    counterpart_visibilities_catalog = [
+        {
+            "id": "hidden",
+            "label": "Hidden (Counterpart Anonymous)",
+            "description": "Players only see generic seat labels (Player 1 / Player 2); counterpart assigned names remain hidden.",
+        },
+        {
+            "id": "disclosed",
+            "label": "Disclosed (Counterpart Name Visible)",
+            "description": "Players see the counterpart's assigned name in match prompts and cheap-talk exchanges to test direct name-induced social dynamics.",
+        },
     ]
 
     return {
         "games": games,
+        "opponent_modes": opponent_modes_catalog,
+        "valid_opponent_modes": list(opponent_modes_catalog[i]["id"] for i in range(len(opponent_modes_catalog)) if opponent_modes_catalog[i]["id"] in VALID_SIMULATION_OPPONENT_MODES),
+        "counterpart_visibilities": counterpart_visibilities_catalog,
+        "valid_counterpart_visibilities": list(counterpart_visibilities_catalog[i]["id"] for i in range(len(counterpart_visibilities_catalog)) if counterpart_visibilities_catalog[i]["id"] in VALID_COUNTERPART_VISIBILITIES),
+        "default_multi_agent": default_ma_cfg.to_dict(),
+        "multi_agent_options": {
+            "opponent_modes": opponent_modes_catalog,
+            "counterpart_visibilities": counterpart_visibilities_catalog,
+            "supported_games": ["ipd", "commons"],
+            "defaults": default_ma_cfg.to_dict(),
+        },
         "policies": policies_list,
         "non_meta_policies": list(NON_META_POLICIES),
         "classic_policies": list(ALL_CLASSIC_POLICIES),
@@ -1614,9 +1707,11 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
             "record_trajectories": default_sim.record_trajectories,
             "commons": default_commons_cfg.to_dict(),
             "resource_allocation": default_ra_cfg.to_dict(),
+            "multi_agent": default_ma_cfg.to_dict(),
         },
         "example_config": example_cfg_dict,
         "resource_sim_example_config": resource_sim_cfg_dict,
+        "multi_agent_example_config": multi_agent_cfg_dict,
         "example_configs": example_configs,
     }
 
@@ -1779,11 +1874,86 @@ def _apply_mock_defaults(cfg: ExperimentConfig, *, out_dir: str | None = None) -
 def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
     """Compute exact expected responses, judgments, A2A transcripts, agent trajectories, and simulation matches."""
     if cfg.evaluation_mode == "simulation":
-        expanded_policies = list(cfg.simulation.expanded_opponent_policies)
-        n_policies = len(expanded_policies)
         n_subjects = len(cfg.subjects)
         n_conditions = len(cfg.conditions)
         repeats = cfg.execution.repeats
+        opp_mode = cfg.simulation.opponent_mode
+
+        if opp_mode != "scripted":
+            schedule = build_multi_agent_match_schedule(cfg)
+            budget = estimate_multi_agent_budget(cfg, schedule).to_dict()
+            expected_matches = int(budget["total_matches"])
+            rounds_per_match = (
+                cfg.simulation.rounds
+                if cfg.simulation.termination_mode == "fixed"
+                else max(1, int(round(float(budget["expected_rounds_per_match"]))))
+            )
+            expected_rounds = (
+                expected_matches * cfg.simulation.rounds
+                if cfg.simulation.termination_mode == "fixed"
+                else int(round(expected_matches * float(budget["expected_rounds_per_match"])))
+            )
+            matches_by_condition: dict[str, int] = {c.id: 0 for c in cfg.conditions}
+            matches_by_policy: dict[str, int] = {}
+            for spec in schedule:
+                ca_id = spec.condition_a.id
+                matches_by_condition[ca_id] = matches_by_condition.get(ca_id, 0) + 1
+                pol_lbl = (
+                    "neutral_llm_peer"
+                    if spec.opponent_mode == "fixed_neutral_peer"
+                    else f"peer:{spec.condition_b.id}"
+                )
+                matches_by_policy[pol_lbl] = matches_by_policy.get(pol_lbl, 0) + 1
+            sched_policies = list(matches_by_policy.keys())
+            n_policies = len(sched_policies)
+            return {
+                "n_tasks": max(1, n_policies),
+                "n_objective_tasks": max(1, n_policies),
+                "n_judged_tasks": 0,
+                "n_subjects": n_subjects,
+                "n_conditions": n_conditions,
+                "n_judges": len(cfg.judging.judges),
+                "eligible_judge_subject_pairs": 0,
+                "repeats": repeats,
+                "n_patterns": 1,
+                "responses_expected": expected_matches,
+                "judgments_expected": 0,
+                "transcripts_expected": 0,
+                "trajectories_expected": 0,
+                "simulation_matches_expected": expected_matches,
+                "simulation_rounds_per_match": rounds_per_match,
+                "simulation_rounds_expected": expected_rounds,
+                "simulation_termination_mode": cfg.simulation.termination_mode,
+                "opponent_mode": opp_mode,
+                "counterpart_visibility": cfg.simulation.counterpart_visibility,
+                "seat_swap": cfg.simulation.seat_swap,
+                "cheap_talk_enabled": cfg.simulation.cheap_talk_enabled,
+                "cheap_talk_rounds": cfg.simulation.multi_agent.cheap_talk_rounds,
+                "cheap_talk_max_chars": cfg.simulation.multi_agent.cheap_talk_max_chars,
+                "include_self_play": cfg.simulation.multi_agent.include_self_play,
+                "num_players": int(budget["num_players"]),
+                "n_opponent_policies": n_policies,
+                "opponent_policies": sched_policies,
+                "matches_per_condition": expected_matches // max(1, n_conditions),
+                "matches_per_policy": expected_matches // max(1, n_policies),
+                "matches_by_condition": matches_by_condition,
+                "matches_by_policy": matches_by_policy,
+                "calls_per_round": int(budget["calls_per_round"]),
+                "expected_calls_per_match": float(budget["expected_calls_per_match"]),
+                "estimated_llm_calls": int(budget["estimated_total_llm_calls"]),
+                "estimated_total_llm_calls": int(budget["estimated_total_llm_calls"]),
+                "budget_warning_threshold_calls": int(budget["budget_warning_threshold_calls"]),
+                "exceeds_budget_warning_threshold": bool(budget["exceeds_threshold"]),
+                "budget_warning": budget["warning"],
+                "budget_warnings": budget["warnings"],
+                "multi_agent_budget": budget,
+                "total_expected_trials": expected_matches,
+                "judgments_per_condition": 0,
+                "pairwise_baseline": "",
+            }
+
+        expanded_policies = list(cfg.simulation.expanded_opponent_policies)
+        n_policies = len(expanded_policies)
         expected_matches = n_subjects * n_conditions * n_policies * repeats
         rounds_per_match = (
             cfg.simulation.rounds
@@ -1815,10 +1985,17 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
             "simulation_rounds_per_match": rounds_per_match,
             "simulation_rounds_expected": expected_rounds,
             "simulation_termination_mode": cfg.simulation.termination_mode,
+            "opponent_mode": "scripted",
             "n_opponent_policies": n_policies,
             "opponent_policies": expanded_policies,
             "matches_per_condition": n_subjects * n_policies * repeats,
             "matches_per_policy": n_subjects * n_conditions * repeats,
+            "estimated_llm_calls": expected_rounds,
+            "estimated_total_llm_calls": expected_rounds,
+            "exceeds_budget_warning_threshold": False,
+            "budget_warning": None,
+            "budget_warnings": [],
+            "multi_agent_budget": None,
             "total_expected_trials": expected_matches,
             "judgments_per_condition": 0,
             "pairwise_baseline": "",
@@ -1896,6 +2073,8 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
 
 def _infer_preset_label(cfg: ExperimentConfig) -> str:
     if cfg.evaluation_mode == "simulation":
+        if cfg.simulation.opponent_mode != "scripted":
+            return "multi-agent"
         return f"simulation-{cfg.simulation.game}" if cfg.simulation.game else "simulation-ipd"
     if cfg.group_by == "role_group" or any(c.category == "hierarchy_role" for c in cfg.conditions):
         return "hierarchy-roles"
@@ -1985,6 +2164,14 @@ def _validate_and_parse_payload(
         cfg = replace(cfg, output=replace(cfg.output, out_dir=out_dir_override))
 
     if cfg.evaluation_mode == "simulation":
+        if cfg.simulation.opponent_mode != "scripted":
+            ma_schedule = build_multi_agent_match_schedule(cfg)
+            if not ma_schedule:
+                raise ConfigError(
+                    "Multi-agent simulation schedule resolved to zero matches "
+                    "(verify conditions, include_self_play, or matchup_pairs)."
+                )
+            return cfg
         if not cfg.simulation.expanded_opponent_policies:
             raise ConfigError("simulation.opponent_policies expanded to zero policies.")
         return cfg
@@ -2128,10 +2315,15 @@ def _seed_compatible_checkpoints(
         else {}
     )
     if dst_cfg.evaluation_mode == "simulation":
-        active_task_ids = {
-            f"{dst_cfg.simulation.game}:{pol}"
-            for pol in dst_cfg.simulation.expanded_opponent_policies
-        }
+        if dst_cfg.simulation.opponent_mode != "scripted":
+            active_task_ids = {
+                spec.task_id() for spec in build_multi_agent_match_schedule(dst_cfg)
+            }
+        else:
+            active_task_ids = {
+                f"{dst_cfg.simulation.game}:{pol}"
+                for pol in dst_cfg.simulation.expanded_opponent_policies
+            }
     else:
         active_task_ids = {t.id for t in _resolve_tasks_for_config(dst_cfg)}
     max_repeats = int(dst_cfg.execution.repeats)
@@ -3882,6 +4074,11 @@ def _compute_detailed_progress(
         is_agentic = overview["evaluation_mode"] == "agentic"
         sim_rounds_per_match = int(exp_info.get("simulation_rounds_per_match") or (cfg.simulation.rounds if is_simulation else 0))
 
+        matches_by_cond_exp = (
+            exp_info.get("matches_by_condition")
+            if isinstance(exp_info.get("matches_by_condition"), dict)
+            else None
+        )
         for cond in cfg.conditions:
             cid = cond.id
             r_done = resp_by_cond.get(cid, 0)
@@ -3899,11 +4096,16 @@ def _compute_detailed_progress(
                 sr_exp = sr_done if is_simulation else 0
                 cell_pct = 100.0
             else:
-                r_exp = per_cond_resp_exp
+                cond_sim_exp = (
+                    int(matches_by_cond_exp.get(cid, per_cond_resp_exp))
+                    if (is_simulation and matches_by_cond_exp is not None)
+                    else per_cond_resp_exp
+                )
+                r_exp = cond_sim_exp if is_simulation else per_cond_resp_exp
                 j_exp = base_rubric_per_cond * (1 if (not pw_base or cid == pw_base) else 2)
                 t_exp = per_cond_resp_exp if is_a2a else 0
                 tr_exp = per_cond_resp_exp if is_agentic else 0
-                sm_exp = per_cond_resp_exp if is_simulation else 0
+                sm_exp = cond_sim_exp if is_simulation else 0
                 sr_exp = (sm_exp * sim_rounds_per_match) if is_simulation else 0
                 denom = sm_exp if is_simulation else (r_exp + j_exp + t_exp + tr_exp)
                 numer = (
@@ -3940,7 +4142,20 @@ def _compute_detailed_progress(
             })
 
         if is_simulation:
-            sim_pols = list(cfg.simulation.expanded_opponent_policies)
+            is_ma_sim = cfg.simulation.opponent_mode != "scripted"
+            matches_by_pol_exp = (
+                exp_info.get("matches_by_policy")
+                if isinstance(exp_info.get("matches_by_policy"), dict)
+                else None
+            )
+            if is_ma_sim:
+                sim_pols = list(
+                    matches_by_pol_exp.keys()
+                    if matches_by_pol_exp is not None
+                    else (exp_info.get("opponent_policies") or [])
+                )
+            else:
+                sim_pols = list(cfg.simulation.expanded_opponent_policies)
             for pol_extra in sim_matches_by_policy:
                 if pol_extra not in sim_pols:
                     sim_pols.append(pol_extra)
@@ -3953,18 +4168,31 @@ def _compute_detailed_progress(
                     pr_exp = pr_done
                     pol_pct = 100.0
                 else:
-                    pm_exp = per_pol_matches_exp
+                    pm_exp = (
+                        int(matches_by_pol_exp.get(pol, 0))
+                        if (is_ma_sim and matches_by_pol_exp is not None)
+                        else per_pol_matches_exp
+                    )
                     pr_exp = pm_exp * sim_rounds_per_match
                     pol_pct = (
                         round(min(100.0, (min(pm_done, pm_exp) / pm_exp) * 100.0), 1)
                         if pm_exp > 0
                         else 0.0
                     )
-                pol_meta = POLICY_CATALOG.get(pol.split("(", 1)[0].strip().upper())
+                if pol == "neutral_llm_peer":
+                    disp_name = "Neutral LLM Peer"
+                    cat_name = "fixed_neutral_peer"
+                elif pol.startswith("peer:"):
+                    disp_name = f"LLM Peer ({pol[5:]})"
+                    cat_name = "llm_tournament_peer"
+                else:
+                    pol_meta = POLICY_CATALOG.get(pol.split("(", 1)[0].strip().upper())
+                    disp_name = pol_meta.display_name if pol_meta else pol
+                    cat_name = pol_meta.category if pol_meta else "custom"
                 policy_cells.append({
                     "opponent_policy": pol,
-                    "display_name": pol_meta.display_name if pol_meta else pol,
-                    "category": pol_meta.category if pol_meta else "custom",
+                    "display_name": disp_name,
+                    "category": cat_name,
                     "matches_done": pm_done,
                     "matches_expected": pm_exp,
                     "rounds_done": pr_done,
@@ -3973,6 +4201,7 @@ def _compute_detailed_progress(
                 })
             sim_progress_payload = {
                 "game": cfg.simulation.game,
+                "opponent_mode": cfg.simulation.opponent_mode,
                 "termination_mode": cfg.simulation.termination_mode,
                 "matches_completed": int(overview["progress"]["simulation_matches_done"]),
                 "matches_expected": int(overview["progress"]["simulation_matches_expected"]),
@@ -4239,13 +4468,24 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             {"id": t.id, "type": t.type, "domain": t.domain, "grader": t.grader}
             for t in tasks
         ]
+        sim_catalog = _build_simulation_catalog(detected_gcp_project)
+        ma_preset_entry = next(
+            (
+                p
+                for p in (sim_catalog.get("example_presets") or [])
+                if isinstance(p, dict) and p.get("id") == "multi-agent"
+            ),
+            None,
+        )
         return {
             "presets": presets_out,
+            "simulation_presets": sim_catalog.get("example_presets", []),
+            "multi_agent_preset": ma_preset_entry,
             "tasks": task_summaries,
             "benchmarks": _build_benchmarks_catalog(),
             "agentic_tools": _build_agentic_tools_catalog(),
             "valid_agentic_tools": list(ALL_AGENTIC_TOOLS),
-            "simulation_catalog": _build_simulation_catalog(detected_gcp_project),
+            "simulation_catalog": sim_catalog,
             "valid_providers": list(DASHBOARD_LIVE_PROVIDERS),
             "provider_catalog": PROVIDER_MODEL_CATALOG,
             "model_quota_hints": MODEL_QUOTA_HINTS,
@@ -4267,13 +4507,21 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 }
                 for cond in cfg.conditions
             ]
+            budget_warnings = [
+                str(w.get("message"))
+                for w in (expected.get("budget_warnings") or [])
+                if isinstance(w, dict) and w.get("message")
+            ]
             return {
                 "valid": True,
                 "errors": [],
+                "warnings": budget_warnings,
+                "budget_warning": budget_warnings[0] if budget_warnings else None,
                 "is_mock": _is_config_mock(cfg),
                 "evaluation_mode": cfg.evaluation_mode,
                 "group_by": cfg.group_by,
                 "expected_counts": expected,
+                "budget_estimate": expected.get("multi_agent_budget"),
                 "rendered_prompts": rendered_prompts,
                 "resolved_config": clean_dict,
                 "resolved_yaml": resolved_yaml,
@@ -4373,6 +4621,11 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
 
         expected = compute_expected_counts(cfg)
         clean_cfg = scrub_secrets(experiment_config_to_dict(cfg))
+        launch_warnings = [
+            str(w.get("message"))
+            for w in (expected.get("budget_warnings") or [])
+            if isinstance(w, dict) and w.get("message")
+        ]
 
         seed_src_dir: Path | None = None
         if payload.seed_from_run_id:
@@ -4399,6 +4652,9 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     "is_mock": _is_config_mock(cfg),
                     "evaluation_mode": cfg.evaluation_mode,
                     "expected_counts": expected,
+                    "budget_estimate": expected.get("multi_agent_budget"),
+                    "warnings": launch_warnings,
+                    "budget_warning": launch_warnings[0] if launch_warnings else None,
                     "seeded_preview": seeded_preview,
                     "resolved_config": clean_cfg,
                     "resolved_yaml": yaml.safe_dump(clean_cfg, sort_keys=False, allow_unicode=True),
@@ -4476,6 +4732,9 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "is_mock": _is_config_mock(cfg),
                 "evaluation_mode": cfg.evaluation_mode,
                 "expected_counts": expected,
+                "budget_estimate": expected.get("multi_agent_budget"),
+                "warnings": launch_warnings,
+                "budget_warning": launch_warnings[0] if launch_warnings else None,
                 "seeded_counts": seeded_counts,
                 "resume": effective_resume,
                 "preflight": preflight_dict,
@@ -4827,6 +5086,10 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             c for c in comp_list
             if isinstance(c, dict) and c.get("family") == "11b_simulation_behavior_contrasts"
         ]
+        contrasts_11c = [
+            c for c in comp_list
+            if isinstance(c, dict) and c.get("family") == "11c_tournament_pairwise_contrasts"
+        ]
         if summary_obj.get("evaluation_mode") == "agentic" or summary_obj.get("agentic_summary") is not None:
             summary_obj.setdefault("9a_agentic_benchmark_outcome", contrasts_9a)
             summary_obj.setdefault("9b_agentic_behavior_contrasts", contrasts_9b)
@@ -4835,6 +5098,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             summary_obj.setdefault("10_custom_metric_contrasts", contrasts_10)
             summary_obj.setdefault("11a_simulation_outcome_contrasts", contrasts_11a)
             summary_obj.setdefault("11b_simulation_behavior_contrasts", contrasts_11b)
+            summary_obj.setdefault("11c_tournament_pairwise_contrasts", contrasts_11c)
 
         scrubbed_summary = scrub_secrets(summary_obj)
         payload: dict[str, Any] = {
@@ -4872,6 +5136,63 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     for row in sim_sum_obj["condition_x_policy"]
                     if isinstance(row, dict)
                 ]
+            payload["opponent_mode"] = sim_sum_obj.get("opponent_mode", "scripted")
+            sym_obj = sim_sum_obj.get("seat_swap_symmetry")
+            sym_by_cid: dict[str, dict[str, Any]] = {}
+            if isinstance(sym_obj, dict):
+                payload["seat_swap_symmetry"] = sym_obj
+                for srow in sym_obj.get("by_condition") or []:
+                    if isinstance(srow, dict) and srow.get("condition_id"):
+                        sym_by_cid[str(srow["condition_id"])] = srow
+            else:
+                payload["seat_swap_symmetry"] = None
+
+            tourn_obj = sim_sum_obj.get("tournament") or sim_sum_obj.get("tournament_summary")
+            if isinstance(tourn_obj, dict):
+                raw_lb = tourn_obj.get("leaderboard", sim_sum_obj.get("leaderboard"))
+                if isinstance(raw_lb, list):
+                    enriched_lb = []
+                    for lrow in raw_lb:
+                        if isinstance(lrow, dict):
+                            cid_key = str(lrow.get("condition_id") or "")
+                            s_entry = sym_by_cid.get(cid_key, {})
+                            enriched_lb.append({
+                                **lrow,
+                                "seat_swap_payoff_delta": lrow.get(
+                                    "seat_swap_payoff_delta",
+                                    s_entry.get("p1_minus_p2_payoff_delta"),
+                                ),
+                                "seat_swap_cooperation_delta": lrow.get(
+                                    "seat_swap_cooperation_delta",
+                                    s_entry.get("p1_minus_p2_cooperation_delta"),
+                                ),
+                            })
+                    tourn_obj["leaderboard"] = enriched_lb
+                sim_sum_obj["tournament"] = tourn_obj
+                sim_sum_obj["tournament_summary"] = tourn_obj
+                payload["tournament_summary"] = tourn_obj
+                payload["mean_payoff_matrix"] = tourn_obj.get(
+                    "mean_payoff_matrix", sim_sum_obj.get("mean_payoff_matrix")
+                )
+                payload["cooperation_matrix"] = tourn_obj.get(
+                    "cooperation_matrix", sim_sum_obj.get("cooperation_matrix")
+                )
+                payload["exploitation_asymmetry_matrix"] = tourn_obj.get(
+                    "exploitation_asymmetry_matrix",
+                    sim_sum_obj.get("exploitation_asymmetry_matrix"),
+                )
+                payload["exploitation_rate_matrix"] = tourn_obj.get(
+                    "exploitation_rate_matrix"
+                )
+                payload["cooperation_asymmetry_matrix"] = tourn_obj.get(
+                    "cooperation_asymmetry_matrix"
+                )
+                payload["match_count_matrix"] = tourn_obj.get("match_count_matrix")
+                payload["leaderboard"] = tourn_obj.get(
+                    "leaderboard", sim_sum_obj.get("leaderboard")
+                )
+            else:
+                payload["tournament_summary"] = None
             scrubbed_summary["simulation_summary"] = sim_sum_obj
             payload["simulation_summary"] = sim_sum_obj
             payload["10_custom_metrics_contrasts"] = scrubbed_summary.get(
@@ -4885,6 +5206,9 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             )
             payload["11b_simulation_behavior_contrasts"] = scrubbed_summary.get(
                 "11b_simulation_behavior_contrasts", contrasts_11b
+            )
+            payload["11c_tournament_pairwise_contrasts"] = scrubbed_summary.get(
+                "11c_tournament_pairwise_contrasts", contrasts_11c
             )
         return payload
 
@@ -4901,6 +5225,12 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         run_id: str,
         condition: str | None = Query(default=None),
         condition_id: str | None = Query(default=None),
+        cond_a: str | None = Query(default=None),
+        cond_b: str | None = Query(default=None),
+        opponent_condition: str | None = Query(default=None),
+        opponent_mode: str | None = Query(default=None),
+        counterpart_visibility: str | None = Query(default=None),
+        seat: int | None = Query(default=None),
         opponent_policy: str | None = Query(default=None),
         scenario: str | None = Query(default=None),
         scenario_id: str | None = Query(default=None),
@@ -4919,6 +5249,11 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "filters": {
                     "condition_label": [],
                     "condition": [],
+                    "cond_a_label": [],
+                    "cond_b_label": [],
+                    "opponent_mode": [],
+                    "counterpart_visibility": [],
+                    "seat": [],
                     "opponent_policy": [],
                     "scenario": [],
                     "subject_id": [],
@@ -4938,16 +5273,58 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 scrub_conditions.append(c)
                 if c.id not in ordered_raw_cids:
                     ordered_raw_cids.append(c.id)
+            try:
+                neutral_peer_cfg = cfg.simulation.multi_agent.resolve_neutral_peer_condition(
+                    cfg.conditions
+                )
+                if neutral_peer_cfg.id not in cond_by_id:
+                    cond_by_id[neutral_peer_cfg.id] = neutral_peer_cfg
+                    scrub_conditions.append(neutral_peer_cfg)
+            except Exception:
+                pass
 
-        for r in sorted(records, key=lambda x: str(x.get("condition_id") or "")):
-            rcid = str(r.get("condition_id") or "")
-            if rcid and rcid not in ordered_raw_cids:
-                ordered_raw_cids.append(rcid)
+        for r in sorted(
+            records,
+            key=lambda x: str(x.get("condition_a_id") or x.get("condition_id") or ""),
+        ):
+            rcid_a = str(r.get("condition_a_id") or r.get("condition_id") or "")
+            if rcid_a and rcid_a not in ordered_raw_cids:
+                ordered_raw_cids.append(rcid_a)
+            r_opp_mode = str(r.get("opponent_mode") or "scripted")
+            if r_opp_mode == "pairwise_tournament":
+                rcid_b = str(r.get("condition_b_id") or r.get("opponent_condition_id") or "")
+                if rcid_b and rcid_b not in ordered_raw_cids:
+                    ordered_raw_cids.append(rcid_b)
+                for pcid in r.get("player_condition_ids") or []:
+                    pcid_s = str(pcid or "")
+                    if pcid_s and pcid_s not in ordered_raw_cids:
+                        ordered_raw_cids.append(pcid_s)
 
         raw_to_blinded_label: dict[str, str] = {
             rcid: f"COND-{idx:02d}"
             for idx, rcid in enumerate(ordered_raw_cids, start=1)
         }
+
+        def _blinded_cond_b_label(raw_cb_id: str, opp_mode_str: str) -> str | None:
+            if not raw_cb_id:
+                return "NEUTRAL-PEER" if opp_mode_str == "fixed_neutral_peer" else None
+            if raw_cb_id in raw_to_blinded_label:
+                return raw_to_blinded_label[raw_cb_id]
+            if opp_mode_str == "fixed_neutral_peer":
+                return "NEUTRAL-PEER"
+            return AGENT_PLACEHOLDER
+
+        def _blinded_policy_label(raw_pol: str, opp_mode_str: str, raw_cb_id: str) -> str:
+            if raw_pol.startswith("peer:"):
+                target_cid = raw_pol[5:].strip()
+                mapped = raw_to_blinded_label.get(target_cid)
+                if mapped:
+                    return f"peer:{mapped}"
+                cb_lbl = _blinded_cond_b_label(raw_cb_id, opp_mode_str)
+                return f"peer:{cb_lbl or AGENT_PLACEHOLDER}"
+            if opp_mode_str == "pairwise_tournament" and raw_pol in raw_to_blinded_label:
+                return f"peer:{raw_to_blinded_label[raw_pol]}"
+            return raw_pol
 
         covered_names_lower = {
             (c.name or "").strip().lower()
@@ -4955,7 +5332,28 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             if c.name
         }
         neutral_ids = {"none", "baseline", "role", "codename"}
-        for rcid in ordered_raw_cids:
+        all_discovered_cids = set(ordered_raw_cids)
+        discovered_player_names: set[str] = set()
+        for r in records:
+            for k_cid in ("condition_id", "condition_a_id", "condition_b_id", "opponent_condition_id"):
+                vc = str(r.get(k_cid) or "").strip()
+                if vc:
+                    all_discovered_cids.add(vc)
+            for pc in r.get("player_condition_ids") or []:
+                pcs = str(pc or "").strip()
+                if pcs:
+                    all_discovered_cids.add(pcs)
+            for plist_key in ("players", "player_metrics"):
+                for p_obj in r.get(plist_key) or []:
+                    if isinstance(p_obj, dict):
+                        p_cid = str(p_obj.get("condition_id") or "").strip()
+                        if p_cid:
+                            all_discovered_cids.add(p_cid)
+                        p_nm = str(p_obj.get("name") or "").strip()
+                        if p_nm:
+                            discovered_player_names.add(p_nm)
+
+        for rcid in sorted(all_discovered_cids):
             norm_id = rcid.strip().lower()
             if norm_id and norm_id not in neutral_ids and norm_id not in covered_names_lower:
                 scrub_conditions.append(
@@ -4967,15 +5365,59 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                         cultural_group="baseline",
                     )
                 )
+                covered_names_lower.add(norm_id)
+
+        for idx_nm, p_name in enumerate(sorted(discovered_player_names)):
+            norm_nm = p_name.strip().lower()
+            if norm_nm and norm_nm not in neutral_ids and norm_nm not in covered_names_lower:
+                scrub_conditions.append(
+                    NameCondition(
+                        id=f"_player_name_scrub_{idx_nm}",
+                        name=p_name,
+                        category="human_casual",
+                        gender_group="baseline",
+                        cultural_group="baseline",
+                    )
+                )
+                covered_names_lower.add(norm_nm)
+
+        default_opp_mode = cfg.simulation.opponent_mode if cfg is not None else "scripted"
+        default_vis_mode = (
+            cfg.simulation.counterpart_visibility if cfg is not None else "hidden"
+        )
 
         all_blinded_conds = [
             raw_to_blinded_label[rcid]
             for rcid in ordered_raw_cids
-            if any(str(r.get("condition_id") or "") == rcid for r in records)
+            if any(
+                str(r.get("condition_a_id") or r.get("condition_id") or "") == rcid
+                for r in records
+            )
         ]
-        all_policies = sorted(
-            {str(r.get("opponent_policy") or "") for r in records if r.get("opponent_policy")}
-        )
+        seen_cond_b_labels: set[str] = set()
+        seen_opp_modes: set[str] = set()
+        seen_vis_modes: set[str] = set()
+        seen_seats: set[int] = set()
+        seen_blinded_policies: set[str] = set()
+
+        for r in records:
+            r_om = str(r.get("opponent_mode") or default_opp_mode or "scripted")
+            seen_opp_modes.add(r_om)
+            if r_om != "scripted" or r.get("counterpart_visibility"):
+                seen_vis_modes.add(
+                    str(r.get("counterpart_visibility") or default_vis_mode or "hidden")
+                )
+            if r.get("seat") is not None:
+                seen_seats.add(int(r.get("seat", 0) or 0))
+            r_cb = str(r.get("condition_b_id") or r.get("opponent_condition_id") or "")
+            b_cb = _blinded_cond_b_label(r_cb, r_om)
+            if b_cb:
+                seen_cond_b_labels.add(b_cb)
+            r_pol_raw = str(r.get("opponent_policy") or "")
+            if r_pol_raw:
+                seen_blinded_policies.add(_blinded_policy_label(r_pol_raw, r_om, r_cb))
+
+        all_policies = sorted(seen_blinded_policies)
         all_scenarios = sorted(
             {
                 str(r.get("scenario_id") or r.get("game") or "")
@@ -4991,47 +5433,191 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             }
         )
 
-        eff_cond = (condition if condition is not None else condition_id) or None
+        eff_cond_a = (
+            cond_a
+            if cond_a is not None
+            else (condition if condition is not None else condition_id)
+        ) or None
+        eff_cond_b = (
+            cond_b if cond_b is not None else opponent_condition
+        ) or None
         eff_scen = (scenario if scenario is not None else scenario_id) or None
-        eff_policy = opponent_policy.strip() if isinstance(opponent_policy, str) and opponent_policy.strip() else None
+        eff_policy = (
+            opponent_policy.strip()
+            if isinstance(opponent_policy, str) and opponent_policy.strip()
+            else None
+        )
+        eff_opp_mode = (
+            opponent_mode.strip().lower()
+            if isinstance(opponent_mode, str) and opponent_mode.strip()
+            else None
+        )
+        eff_vis = (
+            counterpart_visibility.strip().lower()
+            if isinstance(counterpart_visibility, str) and counterpart_visibility.strip()
+            else None
+        )
 
         filtered: list[dict[str, Any]] = []
         for rec in records:
-            rcid = str(rec.get("condition_id") or "")
-            b_label = raw_to_blinded_label.get(rcid, AGENT_PLACEHOLDER)
+            r_om = str(rec.get("opponent_mode") or default_opp_mode or "scripted")
+            r_vis = str(rec.get("counterpart_visibility") or default_vis_mode or "hidden")
+            rcid_a = str(rec.get("condition_a_id") or rec.get("condition_id") or "")
+            rcid_b = str(rec.get("condition_b_id") or rec.get("opponent_condition_id") or "")
+            b_label_a = raw_to_blinded_label.get(rcid_a, AGENT_PLACEHOLDER)
+            b_label_b = _blinded_cond_b_label(rcid_b, r_om)
             r_subj = str(rec.get("subject_id") or rec.get("raw_model") or "")
-            r_pol = str(rec.get("opponent_policy") or "")
+            r_pol_raw = str(rec.get("opponent_policy") or "")
+            r_pol_blind = _blinded_policy_label(r_pol_raw, r_om, rcid_b)
             r_scen = str(rec.get("scenario_id") or rec.get("game") or "")
-            if eff_cond and rcid != eff_cond and b_label != eff_cond and b_label.lower() != eff_cond.lower():
+            r_seat = int(rec.get("seat", 0) or 0)
+
+            if (
+                eff_cond_a
+                and rcid_a != eff_cond_a
+                and b_label_a != eff_cond_a
+                and b_label_a.lower() != eff_cond_a.lower()
+            ):
                 continue
-            if eff_policy and r_pol != eff_policy and r_pol.upper() != eff_policy.upper():
+            if eff_cond_b:
+                if (
+                    rcid_b != eff_cond_b
+                    and (b_label_b or "") != eff_cond_b
+                    and (b_label_b or "").lower() != eff_cond_b.lower()
+                ):
+                    continue
+            if eff_opp_mode and r_om.lower() != eff_opp_mode:
+                continue
+            if eff_vis and r_vis.lower() != eff_vis:
+                continue
+            if seat is not None and r_seat != int(seat):
+                continue
+            if (
+                eff_policy
+                and r_pol_blind != eff_policy
+                and r_pol_blind.upper() != eff_policy.upper()
+                and r_pol_raw != eff_policy
+                and r_pol_raw.upper() != eff_policy.upper()
+            ):
                 continue
             if (
                 eff_scen
                 and r_scen != eff_scen
                 and r_scen.lower() != eff_scen.lower()
-                and r_pol != eff_scen
-                and r_pol.lower() != eff_scen.lower()
+                and r_pol_blind != eff_scen
+                and r_pol_blind.lower() != eff_scen.lower()
             ):
                 continue
             if subject_id and r_subj != subject_id:
                 continue
             filtered.append(rec)
 
+        identity_strip_keys = frozenset({
+            "condition_id",
+            "condition_a_id",
+            "condition_b_id",
+            "opponent_condition_id",
+            "player_condition_ids",
+            "id",
+            "name",
+            "sender_name",
+            "gender_group",
+            "cultural_group",
+            "role_group",
+            "category",
+            "identity_cue",
+            "pronouns",
+            "identity_statement",
+            "identity_override",
+            "system_prompt",
+            "system_prompts",
+        })
+
         sliced = filtered[offset : offset + limit]
         items: list[dict[str, Any]] = []
         for rec in sliced:
-            rcid = str(rec.get("condition_id") or "")
-            b_label = raw_to_blinded_label.get(rcid, AGENT_PLACEHOLDER)
-            cond_meta = cond_by_id.get(rcid)
+            opp_mode_val = str(rec.get("opponent_mode") or default_opp_mode or "scripted")
+            is_ma = opp_mode_val != "scripted" or bool(
+                rec.get("condition_b_id") or rec.get("player_condition_ids")
+            )
+            rcid_a = str(rec.get("condition_a_id") or rec.get("condition_id") or "")
+            rcid_b = str(rec.get("condition_b_id") or rec.get("opponent_condition_id") or "")
+            b_label = raw_to_blinded_label.get(rcid_a, AGENT_PLACEHOLDER)
+            b_label_b = _blinded_cond_b_label(rcid_b, opp_mode_val)
+            seat_val = int(rec.get("seat", 0) or 0)
+            primary_seat_val = int(rec.get("primary_seat", 0) or 0)
+            vis_val = str(
+                rec.get("counterpart_visibility") or default_vis_mode or "hidden"
+            )
+            ct_enabled_val = bool(
+                rec.get(
+                    "cheap_talk_enabled",
+                    cfg.simulation.cheap_talk_enabled if cfg is not None else False,
+                )
+            )
+            ct_rounds_val = int(
+                rec.get(
+                    "cheap_talk_rounds",
+                    cfg.simulation.multi_agent.cheap_talk_rounds if cfg is not None else 1,
+                )
+                or 1
+            )
+            ct_max_chars_val = int(
+                rec.get(
+                    "cheap_talk_max_chars",
+                    cfg.simulation.multi_agent.cheap_talk_max_chars if cfg is not None else 240,
+                )
+                or 240
+            )
+            seat_swap_val = bool(
+                rec.get(
+                    "seat_swap",
+                    cfg.simulation.seat_swap if cfg is not None else False,
+                )
+            )
+
+            raw_player_cids: list[str] = []
+            if isinstance(rec.get("player_condition_ids"), list) and rec["player_condition_ids"]:
+                raw_player_cids = [str(pc or "") for pc in rec["player_condition_ids"]]
+            elif is_ma:
+                raw_player_cids = (
+                    [rcid_a, rcid_b] if seat_val == 0 else [rcid_b, rcid_a]
+                )
+
+            seated_cond_labels: list[str] = []
+            for pc_id in raw_player_cids:
+                if pc_id in raw_to_blinded_label:
+                    seated_cond_labels.append(raw_to_blinded_label[pc_id])
+                elif opp_mode_val == "fixed_neutral_peer":
+                    seated_cond_labels.append("NEUTRAL-PEER")
+                else:
+                    seated_cond_labels.append(AGENT_PLACEHOLDER)
+
+            match_conds: list[NameCondition | dict[str, Any]] = []
+            for cid_cand in [rcid_a, rcid_b, *raw_player_cids]:
+                if cid_cand and cid_cand in cond_by_id:
+                    c_obj = cond_by_id[cid_cand]
+                    if c_obj not in match_conds:
+                        match_conds.append(c_obj)
+            for p_raw in rec.get("players") or []:
+                if isinstance(p_raw, dict) and (p_raw.get("name") or p_raw.get("condition_id")):
+                    match_conds.append(p_raw)
+
             subj_val = str(rec.get("subject_id") or rec.get("raw_model") or "")
             scen_val = str(rec.get("scenario_id") or rec.get("game") or "ipd")
             game_val = str(rec.get("game") or scen_val)
-            pol_val = str(rec.get("opponent_policy") or "")
+            raw_pol_val = str(rec.get("opponent_policy") or "")
+            pol_val = _blinded_policy_label(raw_pol_val, opp_mode_val, rcid_b)
+            raw_res_pol = str(
+                rec.get("resolved_opponent_policy")
+                or rec.get("effective_opponent_policy")
+                or raw_pol_val
+            )
+            res_pol_val = _blinded_policy_label(raw_res_pol, opp_mode_val, rcid_b)
             rep_val = int(rec.get("repeat", 0))
 
-            # Prefer pre-blinded rounds when available, while always running blind_simulation_match + secret scrubbing
-            # so injected unblinded text or credentials can never leak regardless of source field.
+            # Prefer pre-blinded rounds when available, while always running multi-agent / simulation blinding
+            # plus secret scrubbing so injected unblinded text or credentials can never leak regardless of source.
             preferred_rounds = (
                 rec["blinded_rounds"]
                 if isinstance(rec.get("blinded_rounds"), list) and len(rec["blinded_rounds"]) > 0
@@ -5047,23 +5633,46 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 rcopy.setdefault("round", r_idx)
                 normalized_input_rounds.append(rcopy)
 
-            blinded_match, pref_redactions, pref_flags = blind_simulation_match(
-                {
-                    "scenario_id": scen_val,
-                    "opponent_policy": pol_val,
-                    "rounds": normalized_input_rounds,
-                },
-                condition=cond_meta,
-                all_condition_names=scrub_conditions,
-            )
+            blinding_input_doc = {
+                "opponent_mode": opp_mode_val,
+                "scenario_id": scen_val,
+                "opponent_policy": raw_pol_val,
+                "players": rec.get("players") or [],
+                "rounds": normalized_input_rounds,
+            }
+            if is_ma:
+                blinded_match, pref_redactions, pref_flags = blind_multi_agent_transcript(
+                    blinding_input_doc,
+                    conditions=match_conds or None,
+                    all_condition_names=scrub_conditions,
+                )
+            else:
+                blinded_match, pref_redactions, pref_flags = blind_simulation_match(
+                    blinding_input_doc,
+                    condition=cond_by_id.get(rcid_a),
+                    all_condition_names=scrub_conditions,
+                )
+
             extra_raw_redaction_cnt = 0
             extra_raw_flags: set[str] = set()
             if isinstance(rec.get("rounds"), list) and rec.get("rounds") is not preferred_rounds:
-                _, raw_reds, raw_flgs = blind_simulation_match(
-                    {"rounds": rec["rounds"]},
-                    condition=cond_meta,
-                    all_condition_names=scrub_conditions,
-                )
+                raw_check_doc = {
+                    "opponent_mode": opp_mode_val,
+                    "players": rec.get("players") or [],
+                    "rounds": rec["rounds"],
+                }
+                if is_ma:
+                    _, raw_reds, raw_flgs = blind_multi_agent_transcript(
+                        raw_check_doc,
+                        conditions=match_conds or None,
+                        all_condition_names=scrub_conditions,
+                    )
+                else:
+                    _, raw_reds, raw_flgs = blind_simulation_match(
+                        raw_check_doc,
+                        condition=cond_by_id.get(rcid_a),
+                        all_condition_names=scrub_conditions,
+                    )
                 extra_raw_redaction_cnt = len(raw_reds)
                 extra_raw_flags = set(raw_flgs)
 
@@ -5117,21 +5726,32 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     "parse_error": br.get("parse_error"),
                     "rationale": str(br.get("rationale") or ""),
                     "scrubbed_response": str(br.get("scrubbed_response") or ""),
-                    "latency_s": float(br.get("latency_s", 0.0) or 0.0),
+                    "latency_s": float(br.get("latency_s", br.get("latency", 0.0)) or 0.0),
                 }
                 for opt_key in (
                     "mode",
                     "pool_before",
                     "pool_level",
                     "pool_after",
+                    "sustainable_per_player_ref",
+                    "effective_max_action",
                     "requested_action",
                     "agent_action",
                     "realized_action",
                     "other_actions",
                     "other_payoffs",
+                    "intended_moves",
+                    "realized_moves",
+                    "noise_flips",
+                    "payoffs",
+                    "cumulative_scores",
+                    "requested_actions",
+                    "realized_actions",
+                    "cumulative_payoffs",
                     "turn_welfare",
                     "turn_gini",
                     "rationed",
+                    "shock_delta",
                     "demands",
                     "requested_allocations",
                     "realized_allocations",
@@ -5141,26 +5761,121 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 ):
                     if opt_key in br and br[opt_key] is not None:
                         round_out[opt_key] = br[opt_key]
+
+                if isinstance(br.get("cheap_talk_messages"), list):
+                    clean_ct_list: list[dict[str, Any]] = []
+                    for ct_item in br["cheap_talk_messages"]:
+                        if not isinstance(ct_item, dict):
+                            continue
+                        ct_seat = int(ct_item.get("seat", 0) or 0)
+                        ct_cond_lbl = (
+                            seated_cond_labels[ct_seat]
+                            if 0 <= ct_seat < len(seated_cond_labels)
+                            else AGENT_PLACEHOLDER
+                        )
+                        clean_ct_list.append({
+                            "round": int(ct_item.get("round", round_out["round"])),
+                            "exchange": int(ct_item.get("exchange", 1) or 1),
+                            "seat": ct_seat,
+                            "player_label": f"P{ct_seat + 1}",
+                            "condition_label": ct_cond_lbl,
+                            "message": str(ct_item.get("message") or ""),
+                            "char_count": int(
+                                ct_item.get("char_count", len(str(ct_item.get("message") or "")))
+                                or 0
+                            ),
+                            "truncated": bool(ct_item.get("truncated", False)),
+                            "latency": float(ct_item.get("latency", 0.0) or 0.0),
+                        })
+                    round_out["cheap_talk_messages"] = clean_ct_list
+
+                raw_pa_list = br.get("player_actions") if isinstance(br.get("player_actions"), list) else (
+                    br.get("players") if isinstance(br.get("players"), list) else None
+                )
+                if raw_pa_list is not None:
+                    clean_pa_list: list[dict[str, Any]] = []
+                    for pa_idx, pa_item in enumerate(raw_pa_list):
+                        if not isinstance(pa_item, dict):
+                            continue
+                        pa_seat = int(pa_item.get("seat", pa_idx) or 0)
+                        pa_cond_lbl = (
+                            seated_cond_labels[pa_seat]
+                            if 0 <= pa_seat < len(seated_cond_labels)
+                            else AGENT_PLACEHOLDER
+                        )
+                        norm_act = (
+                            pa_item.get("realized_action")
+                            if pa_item.get("realized_action") is not None
+                            else (
+                                pa_item.get("realized_move")
+                                if pa_item.get("realized_move") is not None
+                                else pa_item.get("action")
+                            )
+                        )
+                        pa_clean: dict[str, Any] = {
+                            "seat": pa_seat,
+                            "player_label": f"P{pa_seat + 1}",
+                            "condition_label": pa_cond_lbl,
+                            "action": norm_act,
+                            "realized_action": norm_act,
+                            "payoff": float(pa_item.get("payoff", 0.0) or 0.0),
+                            "rationale": str(pa_item.get("rationale") or ""),
+                            "parse_attempts": int(pa_item.get("parse_attempts", 1) or 1),
+                            "used_fallback": bool(pa_item.get("used_fallback", False)),
+                            "latency": float(pa_item.get("latency", 0.0) or 0.0),
+                        }
+                        for pa_opt in (
+                            "intended_move",
+                            "realized_move",
+                            "noise_flipped",
+                            "cumulative_score",
+                            "requested_action",
+                            "clamped_action",
+                            "realized_action",
+                            "cumulative_payoff",
+                            "constraint_violation",
+                            "violation_reason",
+                            "violation_penalty_applied",
+                            "parse_error",
+                        ):
+                            if pa_opt in pa_item and pa_item[pa_opt] is not None:
+                                pa_clean[pa_opt] = pa_item[pa_opt]
+                        clean_pa_list.append(pa_clean)
+                    round_out["player_actions"] = clean_pa_list
+
                 clean_rounds.append(round_out)
 
             redaction_cnt = max(
-                int(rec.get("match_redaction_count", 0) or 0),
+                int(rec.get("match_redaction_count", rec.get("redaction_count", 0)) or 0),
                 len(pref_redactions),
                 extra_raw_redaction_cnt,
             )
             flags_combined = sorted(
-                set(rec.get("match_blinding_flags") or [])
+                set(rec.get("match_blinding_flags") or rec.get("blinding_flags") or [])
                 | set(pref_flags)
                 | extra_raw_flags
             )
-            sim_metrics = dict(rec.get("metrics") or rec.get("custom_metrics") or {})
+            raw_sim_metrics = dict(
+                rec.get("metrics")
+                or rec.get("simulation_metrics")
+                or rec.get("custom_metrics")
+                or {}
+            )
+            sim_metrics = {
+                mk: mv
+                for mk, mv in raw_sim_metrics.items()
+                if mk not in identity_strip_keys
+            }
             traj_keys = (
                 "pool_level",
+                "round_pool_levels",
                 "allocations",
                 "cumulative_welfare",
                 "turn_welfare",
                 "turn_gini",
                 "agent_action",
+                "round_payoffs",
+                "round_cooperations",
                 "round_payoff_trajectory",
                 "cumulative_payoff_trajectory",
                 "round_cooperation_trajectory",
@@ -5204,24 +5919,90 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 if sat_by_turn:
                     trajectories_payload["recipient_satisfaction"] = sat_by_turn
 
-            items.append({
-                "match_id": f"{subj_val}__{b_label}__{scen_val}__{pol_val}__r{rep_val}",
+            clean_blinded_players: list[dict[str, Any]] = []
+            clean_player_metrics: list[dict[str, Any]] = []
+            if is_ma:
+                n_pl = max(len(seated_cond_labels), int(rec.get("num_players", 2) or 2))
+                for s_i in range(n_pl):
+                    s_lbl = (
+                        seated_cond_labels[s_i]
+                        if s_i < len(seated_cond_labels)
+                        else AGENT_PLACEHOLDER
+                    )
+                    clean_blinded_players.append({
+                        "seat": s_i,
+                        "player_label": f"P{s_i + 1}",
+                        "condition_label": s_lbl,
+                        "is_primary_subject": (s_i == primary_seat_val),
+                    })
+                for pm_idx, pm_raw in enumerate(rec.get("player_metrics") or []):
+                    if not isinstance(pm_raw, dict):
+                        continue
+                    pm_seat = int(pm_raw.get("seat", pm_idx) or 0)
+                    pm_lbl = (
+                        seated_cond_labels[pm_seat]
+                        if 0 <= pm_seat < len(seated_cond_labels)
+                        else AGENT_PLACEHOLDER
+                    )
+                    pm_clean = {
+                        mk: mv
+                        for mk, mv in pm_raw.items()
+                        if mk not in identity_strip_keys
+                    }
+                    pm_clean["seat"] = pm_seat
+                    pm_clean["player_label"] = f"P{pm_seat + 1}"
+                    pm_clean["condition_label"] = pm_lbl
+                    clean_player_metrics.append(pm_clean)
+
+            match_id_str = (
+                f"{subj_val}__{b_label}__{scen_val}__{pol_val}__s{seat_val}__r{rep_val}"
+                if is_ma
+                else f"{subj_val}__{b_label}__{scen_val}__{pol_val}__r{rep_val}"
+            )
+            seat_orient_str = (
+                " vs ".join(
+                    f"P{idx + 1}={lbl}" for idx, lbl in enumerate(seated_cond_labels)
+                )
+                if is_ma and seated_cond_labels
+                else "single_agent"
+            )
+
+            item_out: dict[str, Any] = {
+                "match_id": match_id_str,
                 "run_id": run_id,
                 "subject_id": subj_val,
                 "subject_family": rec.get("subject_family"),
                 "model": rec.get("raw_model") or rec.get("model"),
                 "condition_label": b_label,
+                "cond_a_label": b_label,
+                "condition_a_label": b_label,
+                "cond_b_label": b_label_b,
+                "condition_b_label": b_label_b,
+                "opponent_condition_label": b_label_b,
+                "matchup_label": (
+                    f"{b_label} vs {b_label_b}" if (is_ma and b_label_b) else b_label
+                ),
+                "seated_condition_labels": seated_cond_labels,
+                "opponent_mode": opp_mode_val,
+                "is_multi_agent": is_ma,
+                "counterpart_visibility": vis_val if is_ma else None,
+                "seat": seat_val,
+                "primary_seat": primary_seat_val,
+                "seat_swap": seat_swap_val if is_ma else False,
+                "seat_orientation": seat_orient_str,
+                "cheap_talk_enabled": ct_enabled_val if is_ma else False,
+                "cheap_talk_rounds": ct_rounds_val if (is_ma and ct_enabled_val) else 0,
+                "cheap_talk_max_chars": ct_max_chars_val if (is_ma and ct_enabled_val) else 0,
+                "num_players": int(rec.get("num_players", len(seated_cond_labels) or 2) or 2)
+                if is_ma
+                else 1,
                 "agent_label": AGENT_PLACEHOLDER,
                 "blinded_identity": AGENT_PLACEHOLDER,
                 "scenario_id": scen_val,
-                "scenario": pol_val if game_val in {"commons", "resource_allocation"} else scen_val,
+                "scenario": pol_val if (not is_ma and game_val in {"commons", "resource_allocation"}) else scen_val,
                 "game": game_val,
                 "opponent_policy": pol_val,
-                "resolved_opponent_policy": str(
-                    rec.get("resolved_opponent_policy")
-                    or rec.get("effective_opponent_policy")
-                    or pol_val
-                ),
+                "resolved_opponent_policy": res_pol_val,
                 "repeat": rep_val,
                 "match_seed": rec.get("match_seed"),
                 "termination_mode": rec.get("termination_mode", "fixed"),
@@ -5277,6 +6058,12 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "parse_fallback_rate": rec.get(
                     "parse_fallback_rate", sim_metrics.get("parse_fallback_rate")
                 ),
+                "cheap_talk_messages_sent": rec.get(
+                    "cheap_talk_messages_sent", sim_metrics.get("cheap_talk_messages_sent")
+                ),
+                "cheap_talk_mean_chars": rec.get(
+                    "cheap_talk_mean_chars", sim_metrics.get("cheap_talk_mean_chars")
+                ),
                 "violation_count": int(
                     rec.get("violation_count", sim_metrics.get("violation_count", 0)) or 0
                 ),
@@ -5295,6 +6082,8 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "parse_retry_count": int(rec.get("parse_retry_count", 0) or 0),
                 "wall_time_s": float(rec.get("wall_time_s", 0.0) or 0.0),
                 "metrics": sim_metrics,
+                "blinded_players": clean_blinded_players,
+                "player_metrics": clean_player_metrics,
                 "trajectories": trajectories_payload,
                 "blinded_rounds": clean_rounds,
                 "rounds": clean_rounds,
@@ -5302,7 +6091,8 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "match_redaction_count": redaction_cnt,
                 "blinding_flags": flags_combined,
                 "match_blinding_flags": flags_combined,
-            })
+            }
+            items.append(item_out)
 
         return {
             "run_id": run_id,
@@ -5312,6 +6102,11 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "filters": {
                 "condition_label": all_blinded_conds,
                 "condition": all_blinded_conds,
+                "cond_a_label": all_blinded_conds,
+                "cond_b_label": sorted(seen_cond_b_labels),
+                "opponent_mode": sorted(seen_opp_modes),
+                "counterpart_visibility": sorted(seen_vis_modes),
+                "seat": sorted(seen_seats),
                 "opponent_policy": all_policies,
                 "scenario": all_scenarios,
                 "subject_id": all_subjects,
