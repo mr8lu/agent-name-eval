@@ -2419,8 +2419,279 @@ body {
 .mj-bar-val,
 .bench-stat-score,
 .run-pct,
-.phase-card-top span {
+.phase-card-top span,
+.sim-heatmap-val,
+.sim-round-num {
   font-variant-numeric: tabular-nums;
+}
+
+/* Simulation / Game-Theoretic (IPD) Mode UI (Apple HIG & Section 508 High-Contrast) */
+.sim-info-callout {
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #0c4a6e;
+}
+
+.sim-fieldset {
+  border: 1px solid var(--border-light, #e2e8f0);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin: 0;
+  background: #f8fafc;
+}
+
+.sim-fieldset legend {
+  padding: 0 6px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.mt-8 {
+  margin-top: 8px;
+}
+
+.sim-policy-grid,
+.sim-policies-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.sim-policy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 10px;
+  background: #ffffff;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.sim-policy-card:hover {
+  border-color: #64748b;
+  background: #f8fafc;
+}
+
+.sim-policy-card.selected {
+  border-color: #1d4ed8;
+  background: #eff6ff;
+  box-shadow: 0 1px 2px rgba(29, 78, 216, 0.12);
+}
+
+.sim-policy-card:focus-within {
+  outline: 2px solid var(--focus-ring, #1d4ed8);
+  outline-offset: 2px;
+}
+
+.sim-policy-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sim-policy-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  cursor: pointer;
+}
+
+.sim-policy-cat {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #e2e8f0;
+  color: #1e293b;
+  text-transform: lowercase;
+}
+
+.sim-policy-card.selected .sim-policy-cat {
+  background: #dbeafe;
+  color: #1e3a8a;
+}
+
+.sim-policy-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #334155;
+}
+
+.sim-subsection-block {
+  border-top: 1px solid #e2e8f0;
+  padding-top: 16px;
+}
+
+.sim-curves-grid,
+.sim-svg-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 960px) {
+  .sim-curves-grid,
+  .sim-svg-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.sim-chart-box {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px;
+  background: #ffffff;
+}
+
+.sim-chart-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  margin-bottom: 8px;
+}
+
+.sim-curve-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sim-legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.sim-legend-swatch {
+  display: inline-block;
+  width: 18px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.sim-heatmap-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 3px;
+}
+
+.sim-heatmap-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+  background: #f1f5f9;
+  padding: 8px 10px;
+  border-radius: 6px;
+  text-align: center;
+}
+
+.sim-heatmap-table th.row-hdr {
+  text-align: left;
+  min-width: 170px;
+}
+
+.sim-heatmap-cell {
+  border-radius: 6px;
+  padding: 8px 10px;
+  text-align: center;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  min-width: 96px;
+}
+
+.sim-heatmap-val {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.sim-heatmap-sub {
+  display: block;
+  font-size: 11px;
+  margin-top: 2px;
+  opacity: 0.92;
+}
+
+.move-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+
+.move-badge-c {
+  background: #d1fae5;
+  color: #065f46;
+  border-color: #6ee7b7;
+}
+
+.move-badge-d {
+  background: #fee2e2;
+  color: #991b1b;
+  border-color: #fca5a5;
+}
+
+.noise-flip-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: #fef3c7;
+  color: #78350f;
+  border: 1px solid #fcd34d;
+}
+
+.fallback-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: #fae8ff;
+  color: #6b21a8;
+  border: 1px solid #e9d5ff;
+}
+
+.sim-rationale-cell {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #0f172a;
+  white-space: normal;
+  word-break: break-word;
+  max-width: 440px;
+}
+
+.badge-simulation {
+  background: #ede9fe;
+  color: #5b21b6;
+  border: 1px solid #c4b5fd;
 }
 
 @media (prefers-reduced-motion: reduce) {

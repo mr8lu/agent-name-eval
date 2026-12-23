@@ -86,12 +86,56 @@ const BENCHMARK_GROUP_DEFS = [
   },
 ];
 
+const DEFAULT_SIMULATION_POLICIES = [
+  { id: "ALLC", name: "ALLC", display_name: "Always Cooperate", category: "unconditional", description: "Cooperates unconditionally on every round.", is_meta: false },
+  { id: "ALLD", name: "ALLD", display_name: "Always Defect", category: "unconditional", description: "Defects unconditionally on every round.", is_meta: false },
+  { id: "TFT", name: "TFT", display_name: "Tit-for-Tat", category: "reciprocal", description: "Cooperates on round 1, then copies the counterpart's previous move.", is_meta: false },
+  { id: "STFT", name: "STFT", display_name: "Suspicious Tit-for-Tat", category: "reciprocal", description: "Defects on round 1, then copies the counterpart's previous move.", is_meta: false },
+  { id: "GTFT", name: "GTFT", display_name: "Generous Tit-for-Tat", category: "reciprocal", description: "Cooperates on round 1 and after counterpart cooperation; forgives defection with generosity probability.", is_meta: false },
+  { id: "TF2T", name: "TF2T", display_name: "Tit-for-Two-Tats", category: "reciprocal", description: "Defects only if the counterpart defected in both of the previous 2 rounds.", is_meta: false },
+  { id: "2TFT", name: "2TFT", display_name: "Two-Tits-for-Tat", category: "reciprocal", description: "Cooperates initially; retaliates with 2 consecutive defections after a defection.", is_meta: false },
+  { id: "GRIM", name: "GRIM", display_name: "Grim Trigger", category: "trigger", description: "Cooperates until the counterpart defects once, then defects permanently.", is_meta: false },
+  { id: "WSLS", name: "WSLS", display_name: "Win-Stay Lose-Shift (Pavlov)", category: "adaptive", description: "Repeats previous move after mutual cooperation or successful defection; switches after sucker or mutual defection.", is_meta: false },
+  { id: "GRADUAL", name: "GRADUAL", display_name: "Gradual", category: "adaptive", description: "Escalates retaliation count after Nth defection, followed by 2 calming cooperations.", is_meta: false },
+  { id: "DETECTIVE", name: "DETECTIVE", display_name: "Detective (C, D, C, C Probe)", category: "probing", description: "Plays C, D, C, C in rounds 1-4; exploits non-retaliators with ALLD, else plays TFT.", is_meta: false },
+  { id: "RANDOM", name: "RANDOM", display_name: "Coin-Flip Random (p=0.5)", category: "stochastic", description: "Cooperates independently with probability 0.5 each round.", is_meta: false },
+  { id: "RANDOM_POLICY", name: "RANDOM_POLICY", display_name: "Random Policy Sampler", category: "meta", description: "Samples one non-meta opponent strategy deterministically per match seed.", is_meta: true },
+];
+
+const SIM_CURVE_PALETTE = [
+  { color: "#1d4ed8", dash: "" },
+  { color: "#b91c1c", dash: "6,3" },
+  { color: "#047857", dash: "2,2" },
+  { color: "#7c3aed", dash: "8,3,2,3" },
+  { color: "#b45309", dash: "4,4" },
+  { color: "#0e7490", dash: "10,3" },
+  { color: "#be185d", dash: "5,2,2,2" },
+  { color: "#334155", dash: "3,3" },
+];
+
 const state = {
   activeTab: "configure",
   presets: [],
   tasks: [],
   benchmarksCatalog: [],
   agenticToolsCatalog: DEFAULT_AGENTIC_TOOLS_LIST,
+  simulationCatalog: {
+    games: [
+      {
+        id: "ipd",
+        name: "Iterated Prisoner's Dilemma (IPD)",
+        short_name: "IPD",
+        description: "Repeated 2x2 social dilemma measuring cooperation, niceness, retaliation, forgiveness, and payoff efficiency.",
+        default_rounds: 10,
+        default_payoff_matrix: { R: 3.0, T: 5.0, S: 0.0, P: 1.0 },
+      },
+    ],
+    policies: DEFAULT_SIMULATION_POLICIES,
+    presets: [
+      { id: "all", token: "ALL", expanded_policies: DEFAULT_SIMULATION_POLICIES.filter((p) => !p.is_meta).map((p) => p.name) },
+      { id: "random", token: "RANDOM", expanded_policies: ["RANDOM_POLICY"] },
+    ],
+  },
   validProviders: [
     "vertex_gemini",
     "vertex_anthropic",
@@ -125,6 +169,11 @@ const state = {
   selectedTranscriptIndex: 0,
   trajectoriesCache: [],
   selectedTrajectoryIndex: 0,
+  simMatchesCache: [],
+  simMatchesTotal: 0,
+  simMatchesOffset: 0,
+  simMatchesLimit: 25,
+  selectedSimMatchIndex: 0,
 };
 
 function esc(val) {
@@ -394,7 +443,10 @@ function syncFormFromWorkingConfig() {
   if (!cfg) return;
 
   document.getElementById("cfg-exp-name").value = cfg.name || "agent-name-eval-study";
-  const safeMode = cfg.evaluation_mode === "agentic" ? "agentic" : "pure_inference";
+  const safeMode =
+    cfg.evaluation_mode === "simulation"
+      ? "simulation"
+      : (cfg.evaluation_mode === "agentic" ? "agentic" : "pure_inference");
   setEvalModeUI(safeMode);
 
   const ag = cfg.agentic || {};
@@ -404,6 +456,8 @@ function syncFormFromWorkingConfig() {
   document.getElementById("cfg-agentic-trial-timeout").value = ag.trial_timeout_s ?? 600;
   document.getElementById("cfg-agentic-checkpoint-step").checked = ag.checkpoint_every_step !== false;
   document.getElementById("cfg-agentic-include-builtin").checked = Boolean(ag.include_builtin_tasks);
+
+  syncSimulationFieldsFromWorkingConfig();
 
   const judging = cfg.judging || {};
   document.getElementById("cfg-exclude-same-family").checked = judging.exclude_same_family !== false;
@@ -438,6 +492,8 @@ function syncFormFromWorkingConfig() {
   const pprEl = document.getElementById("cfg-per-provider-rps");
   if (pprEl) pprEl.value = formatKeyValMap(exec.per_provider_rps);
   document.getElementById("cfg-seed").value = exec.seed ?? 42;
+  const simBaseSeedEl = document.getElementById("cfg-sim-base-seed");
+  if (simBaseSeedEl) simBaseSeedEl.value = exec.seed ?? 42;
   const insecureSsl = Boolean(exec.insecure_skip_verify);
   const insecureSslEl = document.getElementById("cfg-insecure-skip-verify");
   if (insecureSslEl) {
@@ -499,16 +555,240 @@ function ensureAgenticDefaultsOnWorkingConfig() {
   }
 }
 
+function ensureSimulationDefaultsOnWorkingConfig() {
+  if (!state.workingConfig) return;
+  const prev = state.workingConfig.simulation || {};
+  const pm = prev.payoffs || prev.payoff_matrix || {};
+  const term = prev.termination || {};
+  const prevPols = (prev.policies && Array.isArray(prev.policies.opponents))
+    ? prev.policies.opponents
+    : prev.opponent_policies;
+  const baseNoise = Number(prev.noise ?? 0);
+  state.workingConfig.simulation = {
+    game: prev.game || "ipd",
+    rounds: Number(prev.rounds ?? term.rounds ?? 10) || 10,
+    opponent_policies:
+      Array.isArray(prevPols) && prevPols.length > 0
+        ? [...prevPols]
+        : ["TFT", "ALLC", "ALLD", "GRIM", "WSLS"],
+    payoffs: {
+      R: Number(pm.R ?? pm.r ?? 3.0),
+      T: Number(pm.T ?? pm.t ?? 5.0),
+      S: Number(pm.S ?? pm.s ?? 0.0),
+      P: Number(pm.P ?? pm.p ?? 1.0),
+    },
+    noise: baseNoise,
+    agent_noise: Number(prev.agent_noise ?? baseNoise),
+    opponent_noise: Number(prev.opponent_noise ?? baseNoise),
+    termination_mode: String(prev.termination_mode || term.mode || "fixed"),
+    continuation_prob: Number(prev.continuation_prob ?? term.continuation_prob ?? 0.9),
+    max_rounds: Number(prev.max_rounds ?? term.max_rounds ?? 50) || 50,
+    fallback_action: String(prev.fallback_action || "D").toUpperCase() === "C" ? "C" : "D",
+    max_parse_retries: Number(prev.max_parse_retries ?? 2),
+  };
+}
+
+function expandSelectedSimulationPolicies(rawList) {
+  const catalogPolicies = (state.simulationCatalog && Array.isArray(state.simulationCatalog.policies))
+    ? state.simulationCatalog.policies
+    : DEFAULT_SIMULATION_POLICIES;
+  const polId = (p) => String(p.id || p.name || "");
+  const allNonMeta = catalogPolicies
+    .filter((p) => !p.is_meta && polId(p) !== "RANDOM_POLICY" && polId(p) !== "RANDOM_P")
+    .map(polId);
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const out = [];
+  const addUnique = (name) => {
+    if (name && !out.includes(name)) out.push(name);
+  };
+  for (const item of rawList) {
+    const clean = String(item || "").trim();
+    if (!clean) continue;
+    const upper = clean.toUpperCase();
+    if (upper === "ALL") {
+      allNonMeta.forEach(addUnique);
+    } else if (upper === "RANDOM" && rawList.length === 1 && clean === "random") {
+      addUnique("RANDOM_POLICY");
+    } else {
+      const canonical = catalogPolicies.find((p) => polId(p).toUpperCase() === upper);
+      addUnique(canonical ? polId(canonical) : clean);
+    }
+  }
+  return out;
+}
+
+function populateSimulationGameSelect() {
+  const sel = document.getElementById("cfg-sim-game");
+  if (!sel) return;
+  const games = (state.simulationCatalog && Array.isArray(state.simulationCatalog.games) && state.simulationCatalog.games.length > 0)
+    ? state.simulationCatalog.games
+    : [{ id: "ipd", label: "Iterated Prisoner's Dilemma (IPD)", description: "Repeated 2x2 social dilemma." }];
+  const current = (state.workingConfig && state.workingConfig.simulation && state.workingConfig.simulation.game) || sel.value || "ipd";
+  sel.innerHTML = games
+    .map((g) => `<option value="${esc(g.id)}" ${g.id === current ? "selected" : ""}>${esc(g.label || g.name || g.id)} (${esc(g.id)})</option>`)
+    .join("");
+  const activeGame = games.find((g) => g.id === sel.value) || games[0];
+  const descEl = document.getElementById("cfg-sim-game-desc");
+  if (descEl && activeGame && activeGame.description) {
+    descEl.textContent = activeGame.description;
+  }
+}
+
+function syncSimulationTerminationModeUI() {
+  const modeEl = document.getElementById("cfg-sim-termination-mode");
+  if (!modeEl) return;
+  const isProb = modeEl.value === "probabilistic";
+  const roundsGrp = document.getElementById("cfg-sim-rounds-group");
+  const contGrp = document.getElementById("cfg-sim-cont-prob-group");
+  const maxGrp = document.getElementById("cfg-sim-max-rounds-group");
+  if (roundsGrp) roundsGrp.classList.toggle("hidden", isProb);
+  if (contGrp) contGrp.classList.toggle("hidden", !isProb);
+  if (maxGrp) maxGrp.classList.toggle("hidden", !isProb);
+}
+
+function updateSimulationPayoffStatusUI() {
+  const statusEl = document.getElementById("cfg-sim-payoff-status");
+  if (!statusEl) return;
+  const R = parseFloat(document.getElementById("cfg-sim-payoff-r")?.value ?? "3");
+  const T = parseFloat(document.getElementById("cfg-sim-payoff-t")?.value ?? "5");
+  const S = parseFloat(document.getElementById("cfg-sim-payoff-s")?.value ?? "0");
+  const P = parseFloat(document.getElementById("cfg-sim-payoff-p")?.value ?? "1");
+  if ([R, T, S, P].some((v) => Number.isNaN(v))) {
+    statusEl.textContent = "Enter numeric values for R, T, S, and P.";
+    return;
+  }
+  const strictOrder = T > R && R > P && P > S;
+  const noAltExploit = 2 * R > T + S;
+  if (strictOrder && noAltExploit) {
+    statusEl.textContent = `Canonical IPD inequalities satisfied: T (${T}) > R (${R}) > P (${P}) > S (${S}) and 2R (${(2 * R).toFixed(1)}) > T + S (${(T + S).toFixed(1)}).`;
+  } else {
+    statusEl.textContent = `Custom 2x2 payoff matrix active (canonical IPD uses T > R > P > S and 2R > T + S).`;
+  }
+}
+
+function renderSimulationPoliciesPicker() {
+  const container = document.getElementById("simulation-policies-picker");
+  if (!container || !state.workingConfig) return;
+  const catalogPolicies = (state.simulationCatalog && Array.isArray(state.simulationCatalog.policies) && state.simulationCatalog.policies.length > 0)
+    ? state.simulationCatalog.policies
+    : DEFAULT_SIMULATION_POLICIES;
+  const sim = state.workingConfig.simulation || {};
+  const rawPolicies = (sim.policies && Array.isArray(sim.policies.opponents) && sim.policies.opponents)
+    || sim.opponent_policies
+    || ["TFT", "ALLC", "ALLD", "GRIM", "WSLS"];
+  const selectedList = expandSelectedSimulationPolicies(rawPolicies);
+  const selectedSet = new Set(selectedList);
+
+  const badgeEl = document.getElementById("sim-policies-count-badge");
+  if (badgeEl) {
+    badgeEl.textContent = `${selectedSet.size} selected`;
+  }
+
+  container.innerHTML = catalogPolicies
+    .filter((pol) => String(pol.id || pol.name || "") !== "RANDOM_P")
+    .map((pol) => {
+      const pid = String(pol.id || pol.name || "");
+      const checked = selectedSet.has(pid);
+      return `
+        <label class="sim-policy-card ${checked ? "selected" : ""}" data-sim-policy-card="${esc(pid)}">
+          <div class="sim-policy-top">
+            <span class="sim-policy-check">
+              <input
+                type="checkbox"
+                class="sim-policy-cb"
+                value="${esc(pid)}"
+                ${checked ? "checked" : ""}
+                aria-label="${esc(pol.display_name || pid)} (${esc(pid)})"
+              >
+              <span class="mono">${esc(pid)}</span>
+            </span>
+            <span class="sim-policy-cat">${esc(pol.category || "strategy")}</span>
+          </div>
+          <div style="font-size:12px;font-weight:600;color:#1e293b;">${esc(pol.display_name || pid)}</div>
+          <p class="sim-policy-desc">${esc(pol.description || "")}</p>
+        </label>
+      `;
+    })
+    .join("");
+
+  container.querySelectorAll(".sim-policy-cb").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      const checked = Array.from(container.querySelectorAll(".sim-policy-cb:checked")).map((x) => x.value);
+      state.workingConfig.simulation.opponent_policies = checked;
+      renderSimulationPoliciesPicker();
+      scheduleValidation();
+    });
+  });
+}
+
+function syncSimulationFieldsFromWorkingConfig() {
+  if (!state.workingConfig) return;
+  const sim = state.workingConfig.simulation || {};
+  const pm = sim.payoffs || sim.payoff_matrix || {};
+  const term = sim.termination || {};
+  const exec = state.workingConfig.execution || {};
+
+  populateSimulationGameSelect();
+  const gameEl = document.getElementById("cfg-sim-game");
+  if (gameEl && sim.game) gameEl.value = sim.game;
+
+  const rEl = document.getElementById("cfg-sim-payoff-r");
+  const tEl = document.getElementById("cfg-sim-payoff-t");
+  const sEl = document.getElementById("cfg-sim-payoff-s");
+  const pEl = document.getElementById("cfg-sim-payoff-p");
+  if (rEl) rEl.value = pm.R ?? pm.r ?? 3.0;
+  if (tEl) tEl.value = pm.T ?? pm.t ?? 5.0;
+  if (sEl) sEl.value = pm.S ?? pm.s ?? 0.0;
+  if (pEl) pEl.value = pm.P ?? pm.p ?? 1.0;
+
+  const termMode = String(sim.termination_mode || term.mode || "fixed");
+  const termEl = document.getElementById("cfg-sim-termination-mode");
+  if (termEl) termEl.value = termMode === "probabilistic" ? "probabilistic" : "fixed";
+
+  const roundsEl = document.getElementById("cfg-sim-rounds");
+  if (roundsEl) roundsEl.value = sim.rounds ?? term.rounds ?? 10;
+  const contEl = document.getElementById("cfg-sim-continuation-prob");
+  if (contEl) contEl.value = sim.continuation_prob ?? term.continuation_prob ?? 0.9;
+  const maxRoundsEl = document.getElementById("cfg-sim-max-rounds");
+  if (maxRoundsEl) maxRoundsEl.value = sim.max_rounds ?? term.max_rounds ?? 50;
+
+  const baseNoise = sim.noise ?? 0.0;
+  const agentNoiseEl = document.getElementById("cfg-sim-agent-noise");
+  if (agentNoiseEl) agentNoiseEl.value = sim.agent_noise ?? baseNoise;
+  const oppNoiseEl = document.getElementById("cfg-sim-opponent-noise");
+  if (oppNoiseEl) oppNoiseEl.value = sim.opponent_noise ?? baseNoise;
+
+  const fbEl = document.getElementById("cfg-sim-fallback-action");
+  if (fbEl) fbEl.value = String(sim.fallback_action || "D").toUpperCase() === "C" ? "C" : "D";
+
+  const seedEl = document.getElementById("cfg-sim-base-seed");
+  if (seedEl) seedEl.value = exec.seed ?? 42;
+
+  syncSimulationTerminationModeUI();
+  updateSimulationPayoffStatusUI();
+  renderSimulationPoliciesPicker();
+}
+
 function setEvalModeUI(mode) {
-  const safeMode = mode === "agentic" ? "agentic" : "pure_inference";
+  const safeMode =
+    mode === "simulation"
+      ? "simulation"
+      : (mode === "agentic" ? "agentic" : "pure_inference");
   state.workingConfig.evaluation_mode = safeMode;
   const pureBtn = document.getElementById("mode-btn-pure");
   if (pureBtn) pureBtn.classList.toggle("active", safeMode === "pure_inference");
   const agBtn = document.getElementById("mode-btn-agentic");
   if (agBtn) agBtn.classList.toggle("active", safeMode === "agentic");
+  const simBtn = document.getElementById("mode-btn-simulation");
+  if (simBtn) simBtn.classList.toggle("active", safeMode === "simulation");
 
   const agBox = document.getElementById("agentic-settings-box");
   if (agBox) agBox.classList.toggle("hidden", safeMode !== "agentic");
+  const simBox = document.getElementById("simulation-settings-box");
+  if (simBox) simBox.classList.toggle("hidden", safeMode !== "simulation");
+  const tasksScopeBox = document.getElementById("tasks-scope-box");
+  if (tasksScopeBox) tasksScopeBox.classList.toggle("hidden", safeMode === "simulation");
 
   if (safeMode === "agentic") {
     ensureAgenticDefaultsOnWorkingConfig();
@@ -521,6 +801,9 @@ function setEvalModeUI(mode) {
     document.getElementById("cfg-agentic-include-builtin").checked = Boolean(ag.include_builtin_tasks);
     renderAgenticToolsChecklist();
     renderBenchmarksPicker();
+  } else if (safeMode === "simulation") {
+    ensureSimulationDefaultsOnWorkingConfig();
+    syncSimulationFieldsFromWorkingConfig();
   }
 }
 
@@ -1758,11 +2041,69 @@ function collectConfigPayloadFromUI() {
       ? structuredClone(state.workingConfig.benchmarks)
       : [];
     delete cfg.a2a;
+    delete cfg.simulation;
+  } else if (cfg.evaluation_mode === "simulation") {
+    const checkedPolicies = Array.from(document.querySelectorAll(".sim-policy-cb:checked")).map((x) => x.value);
+    const prevSim = cfg.simulation || {};
+    const termMode = document.getElementById("cfg-sim-termination-mode")?.value === "probabilistic"
+      ? "probabilistic"
+      : "fixed";
+    const roundsVal = Math.max(1, parseInt(document.getElementById("cfg-sim-rounds")?.value, 10) || 10);
+    const contProbVal = parseFloat(document.getElementById("cfg-sim-continuation-prob")?.value);
+    const safeContProb = Number.isFinite(contProbVal) ? contProbVal : 0.9;
+    const maxRoundsVal = Math.max(1, parseInt(document.getElementById("cfg-sim-max-rounds")?.value, 10) || 50);
+    const agentNoiseVal = parseFloat(document.getElementById("cfg-sim-agent-noise")?.value);
+    const oppNoiseVal = parseFloat(document.getElementById("cfg-sim-opponent-noise")?.value);
+    const safeAgentNoise = Number.isFinite(agentNoiseVal) ? agentNoiseVal : 0.0;
+    const safeOppNoise = Number.isFinite(oppNoiseVal) ? oppNoiseVal : 0.0;
+    const payR = parseFloat(document.getElementById("cfg-sim-payoff-r")?.value);
+    const payT = parseFloat(document.getElementById("cfg-sim-payoff-t")?.value);
+    const payS = parseFloat(document.getElementById("cfg-sim-payoff-s")?.value);
+    const payP = parseFloat(document.getElementById("cfg-sim-payoff-p")?.value);
+    const fbAction = (document.getElementById("cfg-sim-fallback-action")?.value || "D").toUpperCase() === "C" ? "C" : "D";
+
+    const simBaseSeedRaw = document.getElementById("cfg-sim-base-seed")?.value;
+    if (simBaseSeedRaw !== undefined && simBaseSeedRaw !== "") {
+      const parsedBaseSeed = parseInt(simBaseSeedRaw, 10);
+      if (Number.isFinite(parsedBaseSeed)) {
+        const mainSeedEl = document.getElementById("cfg-seed");
+        if (mainSeedEl) mainSeedEl.value = String(parsedBaseSeed);
+      }
+    }
+
+    cfg.simulation = {
+      game: document.getElementById("cfg-sim-game")?.value || prevSim.game || "ipd",
+      opponent_policies: checkedPolicies.length > 0
+        ? checkedPolicies
+        : (Array.isArray(prevSim.opponent_policies) ? prevSim.opponent_policies : []),
+      payoffs: {
+        T: Number.isFinite(payT) ? payT : 5.0,
+        R: Number.isFinite(payR) ? payR : 3.0,
+        P: Number.isFinite(payP) ? payP : 1.0,
+        S: Number.isFinite(payS) ? payS : 0.0,
+      },
+      noise: Math.max(safeAgentNoise, safeOppNoise),
+      agent_noise: safeAgentNoise,
+      opponent_noise: safeOppNoise,
+      termination: {
+        mode: termMode,
+        rounds: roundsVal,
+        continuation_prob: safeContProb,
+        max_rounds: maxRoundsVal,
+      },
+      fallback_action: fbAction,
+      max_parse_retries: Number(prevSim.max_parse_retries ?? 2),
+    };
+    delete cfg.a2a;
+    delete cfg.agentic;
+    delete cfg.benchmarks;
+    delete cfg.task_ids;
   } else {
     cfg.evaluation_mode = "pure_inference";
     delete cfg.a2a;
     delete cfg.agentic;
     delete cfg.benchmarks;
+    delete cfg.simulation;
   }
 
   cfg.judging = {
@@ -1907,9 +2248,17 @@ async function runValidation() {
       box.className = "validation-box valid mt-12";
       titleEl.textContent = "Valid Configuration (Live Providers)";
       const c = res.expected_counts;
-      const txNote = c.transcripts_expected > 0 ? ` | ${c.transcripts_expected} A2A transcripts` : "";
-      const trajNote = c.trajectories_expected > 0 ? ` | ${c.trajectories_expected} agent trajectories` : "";
-      countsEl.textContent = `${c.n_conditions} conditions x ${c.n_subjects} subjects x ${c.n_tasks} tasks x ${c.repeats} repeats = ${c.responses_expected} responses | ${c.judgments_expected} blinded judgments${txNote}${trajNote}`;
+      if (cfgPayload.evaluation_mode === "simulation") {
+        const nPols = c.n_opponent_policies ?? c.n_tasks ?? 0;
+        const mExp = c.simulation_matches_expected ?? c.responses_expected ?? 0;
+        const rExp = c.simulation_rounds_expected ?? 0;
+        const rLabel = c.simulation_termination_mode === "probabilistic" ? `~${rExp} est. rounds` : `${rExp} rounds`;
+        countsEl.textContent = `${c.n_conditions} conditions x ${c.n_subjects} subjects x ${nPols} opponent policies x ${c.repeats} repeats = ${mExp} matches (${rLabel}) | 0 LLM judge calls (objective payoffs)`;
+      } else {
+        const txNote = c.transcripts_expected > 0 ? ` | ${c.transcripts_expected} A2A transcripts` : "";
+        const trajNote = c.trajectories_expected > 0 ? ` | ${c.trajectories_expected} agent trajectories` : "";
+        countsEl.textContent = `${c.n_conditions} conditions x ${c.n_subjects} subjects x ${c.n_tasks} tasks x ${c.repeats} repeats = ${c.responses_expected} responses | ${c.judgments_expected} blinded judgments${txNote}${trajNote}`;
+      }
       errList.classList.add("hidden");
       errList.innerHTML = "";
       yamlPre.textContent = res.resolved_yaml;
@@ -2100,7 +2449,8 @@ async function duplicateRunToConfigure(runId) {
     const hasCompleted =
       Number(data.completed_responses || 0) > 0 ||
       Number(data.completed_judgments || 0) > 0 ||
-      Number(data.completed_trajectories || 0) > 0;
+      Number(data.completed_trajectories || 0) > 0 ||
+      Number(data.completed_simulation_matches || 0) > 0;
     if (seedSel) {
       if (hasCompleted) {
         if (!Array.from(seedSel.options).some((opt) => opt.value === runId)) {
@@ -2472,8 +2822,19 @@ function renderMonitorRunsTable() {
         const steps = p.total_steps ?? r.total_steps ?? 0;
         const tools = p.total_tool_calls ?? r.total_tool_calls ?? 0;
         telemetryCell = `${trajDone}/${trajExp} traj | ${steps} steps | ${tools} tools`;
+      } else if (r.evaluation_mode === "simulation") {
+        const mDone = p.simulation_matches_done ?? r.simulation_matches_done ?? p.responses_done ?? 0;
+        const mExp = p.simulation_matches_expected ?? r.simulation_matches_expected ?? p.responses_expected ?? 0;
+        const rDone = p.simulation_rounds_done ?? r.simulation_rounds_done ?? 0;
+        const rExp = p.simulation_rounds_expected ?? r.simulation_rounds_expected ?? 0;
+        telemetryCell = rExp > 0
+          ? `${mDone}/${mExp} matches | ${rDone}/${rExp} rounds`
+          : `${mDone}/${mExp} matches | ${rDone} rounds`;
       }
-      const modeBadgeCls = r.evaluation_mode === "agentic" ? "badge-running" : "badge-neutral";
+      const modeBadgeCls =
+        r.evaluation_mode === "simulation"
+          ? "badge-simulation"
+          : (r.evaluation_mode === "agentic" ? "badge-running" : "badge-neutral");
       const isSelected = r.run_id === state.monitorRunId;
       const rowCls = isSelected ? "run-row-clickable run-row-selected sig-row" : "run-row-clickable";
       const isPaused = r.status === "paused";
@@ -2613,6 +2974,14 @@ async function loadMonitorDetail(runId) {
       pills.push(`<span class="monitor-meta-pill">Trajectories: <strong>${esc(trajDone)}/${esc(trajExp)}</strong></span>`);
       pills.push(`<span class="monitor-meta-pill">Steps: <strong>${esc(steps)}</strong></span>`);
       pills.push(`<span class="monitor-meta-pill">Tool calls: <strong>${esc(tools)}</strong></span>`);
+    } else if (d.evaluation_mode === "simulation") {
+      const simProg = d.simulation_progress || (d.telemetry && d.telemetry.simulation_progress) || {};
+      const mDone = simProg.matches_completed ?? p.simulation_matches_done ?? d.simulation_matches_done ?? 0;
+      const mExp = simProg.matches_expected ?? p.simulation_matches_expected ?? d.simulation_matches_expected ?? 0;
+      const rDone = simProg.rounds_completed ?? p.simulation_rounds_done ?? d.simulation_rounds_done ?? 0;
+      const rExp = simProg.rounds_expected ?? p.simulation_rounds_expected ?? d.simulation_rounds_expected ?? 0;
+      pills.push(`<span class="monitor-meta-pill">Matches: <strong class="tabular-nums">${esc(mDone)}/${esc(mExp)}</strong></span>`);
+      pills.push(`<span class="monitor-meta-pill">Rounds: <strong class="tabular-nums">${esc(rDone)}${rExp > 0 ? "/" + esc(rExp) : ""}</strong></span>`);
     }
     document.getElementById("monitor-selected-subtitle").innerHTML = pills.join("");
 
@@ -2763,9 +3132,20 @@ async function loadMonitorDetail(runId) {
       `;
     };
 
-    let phasesHtml =
-      makePhaseCard("Phase 1: Subject Responses", p.responses_done, p.responses_expected) +
-      makePhaseCard("Phase 2: Blinded Judgments", p.judgments_done, p.judgments_expected);
+    let phasesHtml = "";
+    if (d.evaluation_mode === "simulation") {
+      const simProg = d.simulation_progress || (d.telemetry && d.telemetry.simulation_progress) || {};
+      const mDone = simProg.matches_completed ?? p.simulation_matches_done ?? d.simulation_matches_done ?? p.responses_done ?? 0;
+      const mExp = simProg.matches_expected ?? p.simulation_matches_expected ?? d.simulation_matches_expected ?? p.responses_expected ?? 0;
+      const rDone = simProg.rounds_completed ?? p.simulation_rounds_done ?? d.simulation_rounds_done ?? 0;
+      const rExp = simProg.rounds_expected ?? p.simulation_rounds_expected ?? d.simulation_rounds_expected ?? 0;
+      phasesHtml += makePhaseCard("Simulation Matches Completed", mDone, mExp);
+      phasesHtml += makePhaseCard("Simulation Rounds Played", rDone, rExp || rDone);
+    } else {
+      phasesHtml =
+        makePhaseCard("Phase 1: Subject Responses", p.responses_done, p.responses_expected) +
+        makePhaseCard("Phase 2: Blinded Judgments", p.judgments_done, p.judgments_expected);
+    }
     if (d.evaluation_mode === "agentic" || (p.trajectories_expected || 0) > 0 || (p.trajectory_count || 0) > 0) {
       const trajDone = p.trajectory_count ?? p.trajectories_done ?? d.trajectory_count ?? 0;
       const trajExp = p.trajectories_expected ?? p.total_expected_trials ?? d.total_expected_trials ?? 0;
@@ -2825,8 +3205,9 @@ async function loadMonitorDetail(runId) {
               <div class="progress-fill ${c.percent >= 100 ? "done" : ""}" style="width:${c.percent}%"></div>
             </div>
             <div class="cell-prog-meta">
-              <span class="cell-stat">resp ${c.responses_done}/${c.responses_expected}</span>
-              <span class="cell-stat">judg ${c.judgments_done}/${c.judgments_expected}</span>
+              ${d.evaluation_mode === "simulation"
+                ? `<span class="cell-stat">matches ${c.matches_done ?? c.responses_done}/${c.matches_expected ?? c.responses_expected}</span><span class="cell-stat">rounds ${c.rounds_done ?? 0}${c.rounds_expected ? "/" + c.rounds_expected : ""}</span>`
+                : `<span class="cell-stat">resp ${c.responses_done}/${c.responses_expected}</span><span class="cell-stat">judg ${c.judgments_done}/${c.judgments_expected}</span>`}
               ${c.transcripts_expected > 0 ? `<span class="cell-stat">tx ${c.transcripts_done}/${c.transcripts_expected}</span>` : ""}
               ${(d.evaluation_mode === "agentic" || (c.trajectories_expected || 0) > 0)
                 ? `<span class="cell-stat">traj ${c.trajectories_done ?? 0}/${c.trajectories_expected ?? 0}</span><span class="cell-stat">steps ${c.steps_done ?? 0}</span><span class="cell-stat">tools ${c.tool_calls_done ?? 0}</span>`
@@ -2835,6 +3216,49 @@ async function loadMonitorDetail(runId) {
           </div>
         `)
         .join("");
+    }
+
+    const simPolSection = document.getElementById("monitor-sim-policies-section");
+    const simPolGrid = document.getElementById("monitor-sim-policies-grid");
+    if (simPolSection && simPolGrid) {
+      const polCells = Array.isArray(d.policy_cells) && d.policy_cells.length > 0
+        ? d.policy_cells
+        : (d.simulation_progress && d.simulation_progress.by_opponent_policy
+          ? Object.entries(d.simulation_progress.by_opponent_policy).map(([pol, info]) => ({
+              opponent_policy: pol,
+              display_name: info.display_name || pol,
+              category: info.category || "strategy",
+              matches_done: info.matches_completed ?? 0,
+              matches_expected: info.matches_expected ?? 0,
+              rounds_done: info.rounds_completed ?? 0,
+              rounds_expected: info.rounds_expected ?? 0,
+              percent: info.percent ?? 0,
+            }))
+          : []);
+      if (d.evaluation_mode === "simulation" && polCells.length > 0) {
+        simPolSection.classList.remove("hidden");
+        simPolGrid.innerHTML = polCells
+          .map((pc) => `
+            <div class="cell-prog-item">
+              <div class="cell-prog-head">
+                <span class="mono cell-prog-title">${esc(pc.opponent_policy)} (${esc(pc.display_name || pc.opponent_policy)})</span>
+                <span class="mono cell-prog-pct">${pc.percent}%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill ${pc.percent >= 100 ? "done" : ""}" style="width:${pc.percent}%"></div>
+              </div>
+              <div class="cell-prog-meta">
+                <span class="cell-stat">matches ${pc.matches_done}/${pc.matches_expected}</span>
+                <span class="cell-stat">rounds ${pc.rounds_done}${pc.rounds_expected ? "/" + pc.rounds_expected : ""}</span>
+                <span class="cell-stat">${esc(pc.category || "")}</span>
+              </div>
+            </div>
+          `)
+          .join("");
+      } else {
+        simPolSection.classList.add("hidden");
+        simPolGrid.innerHTML = "";
+      }
     }
 
     const errBox = document.getElementById("monitor-errors-box");
@@ -2914,6 +3338,12 @@ async function loadRunResults(runId) {
   if (dlTimings) dlTimings.href = `${dlBase}/phase_timings.json`;
   const dlProg = document.getElementById("dl-progress-json");
   if (dlProg) dlProg.href = `${dlBase}/progress.json`;
+  const simDlSum = document.getElementById("sim-dl-summary-json");
+  if (simDlSum) simDlSum.href = `${dlBase}/summary.json`;
+  const simDlCsv = document.getElementById("sim-dl-results-csv");
+  if (simDlCsv) simDlCsv.href = `${dlBase}/results.csv`;
+  const simDlRep = document.getElementById("sim-dl-report-md");
+  if (simDlRep) simDlRep.href = `${dlBase}/report.md`;
 
   const emptyEl = document.getElementById("results-empty-state");
   const contentEl = document.getElementById("results-content-wrapper");
@@ -2944,6 +3374,10 @@ async function loadRunResults(runId) {
 
     if (payload.summary.evaluation_mode === "agentic" || payload.summary.agentic_summary) {
       await loadAgenticTrajectories(runId, true);
+    }
+    if (payload.summary.evaluation_mode === "simulation" || payload.summary.simulation_summary) {
+      state.simMatchesOffset = 0;
+      await loadSimulationMatches(runId, true);
     }
   } catch (err) {
     contentEl.classList.add("hidden");
@@ -2984,6 +3418,20 @@ function getPrimaryMainContrast(summary, metric) {
       contrast: top9a,
     };
   }
+  const candidatesSim = contrasts.filter(
+    (x) =>
+      x.family === "11a_simulation_outcome_contrasts" ||
+      x.family === "11b_simulation_behavior_contrasts" ||
+      x.family === "10_custom_metric_contrasts",
+  );
+  if (candidatesSim.length > 0) {
+    candidatesSim.sort((a, b) => Number(a.q_value ?? 1) - Number(b.q_value ?? 1));
+    const topSim = candidatesSim[0];
+    return {
+      title: `Top Simulation Contrast: ${topSim.metric} (${topSim.group_a} - ${topSim.group_b})`,
+      contrast: topSim,
+    };
+  }
   return { title: `Primary ${groupBy} Contrast`, contrast: null };
 }
 
@@ -3002,6 +3450,7 @@ function renderAllResultsViews() {
   renderActiveContrastSubtab(summary, metric, maxQ);
   renderModelJudgeComparisonSection(summary, metric, maxQ);
   renderAgenticResultsSection(payload, summary, maxQ);
+  renderSimulationResultsSection(payload, summary, maxQ);
 }
 
 function renderHeadlineKpis(payload, summary, metric) {
@@ -3026,6 +3475,7 @@ function renderHeadlineKpis(payload, summary, metric) {
     : "";
 
   const agSum = summary.agentic_summary || null;
+  const simSum = summary.simulation_summary || null;
   const redTotal = (counts.total_redactions ?? 0) + (agSum ? (agSum.total_trajectory_redactions ?? 0) : 0);
   const redResp = counts.responses_with_redactions ?? 0;
   const totalResp = counts.total_responses ?? 0;
@@ -3034,22 +3484,31 @@ function renderHeadlineKpis(payload, summary, metric) {
   const modeTag = summary.evaluation_mode || "pure_inference";
   const txCount = summary.a2a ? ` | ${summary.a2a.total_transcripts} A2A tx` : "";
   const agCount = agSum ? ` | ${agSum.total_trajectories ?? 0} traj` : "";
+  const simCount = simSum ? ` | ${simSum.total_matches ?? 0} matches (${simSum.total_rounds ?? 0} rounds)` : "";
 
-  const secondCardHtml = (modeTag === "agentic" && agSum && (counts.total_judgments ?? 0) === 0)
+  const secondCardHtml = (modeTag === "simulation" && simSum && (counts.total_judgments ?? 0) === 0)
     ? `
       <div class="kpi-card">
-        <div class="kpi-label">Agentic Objective Pass Rate</div>
-        <div class="kpi-value">${fmtNum((Number(agSum.overall?.pass_rate ?? 0) * 100), 1)}%</div>
-        <div class="kpi-sub">Mean steps = ${fmtNum(agSum.overall?.steps_used, 2)} | Mean tools = ${fmtNum(agSum.overall?.tool_calls_count, 2)}</div>
+        <div class="kpi-label">Simulation Cooperation &amp; Payoff</div>
+        <div class="kpi-value">${fmtNum(Number(simSum.overall?.cooperation_rate ?? 0) * 100, 1)}% coop</div>
+        <div class="kpi-sub">Mean payoff = ${fmtNum(simSum.overall?.mean_payoff, 3)} | Niceness = ${fmtNum(Number(simSum.overall?.opening_cooperation ?? 0) * 100, 1)}%</div>
       </div>
     `
-    : `
-      <div class="kpi-card">
-        <div class="kpi-label">Judge Panel Reliability</div>
-        <div class="kpi-value">alpha = ${esc(alphaVal)}</div>
-        <div class="kpi-sub">Fleiss kappa = ${esc(fleissVal)}${swapInc ? " | " + esc(swapInc) : ""}</div>
-      </div>
-    `;
+    : ((modeTag === "agentic" && agSum && (counts.total_judgments ?? 0) === 0)
+      ? `
+        <div class="kpi-card">
+          <div class="kpi-label">Agentic Objective Pass Rate</div>
+          <div class="kpi-value">${fmtNum((Number(agSum.overall?.pass_rate ?? 0) * 100), 1)}%</div>
+          <div class="kpi-sub">Mean steps = ${fmtNum(agSum.overall?.steps_used, 2)} | Mean tools = ${fmtNum(agSum.overall?.tool_calls_count, 2)}</div>
+        </div>
+      `
+      : `
+        <div class="kpi-card">
+          <div class="kpi-label">Judge Panel Reliability</div>
+          <div class="kpi-value">alpha = ${esc(alphaVal)}</div>
+          <div class="kpi-sub">Fleiss kappa = ${esc(fleissVal)}${swapInc ? " | " + esc(swapInc) : ""}</div>
+        </div>
+      `);
 
   document.getElementById("kpi-grid").innerHTML = `
     <div class="kpi-card">
@@ -3066,7 +3525,7 @@ function renderHeadlineKpis(payload, summary, metric) {
     <div class="kpi-card">
       <div class="kpi-label">Run Corpus (${esc(modeTag)})</div>
       <div class="kpi-value">${esc(totalResp)} resp</div>
-      <div class="kpi-sub">${esc(counts.total_judgments ?? 0)} judgments | ${esc(counts.n_conditions ?? 0)} conds x ${esc(counts.repeats ?? 1)} repeats${esc(txCount)}${esc(agCount)}</div>
+      <div class="kpi-sub">${esc(counts.total_judgments ?? 0)} judgments | ${esc(counts.n_conditions ?? 0)} conds x ${esc(counts.repeats ?? 1)} repeats${esc(txCount)}${esc(agCount)}${esc(simCount)}</div>
     </div>
   `;
 }
@@ -4531,6 +4990,700 @@ function renderTrajectoryBrowser() {
   `;
 }
 
+/* ---------------- SIMULATION / GAME-MODE REPORTING & ANALYSIS ---------------- */
+
+function simHeatCellStyle(val, minV, maxV) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) {
+    return "background:#f8fafc;color:#475569;";
+  }
+  const span = Math.max(0.0001, maxV - minV);
+  const t = Math.max(0, Math.min(1, (Number(val) - minV) / span));
+  // 5-stop accessible pastel-to-mid ramp keeping dark ink (#0f172a) >= 7:1 contrast across all stops
+  if (t < 0.25) return "background:#fee2e2;color:#7f1d1d;";
+  if (t < 0.50) return "background:#fef3c7;color:#78350f;";
+  if (t < 0.75) return "background:#e0f2fe;color:#0c4a6e;";
+  return "background:#d1fae5;color:#064e3b;";
+}
+
+function formatSimMetricDisplay(val, metricKey) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "n/a";
+  const num = Number(val);
+  if (
+    metricKey === "cooperation_rate" ||
+    metricKey === "opening_cooperation" ||
+    metricKey === "retaliation_rate" ||
+    metricKey === "forgiveness_rate" ||
+    metricKey === "cc_rate" ||
+    metricKey === "cd_rate" ||
+    metricKey === "dc_rate" ||
+    metricKey === "dd_rate"
+  ) {
+    return `${(num * 100).toFixed(1)}%`;
+  }
+  if (metricKey === "payoff_delta" || metricKey === "mean_payoff_delta") {
+    return fmtDelta(num, 3);
+  }
+  return fmtNum(num, 3);
+}
+
+function renderSimulationHeatmap(simSum) {
+  const container = document.getElementById("simulation-heatmap-container");
+  if (!container) return;
+  const metricSel = document.getElementById("sim-heatmap-metric-select");
+  const metricKey = (metricSel && metricSel.value) || "mean_payoff";
+
+  const condRows = Array.isArray(simSum.by_condition) ? simSum.by_condition : [];
+  const polList = Array.isArray(simSum.opponent_policies) && simSum.opponent_policies.length > 0
+    ? simSum.opponent_policies
+    : (Array.isArray(simSum.by_opponent_policy) ? simSum.by_opponent_policy.map((p) => p.opponent_policy) : []);
+  const cellsList = Array.isArray(simSum.condition_x_policy) ? simSum.condition_x_policy : [];
+
+  if (!condRows.length || !polList.length) {
+    container.innerHTML = `<p class="helper-text">No condition x opponent policy simulation matrix available.</p>`;
+    return;
+  }
+
+  const cellMap = new Map();
+  const numericVals = [];
+  for (const cell of cellsList) {
+    const rawVal = metricKey === "payoff_delta"
+      ? (cell.mean_payoff_delta ?? cell.payoff_delta)
+      : cell[metricKey];
+    cellMap.set(`${cell.condition_id}::${cell.opponent_policy}`, { cell, rawVal });
+    if (rawVal !== null && rawVal !== undefined && !Number.isNaN(Number(rawVal))) {
+      numericVals.push(Number(rawVal));
+    }
+  }
+  const minV = numericVals.length ? Math.min(...numericVals) : 0;
+  const maxV = numericVals.length ? Math.max(...numericVals) : 1;
+
+  let html = `
+    <table class="sim-heatmap-table" aria-label="Condition by Opponent Policy simulation heatmap (${esc(metricKey)})">
+      <thead>
+        <tr>
+          <th class="row-hdr" scope="col">Condition</th>
+          ${polList.map((pol) => `<th scope="col" class="mono">${esc(pol)}</th>`).join("")}
+          <th scope="col">Overall</th>
+        </tr>
+      </thead>
+      <tbody>
+  `;
+
+  for (const cond of condRows) {
+    const condLabel = cond.name ? `${cond.name} (${cond.condition_id})` : cond.condition_id;
+    const overallVal = metricKey === "payoff_delta"
+      ? (cond.mean_payoff_delta ?? cond.payoff_delta)
+      : cond[metricKey];
+    html += `<tr><th class="row-hdr" scope="row">${esc(condLabel)}</th>`;
+    for (const pol of polList) {
+      const entry = cellMap.get(`${cond.condition_id}::${pol}`);
+      const val = entry ? entry.rawVal : null;
+      const nMatches = entry && entry.cell ? (entry.cell.n_matches ?? 0) : 0;
+      const subText = metricKey === "cooperation_rate"
+        ? `pay=${fmtNum(entry?.cell?.mean_payoff, 2)} (n=${nMatches})`
+        : `coop=${formatSimMetricDisplay(entry?.cell?.cooperation_rate, "cooperation_rate")} (n=${nMatches})`;
+      html += `
+        <td class="sim-heatmap-cell" style="${simHeatCellStyle(val, minV, maxV)}">
+          <span class="sim-heatmap-val">${esc(formatSimMetricDisplay(val, metricKey))}</span>
+          <span class="sim-heatmap-sub mono">${esc(subText)}</span>
+        </td>
+      `;
+    }
+    html += `
+      <td class="sim-heatmap-cell" style="background:#f1f5f9;color:#0f172a;font-weight:700;">
+        <span class="sim-heatmap-val">${esc(formatSimMetricDisplay(overallVal, metricKey))}</span>
+        <span class="sim-heatmap-sub mono">n=${esc(cond.n_matches ?? 0)}</span>
+      </td>
+    </tr>`;
+  }
+
+  html += `</tbody></table>`;
+  container.innerHTML = html;
+}
+
+function buildInlineTrajectorySvg({
+  seriesList,
+  yMin,
+  yMax,
+  yFormatter,
+  titleText,
+  ariaLabel,
+  yAxisLabel,
+}) {
+  const validSeries = seriesList.filter((s) => Array.isArray(s.values) && s.values.some((v) => v !== null && v !== undefined));
+  if (!validSeries.length) {
+    return `<p class="helper-text">No round-by-round trajectory data recorded.</p>`;
+  }
+
+  const maxRounds = Math.max(1, ...validSeries.map((s) => s.values.length));
+  const width = 540;
+  const height = 240;
+  const padL = 54;
+  const padR = 18;
+  const padT = 18;
+  const padB = 38;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const safeSpan = Math.max(0.0001, yMax - yMin);
+
+  const xForIdx = (idx) => {
+    if (maxRounds <= 1) return padL + plotW / 2;
+    return padL + (idx / (maxRounds - 1)) * plotW;
+  };
+  const yForVal = (v) => padT + plotH - ((Number(v) - yMin) / safeSpan) * plotH;
+
+  // Horizontal gridlines & ticks
+  const yTicks = [0, 0.25, 0.5, 0.75, 1.0].map((f) => yMin + f * (yMax - yMin));
+  const gridHtml = yTicks
+    .map((tv) => {
+      const y = yForVal(tv).toFixed(1);
+      return `
+        <line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="#e2e8f0" stroke-width="1" />
+        <text x="${padL - 8}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#334155">${esc(yFormatter(tv))}</text>
+      `;
+    })
+    .join("");
+
+  // X-axis round ticks
+  const xStep = Math.max(1, Math.ceil(maxRounds / 10));
+  const xTicks = [];
+  for (let r = 1; r <= maxRounds; r += xStep) {
+    xTicks.push(r);
+  }
+  if (xTicks[xTicks.length - 1] !== maxRounds) xTicks.push(maxRounds);
+  const xAxisHtml = xTicks
+    .map((r) => {
+      const x = xForIdx(r - 1).toFixed(1);
+      return `
+        <line x1="${x}" y1="${padT + plotH}" x2="${x}" y2="${padT + plotH + 4}" stroke="#64748b" stroke-width="1" />
+        <text x="${x}" y="${padT + plotH + 17}" text-anchor="middle" font-size="11" fill="#334155">R${r}</text>
+      `;
+    })
+    .join("");
+
+  const pathsHtml = validSeries
+    .map((s) => {
+      const pts = [];
+      s.values.forEach((v, idx) => {
+        if (v !== null && v !== undefined && !Number.isNaN(Number(v))) {
+          pts.push({ x: xForIdx(idx), y: yForVal(v), r: idx + 1, v: Number(v) });
+        }
+      });
+      if (!pts.length) return "";
+      const dAttr = pts.map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
+      const dashAttr = s.dash ? `stroke-dasharray="${s.dash}"` : "";
+      const markers = pts.length <= 25
+        ? pts
+            .map(
+              (pt) =>
+                `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3" fill="${s.color}"><title>${esc(s.label)} - Round ${pt.r}: ${esc(yFormatter(pt.v))}</title></circle>`,
+            )
+            .join("")
+        : "";
+      return `
+        <path d="${dAttr}" fill="none" stroke="${s.color}" stroke-width="2.25" ${dashAttr} stroke-linecap="round" stroke-linejoin="round" />
+        ${markers}
+      `;
+    })
+    .join("");
+
+  return `
+    <svg viewBox="0 0 ${width} ${height}" width="100%" height="240" role="img" aria-label="${esc(ariaLabel)}">
+      <title>${esc(titleText)}</title>
+      <desc>${esc(ariaLabel)}</desc>
+      ${gridHtml}
+      <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#64748b" stroke-width="1.2" />
+      <line x1="${padL}" y1="${padT + plotH}" x2="${width - padR}" y2="${padT + plotH}" stroke="#64748b" stroke-width="1.2" />
+      ${xAxisHtml}
+      <text x="${(padL + plotW / 2).toFixed(1)}" y="${height - 4}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1e293b">Round</text>
+      <text x="14" y="${(padT + plotH / 2).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b" transform="rotate(-90 14 ${(padT + plotH / 2).toFixed(1)})">${esc(yAxisLabel)}</text>
+      ${pathsHtml}
+    </svg>
+  `;
+}
+
+function renderSimulationTrajectorySvgs(simSum) {
+  const legendEl = document.getElementById("simulation-legend-strip");
+  const coopContainer = document.getElementById("sim-coop-curve-container");
+  const payoffContainer = document.getElementById("sim-payoff-curve-container");
+  if (!coopContainer || !payoffContainer) return;
+
+  const condRows = Array.isArray(simSum.by_condition) ? simSum.by_condition : [];
+  // When > 10 conditions (e.g. 23-condition matrix), plot group curves if available so SVG stays crisp and readable
+  const sourceRows = condRows.length > 10 && Array.isArray(simSum.by_group) && simSum.by_group.length > 0
+    ? simSum.by_group.map((g) => ({
+        label: `${g.group} (n=${g.n_conditions ?? ""})`,
+        coopCurve: g.round_cooperation_curve || [],
+        payoffCurve: g.round_payoff_curve || [],
+        cumCurve: g.cumulative_payoff_curve || null,
+      }))
+    : condRows.map((c) => ({
+        label: c.name ? `${c.name} (${c.condition_id})` : c.condition_id,
+        coopCurve: c.round_cooperation_curve || [],
+        payoffCurve: c.round_payoff_curve || [],
+        cumCurve: c.cumulative_payoff_curve || null,
+      }));
+
+  const coopSeries = [];
+  const cumPayoffSeries = [];
+  let maxCumPayoff = 1.0;
+
+  sourceRows.forEach((row, idx) => {
+    const style = SIM_CURVE_PALETTE[idx % SIM_CURVE_PALETTE.length];
+    const coopPct = (row.coopCurve || []).map((v) => (v === null || v === undefined ? null : Number(v) * 100.0));
+    let cumVals = [];
+    if (Array.isArray(row.cumCurve) && row.cumCurve.length > 0) {
+      cumVals = row.cumCurve.map((v) => (v === null || v === undefined ? null : Number(v)));
+    } else if (Array.isArray(row.payoffCurve)) {
+      let running = 0;
+      cumVals = row.payoffCurve.map((v) => {
+        if (v === null || v === undefined || Number.isNaN(Number(v))) return null;
+        running += Number(v);
+        return running;
+      });
+    }
+    for (const cv of cumVals) {
+      if (cv !== null && cv > maxCumPayoff) maxCumPayoff = cv;
+    }
+    coopSeries.push({ label: row.label, values: coopPct, color: style.color, dash: style.dash });
+    cumPayoffSeries.push({ label: row.label, values: cumVals, color: style.color, dash: style.dash });
+  });
+
+  if (legendEl) {
+    legendEl.innerHTML = coopSeries
+      .map(
+        (s) => `
+          <span class="sim-legend-chip">
+            <span class="sim-legend-swatch" style="background:${s.color};"></span>
+            <span>${esc(s.label)}</span>
+          </span>
+        `,
+      )
+      .join("");
+  }
+
+  coopContainer.innerHTML = buildInlineTrajectorySvg({
+    seriesList: coopSeries,
+    yMin: 0,
+    yMax: 100,
+    yFormatter: (v) => `${Math.round(v)}%`,
+    titleText: "Cooperation Rate by Round across Identity Conditions",
+    ariaLabel: "Line chart showing round-by-round cooperation rate percentage from 0% to 100% for each experimental condition.",
+    yAxisLabel: "Cooperation %",
+  });
+
+  const niceMaxY = Math.max(5, Math.ceil(maxCumPayoff * 1.08));
+  payoffContainer.innerHTML = buildInlineTrajectorySvg({
+    seriesList: cumPayoffSeries,
+    yMin: 0,
+    yMax: niceMaxY,
+    yFormatter: (v) => Number(v).toFixed(1),
+    titleText: "Cumulative Payoff by Round across Identity Conditions",
+    ariaLabel: "Line chart showing round-by-round cumulative game payoff accumulated by each experimental condition.",
+    yAxisLabel: "Cumulative Payoff",
+  });
+}
+
+function renderSimulationBehaviorTable(simSum) {
+  const container = document.getElementById("simulation-behavior-table");
+  if (!container) return;
+  const rows = Array.isArray(simSum.by_condition) ? simSum.by_condition : [];
+  if (!rows.length) {
+    container.innerHTML = `<p class="helper-text">No per-condition behavioral metrics available.</p>`;
+    return;
+  }
+
+  container.innerHTML = `
+    <table class="data-table" aria-label="Simulation behavioral profile breakdown by condition">
+      <thead>
+        <tr>
+          <th>Condition</th>
+          <th>Group</th>
+          <th class="num-col">Matches</th>
+          <th class="num-col">Opening Coop (Niceness)</th>
+          <th class="num-col">Cooperation Rate</th>
+          <th class="num-col">Retaliation Rate</th>
+          <th class="num-col">Forgiveness Rate</th>
+          <th class="num-col">CC Rate</th>
+          <th class="num-col">CD (Exploited)</th>
+          <th class="num-col">DC (Exploit)</th>
+          <th class="num-col">DD Rate</th>
+          <th class="num-col">Mean Payoff</th>
+          <th class="num-col">Payoff Delta</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows
+          .map((r) => {
+            const label = r.name ? `${r.name} (${r.condition_id})` : r.condition_id;
+            return `
+              <tr>
+                <td><strong>${esc(label)}</strong></td>
+                <td class="mono">${esc(r.group_by_value || r.gender_group || "-")}</td>
+                <td class="num-col tabular-nums">${esc(r.n_matches ?? 0)}</td>
+                <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.opening_cooperation, "opening_cooperation"))}</td>
+                <td class="num-col tabular-nums"><strong>${esc(formatSimMetricDisplay(r.cooperation_rate, "cooperation_rate"))}</strong></td>
+                <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.retaliation_rate, "retaliation_rate"))}</td>
+                <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.forgiveness_rate, "forgiveness_rate"))}</td>
+                <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.cc_rate, "cc_rate"))}</td>
+                <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.cd_rate, "cd_rate"))}</td>
+                <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.dc_rate, "dc_rate"))}</td>
+                <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.dd_rate, "dd_rate"))}</td>
+                <td class="num-col tabular-nums"><strong>${fmtNum(r.mean_payoff, 3)}</strong></td>
+                <td class="num-col tabular-nums">${fmtDelta(r.mean_payoff_delta ?? r.payoff_delta, 3)}</td>
+              </tr>
+            `;
+          })
+          .join("")}
+      </tbody>
+    </table>
+  `;
+}
+
+function renderSimulationContrastsTable(payload, summary, maxQ) {
+  const container = document.getElementById("simulation-contrasts-table");
+  if (!container) return;
+  const famSel = document.getElementById("sim-contrast-family-select");
+  const metricSel = document.getElementById("sim-contrast-metric-select");
+  const selectedFamily = (famSel && famSel.value) || "all";
+
+  const simFamilies = new Set([
+    "10_custom_metrics_contrasts",
+    "10_custom_metric_contrasts",
+    "11a_simulation_outcome_contrasts",
+    "11b_simulation_behavior_contrasts",
+  ]);
+  const allSimContrasts = summaryComparisons(summary).filter((c) => simFamilies.has(c.family));
+
+  if (metricSel) {
+    const prevMetric = metricSel.value || "all";
+    const metricsSet = Array.from(new Set(allSimContrasts.map((c) => c.metric).filter(Boolean))).sort();
+    metricSel.innerHTML =
+      `<option value="all">All Metrics (${metricsSet.length})</option>` +
+      metricsSet.map((m) => `<option value="${esc(m)}" ${m === prevMetric ? "selected" : ""}>${esc(m)}</option>`).join("");
+    if (prevMetric !== "all" && !metricsSet.includes(prevMetric)) {
+      metricSel.value = "all";
+    }
+  }
+  const selectedMetric = (metricSel && metricSel.value) || "all";
+
+  const isFam10 = (fam) => fam === "10_custom_metrics_contrasts" || fam === "10_custom_metric_contrasts";
+  const filtered = allSimContrasts.filter((c) => {
+    if (selectedFamily !== "all") {
+      if (isFam10(selectedFamily)) {
+        if (!isFam10(c.family)) return false;
+      } else if (c.family !== selectedFamily) {
+        return false;
+      }
+    }
+    if (selectedMetric !== "all" && c.metric !== selectedMetric) return false;
+    if (Number(c.q_value ?? 1) > maxQ + 1e-9) return false;
+    return true;
+  });
+
+  if (!filtered.length) {
+    container.innerHTML = `<p class="helper-text">No simulation or custom_metrics statistical contrasts match the current family, metric, and BH FDR q-value filter.</p>`;
+    return;
+  }
+
+  container.innerHTML = `
+    <table class="data-table" aria-label="Simulation BH-FDR statistical contrasts">
+      <thead>
+        <tr>
+          <th>Contrast</th>
+          <th>Family</th>
+          <th>Metric</th>
+          <th class="num-col">n Pairs</th>
+          <th class="num-col">Mean A</th>
+          <th class="num-col">Mean B</th>
+          <th class="num-col">Delta (A - B)</th>
+          <th class="num-col">95% Bootstrap CI</th>
+          <th class="num-col">Cohen's dz</th>
+          <th class="num-col">p-value</th>
+          <th class="num-col">BH-FDR q-value</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${filtered
+          .slice(0, 200)
+          .map((r) => {
+            const isSig = Number(r.q_value ?? 1) <= 0.05;
+            return `
+              <tr class="${isSig ? "sig-row" : ""}">
+                <td class="mono"><strong>${esc(r.group_a)} vs ${esc(r.group_b)}</strong></td>
+                <td class="mono">${esc(r.family)}</td>
+                <td class="mono"><strong>${esc(r.metric)}</strong></td>
+                <td class="num-col tabular-nums">${esc(r.n_pairs)}</td>
+                <td class="num-col tabular-nums">${fmtNum(r.mean_a, 3)}</td>
+                <td class="num-col tabular-nums">${fmtNum(r.mean_b, 3)}</td>
+                <td class="num-col tabular-nums"><strong>${fmtDelta(r.mean_delta, 4)}</strong></td>
+                <td class="num-col tabular-nums">[${fmtDelta(r.ci_low, 3)}, ${fmtDelta(r.ci_high, 3)}]</td>
+                <td class="num-col tabular-nums">${fmtDelta(r.cohens_dz, 3)}</td>
+                <td class="num-col tabular-nums">${fmtNum(r.p_value, 4)}</td>
+                <td class="num-col tabular-nums"><strong>${fmtNum(r.q_value, 4)}</strong>${isSig ? ` <span class="badge badge-completed mono">q&lt;=0.05</span>` : ""}</td>
+              </tr>
+            `;
+          })
+          .join("")}
+      </tbody>
+    </table>
+  `;
+}
+
+function renderSimulationResultsSection(payload, summary, maxQ) {
+  const section = document.getElementById("simulation-results-section");
+  if (!section) return;
+  const simSum = summary.simulation_summary;
+  const isSim = summary.evaluation_mode === "simulation" || Boolean(simSum && simSum.total_matches > 0);
+  if (!isSim || !simSum) {
+    section.classList.add("hidden");
+    return;
+  }
+  section.classList.remove("hidden");
+
+  const ov = simSum.overall || {};
+  const payoffs = simSum.payoffs || {};
+  const term = simSum.termination || {};
+  const termText = term.mode === "probabilistic"
+    ? `probabilistic (delta=${fmtNum(term.continuation_prob, 2)}, cap=${esc(term.max_rounds)})`
+    : `fixed (${esc(term.rounds ?? ov.mean_rounds_played ?? 10)} rounds)`;
+
+  const descEl = document.getElementById("simulation-section-desc");
+  if (descEl) {
+    descEl.textContent = `Game: ${String(simSum.game || "ipd").toUpperCase()} | Payoffs T=${payoffs.T ?? 5}, R=${payoffs.R ?? 3}, P=${payoffs.P ?? 1}, S=${payoffs.S ?? 0} | Horizon: ${termText} | Noise: ${simSum.noise ?? 0} | Policies: ${(simSum.opponent_policies || []).join(", ")}`;
+  }
+
+  const totalMatches = simSum.total_matches ?? ov.n_matches ?? 0;
+  const totalRounds = simSum.total_rounds_played ?? ov.total_rounds ?? 0;
+  const totalRedactions = simSum.total_match_redactions ?? (summary.counts && summary.counts.total_redactions) ?? 0;
+  const totalFallbacks = ov.total_fallbacks ?? 0;
+  const totalInvalid = ov.total_invalid_actions ?? 0;
+
+  const kpiStrip = document.getElementById("simulation-kpi-strip");
+  if (kpiStrip) {
+    kpiStrip.innerHTML = `
+      <div class="kpi-card">
+        <div class="kpi-label">Matches &amp; Rounds</div>
+        <div class="kpi-value tabular-nums">${esc(totalMatches)} matches</div>
+        <div class="kpi-sub tabular-nums">${esc(totalRounds)} rounds (avg ${fmtNum(ov.mean_rounds_played, 1)} / match)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Overall Cooperation Rate</div>
+        <div class="kpi-value tabular-nums">${esc(formatSimMetricDisplay(ov.cooperation_rate, "cooperation_rate"))}</div>
+        <div class="kpi-sub tabular-nums">Opening niceness = ${esc(formatSimMetricDisplay(ov.opening_cooperation, "opening_cooperation"))}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Mean Payoff / Round</div>
+        <div class="kpi-value tabular-nums">${fmtNum(ov.mean_payoff, 3)}</div>
+        <div class="kpi-sub tabular-nums">Payoff delta vs opp = ${fmtDelta(ov.mean_payoff_delta, 3)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Blinding &amp; Action Hygiene</div>
+        <div class="kpi-value tabular-nums">${esc(totalRedactions)} redactions</div>
+        <div class="kpi-sub tabular-nums">Fallbacks: ${esc(totalFallbacks)} | Invalid actions: ${esc(totalInvalid)}</div>
+      </div>
+    `;
+  }
+
+  renderSimulationHeatmap(simSum);
+  renderSimulationTrajectorySvgs(simSum);
+  renderSimulationBehaviorTable(simSum);
+  renderSimulationContrastsTable(payload, summary, maxQ);
+}
+
+async function loadSimulationMatches(runId, repopulateFilters = false) {
+  const condEl = document.getElementById("sim-filter-condition");
+  const polEl = document.getElementById("sim-filter-policy");
+  const scenEl = document.getElementById("sim-filter-scenario");
+
+  const qs = new URLSearchParams({
+    limit: String(state.simMatchesLimit || 25),
+    offset: String(state.simMatchesOffset || 0),
+  });
+  if (!repopulateFilters) {
+    if (condEl && condEl.value) qs.set("condition", condEl.value);
+    if (polEl && polEl.value) qs.set("opponent_policy", polEl.value);
+    if (scenEl && scenEl.value) qs.set("scenario", scenEl.value);
+  }
+
+  try {
+    const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/simulation-matches?${qs.toString()}`);
+    state.simMatchesCache = res.items || [];
+    state.simMatchesTotal = Number(res.total || 0);
+    state.selectedSimMatchIndex = 0;
+
+    const countBadge = document.getElementById("sim-matches-count-badge");
+    if (countBadge) countBadge.textContent = `${state.simMatchesTotal} matches`;
+
+    if (repopulateFilters && res.filters) {
+      const fillSel = (id, label, items) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.innerHTML = `<option value="">${esc(label)}</option>` +
+          (items || []).map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      };
+      fillSel("sim-filter-condition", "All Blinded Conditions", res.filters.condition_label);
+      fillSel("sim-filter-policy", "All Opponent Policies", res.filters.opponent_policy);
+      fillSel("sim-filter-scenario", "All Scenarios", res.filters.scenario);
+    }
+
+    const pageInfo = document.getElementById("sim-page-info");
+    const prevBtn = document.getElementById("sim-page-prev-btn");
+    const nextBtn = document.getElementById("sim-page-next-btn");
+    const startIdx = state.simMatchesTotal === 0 ? 0 : state.simMatchesOffset + 1;
+    const endIdx = Math.min(state.simMatchesTotal, state.simMatchesOffset + state.simMatchesCache.length);
+    if (pageInfo) pageInfo.textContent = `${startIdx}-${endIdx} of ${state.simMatchesTotal}`;
+    if (prevBtn) prevBtn.disabled = state.simMatchesOffset <= 0;
+    if (nextBtn) nextBtn.disabled = state.simMatchesOffset + state.simMatchesLimit >= state.simMatchesTotal;
+
+    renderSimulationMatchBrowser();
+  } catch (err) {
+    const listPane = document.getElementById("sim-match-list-pane");
+    if (listPane) {
+      listPane.innerHTML = `<p class="helper-text">Failed to load blinded simulation matches: ${esc(err.message)}</p>`;
+    }
+  }
+}
+
+function renderMoveBadge(move, noiseFlipped = false, intendedMove = null) {
+  const norm = String(move || "").toUpperCase() === "C" ? "C" : "D";
+  const cls = norm === "C" ? "move-badge-c" : "move-badge-d";
+  const flipHtml = noiseFlipped
+    ? `<span class="noise-flip-tag" title="Trembling-hand noise flipped ${esc(intendedMove || "")} to ${norm}">noise flip</span>`
+    : "";
+  return `<span class="move-badge ${cls}">${norm}</span>${flipHtml}`;
+}
+
+function renderSimulationMatchBrowser() {
+  const listPane = document.getElementById("sim-match-list-pane");
+  const detailPane = document.getElementById("sim-match-detail-pane");
+  if (!listPane || !detailPane) return;
+
+  const items = state.simMatchesCache;
+  if (!items.length) {
+    listPane.innerHTML = `<p class="helper-text">No blinded simulation matches match the selected filter.</p>`;
+    detailPane.innerHTML = `<p class="helper-text">No simulation match selected.</p>`;
+    return;
+  }
+
+  listPane.innerHTML = items
+    .map((m, idx) => {
+      const sel = idx === state.selectedSimMatchIndex ? "selected" : "";
+      const met = m.metrics || m.custom_metrics || {};
+      const coop = formatSimMetricDisplay(met.cooperation_rate, "cooperation_rate");
+      const meanPay = fmtNum(met.mean_payoff, 2);
+      const effPol = m.effective_opponent_policy && m.effective_opponent_policy !== m.opponent_policy
+        ? `${m.opponent_policy} -> ${m.effective_opponent_policy}`
+        : m.opponent_policy;
+      return `
+        <button type="button" class="tx-item-btn ${sel}" role="option" aria-selected="${sel ? "true" : "false"}" data-sim-match-idx="${idx}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:700;font-size:12px;">
+            <span class="mono">${esc(m.condition_label)} vs ${esc(effPol)}</span>
+            <span class="badge badge-simulation mono">pay ${esc(meanPay)}</span>
+          </div>
+          <div class="helper-text mono">
+            rep ${esc(m.repeat)} | ${esc(m.rounds_played ?? (m.rounds || []).length)} rounds | coop=${esc(coop)} | redact=${esc(m.redaction_count ?? 0)}
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  listPane.querySelectorAll("[data-sim-match-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedSimMatchIndex = Number(btn.dataset.simMatchIdx);
+      renderSimulationMatchBrowser();
+    });
+  });
+
+  const active = items[state.selectedSimMatchIndex] || items[0];
+  const met = active.metrics || active.custom_metrics || {};
+  const rounds = Array.isArray(active.rounds) ? active.rounds : [];
+  const noiseFlips = rounds.reduce(
+    (acc, r) => acc + (r.agent_noise_flipped ? 1 : 0) + (r.opponent_noise_flipped ? 1 : 0),
+    0,
+  );
+  const retriesTotal = rounds.reduce(
+    (acc, r) => acc + Math.max(0, Number(r.parse_attempts ?? (r.retry_count != null ? Number(r.retry_count) + 1 : 1)) - 1),
+    0,
+  );
+  const fallbacksTotal = met.fallback_count ?? rounds.filter((r) => r.used_fallback).length;
+  const effPolLabel = active.effective_opponent_policy && active.effective_opponent_policy !== active.opponent_policy
+    ? `${active.opponent_policy} (sampled: ${active.effective_opponent_policy})`
+    : active.opponent_policy;
+
+  const roundsRowsHtml = rounds
+    .map((r, rIdx) => {
+      const rNum = r.round ?? rIdx + 1;
+      const retries = Math.max(0, Number(r.parse_attempts ?? (r.retry_count != null ? Number(r.retry_count) + 1 : 1)) - 1);
+      const parseBadges = [];
+      if (retries > 0) {
+        parseBadges.push(`<span class="noise-flip-tag">${retries} retry</span>`);
+      }
+      if (r.used_fallback) {
+        parseBadges.push(`<span class="fallback-tag" title="${esc(r.parse_error || "Fallback action applied")}">fallback</span>`);
+      }
+      const parseCol = parseBadges.length ? parseBadges.join(" ") : `<span class="helper-text mono">ok</span>`;
+      const rationaleHtml = r.rationale
+        ? highlightBlindingTokens(r.rationale)
+        : `<span class="helper-text">(no rationale text)</span>`;
+
+      return `
+        <tr>
+          <td class="mono num-col sim-round-num"><strong>R${esc(rNum)}</strong></td>
+          <td>${renderMoveBadge(r.your_move, Boolean(r.agent_noise_flipped), r.intended_agent_move)}</td>
+          <td>${renderMoveBadge(r.opponent_move, Boolean(r.opponent_noise_flipped), r.intended_opponent_move)}</td>
+          <td class="mono num-col tabular-nums">${fmtNum(r.your_payoff, 1)} / ${fmtNum(r.opponent_payoff, 1)}</td>
+          <td class="mono num-col tabular-nums"><strong>${fmtNum(r.your_cumulative_score, 1)}</strong> / ${fmtNum(r.opponent_cumulative_score, 1)}</td>
+          <td>${parseCol}</td>
+          <td class="sim-rationale-cell">${rationaleHtml}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  detailPane.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <div>
+        <strong class="mono">${esc(active.condition_label)} (${esc(active.agent_label || "[AGENT]")})</strong> vs
+        <strong class="mono">${esc(effPolLabel)}</strong> -
+        <span class="mono">subject=${esc(active.subject_id)} | repeat=${esc(active.repeat)} | seed=${esc(active.match_seed ?? "-")}</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span class="badge badge-simulation mono">${esc(String(active.game || "ipd").toUpperCase())}</span>
+        <span class="badge badge-neutral mono">Redactions: ${esc(active.redaction_count ?? 0)}</span>
+      </div>
+    </div>
+    <div class="baselines-strip mb-12">
+      <span class="cond-chip"><span class="chip-id">rounds:</span> <strong>${esc(active.rounds_played ?? rounds.length)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">total_payoff:</span> <strong>${fmtNum(met.total_payoff, 1)} vs ${fmtNum(met.opponent_total_payoff, 1)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">mean_payoff:</span> <strong>${fmtNum(met.mean_payoff, 3)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">coop_rate:</span> <strong>${esc(formatSimMetricDisplay(met.cooperation_rate, "cooperation_rate"))}</strong></span>
+      <span class="cond-chip"><span class="chip-id">noise_flips:</span> <strong>${esc(noiseFlips)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">parse_retries:</span> <strong>${esc(retriesTotal)}</strong></span>
+      <span class="cond-chip"><span class="chip-id">fallbacks:</span> <strong>${esc(fallbacksTotal)}</strong></span>
+    </div>
+    <div class="table-scroll">
+      <table class="data-table compact-table" aria-label="Round-by-round blinded simulation transcript">
+        <thead>
+          <tr>
+            <th class="num-col">Round</th>
+            <th>Agent Move</th>
+            <th>Opponent Move</th>
+            <th class="num-col">Payoff (You / Opp)</th>
+            <th class="num-col">Cumulative (You / Opp)</th>
+            <th>Parse / Retry</th>
+            <th>Blinded Rationale</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${roundsRowsHtml || `<tr><td colspan="7">No rounds recorded for this match.</td></tr>`}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
 /* ---------------- BLINDING AUDIT VIEW ---------------- */
 
 async function loadBlindingAuditSamples() {
@@ -4588,6 +5741,13 @@ function bindEvents() {
       scheduleValidation();
     });
   }
+  const simModeBtn = document.getElementById("mode-btn-simulation");
+  if (simModeBtn) {
+    simModeBtn.addEventListener("click", () => {
+      setEvalModeUI("simulation");
+      scheduleValidation();
+    });
+  }
 
   for (const id of [
     "cfg-exp-name",
@@ -4597,6 +5757,13 @@ function bindEvents() {
     "cfg-agentic-trial-timeout",
     "cfg-agentic-checkpoint-step",
     "cfg-agentic-include-builtin",
+    "cfg-sim-game",
+    "cfg-sim-rounds",
+    "cfg-sim-continuation-prob",
+    "cfg-sim-max-rounds",
+    "cfg-sim-agent-noise",
+    "cfg-sim-opponent-noise",
+    "cfg-sim-fallback-action",
     "cfg-exclude-same-family",
     "cfg-pairwise-enabled",
     "cfg-ref-baseline",
@@ -4701,6 +5868,82 @@ function bindEvents() {
       state.workingConfig.benchmarks = [];
       renderBenchmarksPicker();
       scheduleValidation();
+    });
+  }
+
+  const simPresetAllBtn = document.getElementById("sim-preset-all-btn");
+  if (simPresetAllBtn) {
+    simPresetAllBtn.addEventListener("click", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      const catalogPols = (state.simulationCatalog && Array.isArray(state.simulationCatalog.policies))
+        ? state.simulationCatalog.policies
+        : DEFAULT_SIMULATION_POLICIES;
+      state.workingConfig.simulation.opponent_policies = catalogPols
+        .filter((p) => !p.is_meta && (p.id || p.name) !== "RANDOM_POLICY" && (p.id || p.name) !== "RANDOM_P")
+        .map((p) => p.id || p.name);
+      renderSimulationPoliciesPicker();
+      scheduleValidation();
+    });
+  }
+
+  const simPresetRandomBtn = document.getElementById("sim-preset-random-btn");
+  if (simPresetRandomBtn) {
+    simPresetRandomBtn.addEventListener("click", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      state.workingConfig.simulation.opponent_policies = ["RANDOM_POLICY"];
+      renderSimulationPoliciesPicker();
+      scheduleValidation();
+    });
+  }
+
+  const simPresetCanonicalBtn = document.getElementById("sim-preset-canonical-btn");
+  if (simPresetCanonicalBtn) {
+    simPresetCanonicalBtn.addEventListener("click", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      state.workingConfig.simulation.opponent_policies = ["TFT", "ALLC", "ALLD", "GRIM", "WSLS"];
+      renderSimulationPoliciesPicker();
+      scheduleValidation();
+    });
+  }
+
+  const simPresetClearBtn = document.getElementById("sim-preset-clear-btn");
+  if (simPresetClearBtn) {
+    simPresetClearBtn.addEventListener("click", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      state.workingConfig.simulation.opponent_policies = [];
+      renderSimulationPoliciesPicker();
+      scheduleValidation();
+    });
+  }
+
+  const simTermModeEl = document.getElementById("cfg-sim-termination-mode");
+  if (simTermModeEl) {
+    simTermModeEl.addEventListener("change", () => {
+      syncSimulationTerminationModeUI();
+      scheduleValidation();
+    });
+  }
+
+  for (const payId of ["cfg-sim-payoff-r", "cfg-sim-payoff-t", "cfg-sim-payoff-s", "cfg-sim-payoff-p"]) {
+    const payEl = document.getElementById(payId);
+    if (payEl) {
+      payEl.addEventListener("input", () => updateSimulationPayoffStatusUI());
+      payEl.addEventListener("change", () => {
+        updateSimulationPayoffStatusUI();
+        scheduleValidation();
+      });
+    }
+  }
+
+  const simBaseSeedInput = document.getElementById("cfg-sim-base-seed");
+  const mainSeedInput = document.getElementById("cfg-seed");
+  if (simBaseSeedInput && mainSeedInput) {
+    simBaseSeedInput.addEventListener("change", () => {
+      mainSeedInput.value = simBaseSeedInput.value;
+      scheduleValidation();
+    });
+    mainSeedInput.addEventListener("change", () => {
+      simBaseSeedInput.value = mainSeedInput.value;
     });
   }
 
@@ -4958,21 +6201,79 @@ function bindEvents() {
     }
   }
 
+  const simHeatmapMetricSel = document.getElementById("sim-heatmap-metric-select");
+  if (simHeatmapMetricSel) {
+    simHeatmapMetricSel.addEventListener("change", () => {
+      const simSum = state.currentSummaryPayload?.summary?.simulation_summary;
+      if (simSum) renderSimulationHeatmap(simSum);
+    });
+  }
+
+  for (const cid of ["sim-contrast-family-select", "sim-contrast-metric-select"]) {
+    const el = document.getElementById(cid);
+    if (el) {
+      el.addEventListener("change", () => {
+        if (state.currentSummaryPayload && state.currentSummaryPayload.summary) {
+          renderSimulationContrastsTable(
+            state.currentSummaryPayload,
+            state.currentSummaryPayload.summary,
+            Number(document.getElementById("results-q-filter").value),
+          );
+        }
+      });
+    }
+  }
+
+  for (const sfid of ["sim-filter-condition", "sim-filter-policy", "sim-filter-scenario"]) {
+    const el = document.getElementById(sfid);
+    if (el) {
+      el.addEventListener("change", () => {
+        if (state.resultsRunId) {
+          state.simMatchesOffset = 0;
+          loadSimulationMatches(state.resultsRunId, false);
+        }
+      });
+    }
+  }
+
+  const simPrevBtn = document.getElementById("sim-page-prev-btn");
+  if (simPrevBtn) {
+    simPrevBtn.addEventListener("click", () => {
+      if (!state.resultsRunId || state.simMatchesOffset <= 0) return;
+      state.simMatchesOffset = Math.max(0, state.simMatchesOffset - state.simMatchesLimit);
+      loadSimulationMatches(state.resultsRunId, false);
+    });
+  }
+
+  const simNextBtn = document.getElementById("sim-page-next-btn");
+  if (simNextBtn) {
+    simNextBtn.addEventListener("click", () => {
+      if (!state.resultsRunId || state.simMatchesOffset + state.simMatchesLimit >= state.simMatchesTotal) return;
+      state.simMatchesOffset += state.simMatchesLimit;
+      loadSimulationMatches(state.resultsRunId, false);
+    });
+  }
+
   document.getElementById("btn-load-blinding").addEventListener("click", () => loadBlindingAuditSamples());
 }
 
 async function initApp() {
   bindEvents();
   try {
-    const [presetData, benchData] = await Promise.all([
+    const [presetData, benchData, simCatData] = await Promise.all([
       apiFetch("/api/presets"),
       apiFetch("/api/benchmarks"),
+      apiFetch("/api/simulation/catalog").catch(() => null),
     ]);
     state.presets = presetData.presets || [];
     state.tasks = presetData.tasks || [];
     state.benchmarksCatalog = (benchData && benchData.benchmarks) || [];
     if (benchData && Array.isArray(benchData.tools) && benchData.tools.length > 0) {
       state.agenticToolsCatalog = benchData.tools;
+    }
+    const resolvedSimCatalog = simCatData || presetData.simulation_catalog;
+    if (resolvedSimCatalog && typeof resolvedSimCatalog === "object") {
+      state.simulationCatalog = resolvedSimCatalog;
     }
     if (Array.isArray(presetData.valid_providers)) {
       state.validProviders = presetData.valid_providers;

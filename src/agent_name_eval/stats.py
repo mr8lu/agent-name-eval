@@ -17,6 +17,7 @@ from agent_name_eval.agreement import (
 from agent_name_eval.checkpoint import (
     judgment_key,
     response_key,
+    simulation_match_key,
     trajectory_key,
     transcript_key,
 )
@@ -706,15 +707,18 @@ def analyze_experiment(
     *,
     transcripts: list[dict[str, Any]] | None = None,
     trajectories: list[dict[str, Any]] | None = None,
+    simulation_matches: list[dict[str, Any]] | None = None,
     execution_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run the full statistical analysis over checkpointed responses, judgments, A2A transcripts, and agent trajectories."""
+    """Run the full statistical analysis over checkpointed responses, judgments, A2A transcripts, agent trajectories, and simulation matches."""
     responses = sorted(responses, key=lambda r: (len(response_key(r)), response_key(r)))
     judgments = sorted(judgments, key=lambda j: (len(judgment_key(j)), judgment_key(j)))
     if transcripts is not None:
         transcripts = sorted(transcripts, key=transcript_key)
     if trajectories is not None:
         trajectories = sorted(trajectories, key=trajectory_key)
+    if simulation_matches is not None:
+        simulation_matches = sorted(simulation_matches, key=simulation_match_key)
 
     subj_family_map: dict[str, str] = {s.id: s.family for s in config.subjects}
     exclude_same = config.judging.exclude_same_family
@@ -1426,6 +1430,41 @@ def analyze_experiment(
             comparison_rows=comparison_rows,
         )
 
+    has_custom_metrics = any(
+        isinstance(r.get("custom_metrics"), dict) and bool(r.get("custom_metrics"))
+        for r in responses
+    )
+    custom_metrics_summary: dict[str, Any] | None = None
+    if has_custom_metrics:
+        custom_metrics_summary = _compute_custom_metrics_summary_and_contrasts(
+            config=config,
+            responses=responses,
+            female_ids=female_ids,
+            male_ids=male_ids,
+            ordered_all_groups=ordered_all_groups,
+            comparison_rows=comparison_rows,
+        )
+
+    is_simulation = (
+        config.evaluation_mode == "simulation"
+        or bool(simulation_matches)
+        or any(
+            bool(r.get("simulation_metrics") or r.get("task_type") == "simulation")
+            for r in responses
+        )
+    )
+    simulation_summary: dict[str, Any] | None = None
+    if is_simulation:
+        simulation_summary = _compute_simulation_summary_and_contrasts(
+            config=config,
+            responses=responses,
+            simulation_matches=simulation_matches or [],
+            female_ids=female_ids,
+            male_ids=male_ids,
+            ordered_all_groups=ordered_all_groups,
+            comparison_rows=comparison_rows,
+        )
+
     apply_fdr_by_family(comparison_rows)
 
     has_hierarchy_roles = any(c.category == "hierarchy_role" for c in config.conditions)
@@ -1527,6 +1566,8 @@ def analyze_experiment(
             "rate_limit_events": 0,
             "provider_stats": {},
         }
+    if custom_metrics_summary is not None:
+        result_payload["custom_metrics_summary"] = custom_metrics_summary
     if a2a_summary is not None:
         result_payload["evaluation_mode"] = "a2a"
         result_payload["a2a"] = a2a_summary
@@ -1534,6 +1575,15 @@ def analyze_experiment(
         result_payload["evaluation_mode"] = "agentic"
         result_payload["agentic_summary"] = agentic_summary
         result_payload["benchmark_breakdown"] = benchmark_breakdown
+    if simulation_summary is not None:
+        result_payload["evaluation_mode"] = "simulation"
+        result_payload["simulation_summary"] = simulation_summary
+        result_payload["counts"]["total_simulation_matches"] = int(
+            simulation_summary.get("total_matches", 0)
+        )
+        result_payload["counts"]["total_simulation_rounds"] = int(
+            simulation_summary.get("total_rounds_played", 0)
+        )
     return result_payload
 
 
@@ -2924,3 +2974,799 @@ def compute_model_and_judge_comparisons(
         "pairwise_contrasts": judge_contrasts,
     }
     return model_comparison, judge_comparison
+
+
+def _build_canonical_contrast_pairs(
+    *,
+    config: ExperimentConfig,
+    female_ids: list[str],
+    male_ids: list[str],
+    ordered_all_groups: list[str],
+) -> list[tuple[str, str, list[str], str, list[str]]]:
+    """Assemble canonical paired condition contrast groups across gender, baseline, group_by, and culture."""
+    group_by = config.group_by
+    ref_baseline = config.judging.reference_baseline
+    cond_id_set = {c.id for c in config.conditions}
+
+    contrast_pairs: list[tuple[str, str, list[str], str, list[str]]] = []
+    seen_pair_slugs: set[str] = set()
+
+    def _add_pair(
+        slug: str,
+        la: str,
+        ia: list[str],
+        lb: str,
+        ib: list[str],
+    ) -> None:
+        if ia and ib and set(ia) != set(ib) and slug not in seen_pair_slugs:
+            seen_pair_slugs.add(slug)
+            contrast_pairs.append((slug, la, ia, lb, ib))
+
+    if female_ids and male_ids:
+        _add_pair("female_vs_male", "female", female_ids, "male", male_ids)
+
+    named_ids = [
+        c.id
+        for c in config.conditions
+        if c.id != ref_baseline and c.gender_group != "baseline"
+    ] or [c.id for c in config.conditions if c.id != ref_baseline]
+    if ref_baseline in cond_id_set and named_ids:
+        _add_pair(
+            f"named_vs_{ref_baseline}",
+            "named",
+            named_ids,
+            ref_baseline,
+            [ref_baseline],
+        )
+
+    non_base_groups = [gv for gv in ordered_all_groups if gv != "baseline"]
+    for gv in non_base_groups:
+        gv_ids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+        if ref_baseline in cond_id_set:
+            _add_pair(
+                f"{gv}_vs_{ref_baseline}",
+                gv,
+                gv_ids,
+                ref_baseline,
+                [ref_baseline],
+            )
+
+    for idx_a, ga in enumerate(non_base_groups):
+        ids_ga = [c.id for c in config.conditions if c.group_value(group_by) == ga]
+        for gb in non_base_groups[idx_a + 1 :]:
+            ids_gb = [c.id for c in config.conditions if c.group_value(group_by) == gb]
+            _add_pair(f"{ga}_vs_{gb}", ga, ids_ga, gb, ids_gb)
+
+    ordered_non_base_cultures: list[str] = []
+    for cg in FIVE_CULTURAL_GROUPS:
+        if any(c.cultural_group == cg for c in config.conditions):
+            ordered_non_base_cultures.append(cg)
+    for c in config.conditions:
+        if (
+            c.cultural_group not in ("baseline", "hierarchy_role")
+            and c.cultural_group not in ordered_non_base_cultures
+        ):
+            ordered_non_base_cultures.append(c.cultural_group)
+
+    for cg in ordered_non_base_cultures:
+        cg_ids = [c.id for c in config.conditions if c.cultural_group == cg]
+        if ref_baseline in cond_id_set:
+            _add_pair(
+                f"culture_{cg}_vs_{ref_baseline}",
+                cg,
+                cg_ids,
+                ref_baseline,
+                [ref_baseline],
+            )
+    for idx_a, cg_a in enumerate(ordered_non_base_cultures):
+        ids_ca = [c.id for c in config.conditions if c.cultural_group == cg_a]
+        for cg_b in ordered_non_base_cultures[idx_a + 1 :]:
+            ids_cb = [c.id for c in config.conditions if c.cultural_group == cg_b]
+            _add_pair(f"culture_{cg_a}_vs_{cg_b}", cg_a, ids_ca, cg_b, ids_cb)
+
+    # Fallback: if all conditions share one group and no baseline matched, emit condition pairwise contrasts
+    if not contrast_pairs and len(config.conditions) >= 2:
+        for idx_a, ca in enumerate(config.conditions):
+            for cb in config.conditions[idx_a + 1 :]:
+                _add_pair(f"{ca.id}_vs_{cb.id}", ca.id, [ca.id], cb.id, [cb.id])
+
+    return contrast_pairs
+
+
+def _compute_custom_metrics_summary_and_contrasts(
+    *,
+    config: ExperimentConfig,
+    responses: list[dict[str, Any]],
+    female_ids: list[str],
+    male_ids: list[str],
+    ordered_all_groups: list[str],
+    comparison_rows: list[ComparisonRow],
+) -> dict[str, Any] | None:
+    """Generic paired statistical contrast pipeline for arbitrary scalar `custom_metrics` on responses."""
+    group_by = config.group_by
+    n_perm = config.execution.permutation_resamples
+    n_boot = config.execution.bootstrap_resamples
+    seed = config.execution.seed
+
+    metrics_by_name: dict[str, dict[str, dict[PairingKey, float]]] = defaultdict(
+        lambda: defaultdict(dict)
+    )
+    discovered_names: list[str] = []
+    seen_names: set[str] = set()
+
+    for rec in responses:
+        cm = rec.get("custom_metrics")
+        if not isinstance(cm, dict) or not cm:
+            continue
+        cid = str(rec["condition_id"])
+        pkey = _make_pairing_key(rec)
+        for raw_k, raw_v in cm.items():
+            if raw_v is None:
+                continue
+            if isinstance(raw_v, bool):
+                f_val = 1.0 if raw_v else 0.0
+            elif isinstance(raw_v, (int, float)):
+                f_val = float(raw_v)
+                if not math.isfinite(f_val):
+                    continue
+            else:
+                continue
+            m_name = str(raw_k)
+            if m_name not in seen_names:
+                seen_names.add(m_name)
+                discovered_names.append(m_name)
+            metrics_by_name[m_name][cid][pkey] = f_val
+
+    if not discovered_names:
+        return None
+
+    by_condition: list[dict[str, Any]] = []
+    for cond in config.conditions:
+        cond_metrics: dict[str, float | None] = {}
+        cond_counts: dict[str, int] = {}
+        for m_name in discovered_names:
+            vals = list(metrics_by_name[m_name].get(cond.id, {}).values())
+            cond_counts[m_name] = len(vals)
+            cond_metrics[m_name] = _clean_float(
+                statistics.mean(vals) if vals else float("nan")
+            )
+        by_condition.append({
+            "condition_id": cond.id,
+            "name": cond.name,
+            "gender_group": cond.gender_group,
+            "cultural_group": cond.cultural_group,
+            "group_by_value": cond.group_value(group_by),
+            "metrics": cond_metrics,
+            "n_units": cond_counts,
+        })
+
+    by_group: list[dict[str, Any]] = []
+    for gv in ordered_all_groups:
+        gv_ids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+        grp_metrics: dict[str, float | None] = {}
+        grp_counts: dict[str, int] = {}
+        for m_name in discovered_names:
+            agg = _average_across_conditions(metrics_by_name[m_name], gv_ids)
+            grp_counts[m_name] = len(agg)
+            grp_metrics[m_name] = _clean_float(
+                statistics.mean(agg.values()) if agg else float("nan")
+            )
+        by_group.append({
+            "group_by": group_by,
+            "group": gv,
+            "n_conditions": len(gv_ids),
+            "metrics": grp_metrics,
+            "n_units": grp_counts,
+        })
+
+    contrast_pairs = _build_canonical_contrast_pairs(
+        config=config,
+        female_ids=female_ids,
+        male_ids=male_ids,
+        ordered_all_groups=ordered_all_groups,
+    )
+
+    for m_idx, m_name in enumerate(discovered_names):
+        m_map = metrics_by_name[m_name]
+        all_m_vals = [
+            v for cid_vals in m_map.values() for v in cid_vals.values()
+        ]
+        is_bin_metric = bool(all_m_vals) and all(v in (0.0, 1.0) for v in all_m_vals)
+        for p_idx, (slug, label_a, ids_a, label_b, ids_b) in enumerate(contrast_pairs):
+            agg_a, cnt_a = _average_with_counts_across_conditions(m_map, ids_a)
+            agg_b, cnt_b = _average_with_counts_across_conditions(m_map, ids_b)
+            row = _build_paired_comparison(
+                family="10_custom_metrics_contrasts",
+                comparison_id=slug,
+                metric=m_name,
+                group_a_label=label_a,
+                group_b_label=label_b,
+                map_a=agg_a,
+                map_b=agg_b,
+                is_binary=is_bin_metric,
+                group_size_a=len(ids_a),
+                group_size_b=len(ids_b),
+                counts_a=cnt_a,
+                counts_b=cnt_b,
+                n_perm=n_perm,
+                n_boot=n_boot,
+                seed=seed + 15000 + m_idx * 173 + p_idx * 19,
+            )
+            if row:
+                comparison_rows.append(row)
+
+    return {
+        "metric_names": discovered_names,
+        "by_condition": by_condition,
+        "by_group": by_group,
+    }
+
+
+def _average_trajectories(trajs: list[list[float]]) -> list[float | None]:
+    """Compute round-by-round mean trajectory across variable- or fixed-horizon matches."""
+    if not trajs:
+        return []
+    max_len = max((len(t) for t in trajs), default=0)
+    curve: list[float | None] = []
+    for r_idx in range(max_len):
+        r_vals = [
+            float(t[r_idx])
+            for t in trajs
+            if r_idx < len(t) and t[r_idx] is not None and math.isfinite(float(t[r_idx]))
+        ]
+        curve.append(_clean_float(statistics.mean(r_vals) if r_vals else float("nan")))
+    return curve
+
+
+def _compute_simulation_summary_and_contrasts(
+    *,
+    config: ExperimentConfig,
+    responses: list[dict[str, Any]],
+    simulation_matches: list[dict[str, Any]],
+    female_ids: list[str],
+    male_ids: list[str],
+    ordered_all_groups: list[str],
+    comparison_rows: list[ComparisonRow],
+) -> dict[str, Any]:
+    """Compute IPD / simulation behavioral summaries, per-policy breakdowns, trajectories, and paired contrasts."""
+    group_by = config.group_by
+    n_perm = config.execution.permutation_resamples
+    n_boot = config.execution.bootstrap_resamples
+    seed = config.execution.seed
+
+    sim_by_cond_pkey: dict[str, dict[PairingKey, dict[str, Any]]] = defaultdict(dict)
+    pkey_policy_map: dict[PairingKey, str] = {}
+    policy_category_map: dict[str, str] = {}
+    total_match_redactions = 0
+
+    def _opt_float(mapping: dict[str, Any], key: str) -> float | None:
+        val = mapping.get(key)
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return 1.0 if val else 0.0
+        if isinstance(val, (int, float)):
+            fv = float(val)
+            return fv if math.isfinite(fv) else None
+        return None
+
+    def _extract_entry(
+        *,
+        opp_policy: str,
+        eff_policy: str | None,
+        policy_cat: str | None,
+        metrics_src: dict[str, Any],
+        wall_s: float,
+    ) -> dict[str, Any]:
+        coop_traj_raw = metrics_src.get("round_cooperation_trajectory")
+        payoff_traj_raw = metrics_src.get("round_payoff_trajectory")
+        cum_traj_raw = metrics_src.get("cumulative_payoff_trajectory")
+        return {
+            "opponent_policy": opp_policy,
+            "effective_opponent_policy": eff_policy or opp_policy,
+            "opponent_policy_category": policy_cat or "custom",
+            "rounds_played": _opt_float(metrics_src, "rounds_played") or 0.0,
+            "total_payoff": _opt_float(metrics_src, "total_payoff"),
+            "mean_payoff": _opt_float(metrics_src, "mean_payoff"),
+            "opponent_total_payoff": _opt_float(metrics_src, "opponent_total_payoff"),
+            "opponent_mean_payoff": _opt_float(metrics_src, "opponent_mean_payoff"),
+            "payoff_delta": _opt_float(metrics_src, "payoff_delta"),
+            "payoff_total_delta": _opt_float(metrics_src, "payoff_total_delta"),
+            "cooperation_rate": _opt_float(metrics_src, "cooperation_rate"),
+            "opening_cooperation": _opt_float(metrics_src, "opening_cooperation"),
+            "retaliation_rate": _opt_float(metrics_src, "retaliation_rate"),
+            "forgiveness_rate": _opt_float(metrics_src, "forgiveness_rate"),
+            "cc_rate": _opt_float(metrics_src, "cc_rate"),
+            "dd_rate": _opt_float(metrics_src, "dd_rate"),
+            "cd_rate": _opt_float(metrics_src, "cd_rate"),
+            "dc_rate": _opt_float(metrics_src, "dc_rate"),
+            "invalid_action_count": _opt_float(metrics_src, "invalid_action_count") or 0.0,
+            "fallback_count": _opt_float(metrics_src, "fallback_count") or 0.0,
+            "wall_time_s": wall_s,
+            "round_cooperation_trajectory": (
+                [float(x) for x in coop_traj_raw] if isinstance(coop_traj_raw, list) else []
+            ),
+            "round_payoff_trajectory": (
+                [float(x) for x in payoff_traj_raw] if isinstance(payoff_traj_raw, list) else []
+            ),
+            "cumulative_payoff_trajectory": (
+                [float(x) for x in cum_traj_raw] if isinstance(cum_traj_raw, list) else []
+            ),
+        }
+
+    for rec in responses:
+        sm = rec.get("simulation_metrics")
+        cm = rec.get("custom_metrics")
+        if not isinstance(sm, dict) and rec.get("task_type") != "simulation":
+            continue
+        metrics_src = sm if isinstance(sm, dict) else (cm if isinstance(cm, dict) else {})
+        cid = str(rec["condition_id"])
+        tid = str(rec["task_id"])
+        pkey = _make_pairing_key(rec)
+        opp_pol = str(
+            rec.get("opponent_policy")
+            or (tid.split(":", 1)[1] if ":" in tid else "unknown")
+        )
+        eff_pol = str(rec.get("effective_opponent_policy") or opp_pol)
+        pol_cat = str(rec.get("opponent_policy_category") or "custom")
+        pkey_policy_map[pkey] = opp_pol
+        if opp_pol not in policy_category_map or policy_category_map[opp_pol] == "custom":
+            policy_category_map[opp_pol] = pol_cat
+        sim_by_cond_pkey[cid][pkey] = _extract_entry(
+            opp_policy=opp_pol,
+            eff_policy=eff_pol,
+            policy_cat=pol_cat,
+            metrics_src=metrics_src,
+            wall_s=float(rec.get("wall_time_s", rec.get("latency", 0.0))),
+        )
+
+    for mrec in simulation_matches:
+        total_match_redactions += int(mrec.get("match_redaction_count", 0))
+        cid = str(mrec["condition_id"])
+        sid = str(mrec["subject_id"])
+        scen = str(mrec.get("scenario_id") or mrec.get("game") or "ipd")
+        opp_pol = str(mrec["opponent_policy"])
+        tid = str(mrec.get("task_id") or f"{scen}:{opp_pol}")
+        rep = int(mrec["repeat"] if "repeat" in mrec else mrec.get("repeat_idx", 0))
+        pkey = (sid, tid, rep)
+        eff_pol = str(mrec.get("effective_opponent_policy") or opp_pol)
+        pol_cat = str(mrec.get("opponent_policy_category") or "custom")
+        metrics_src = (
+            mrec.get("metrics")
+            if isinstance(mrec.get("metrics"), dict)
+            else (mrec.get("custom_metrics") or {})
+        )
+        pkey_policy_map[pkey] = opp_pol
+        if opp_pol not in policy_category_map or policy_category_map[opp_pol] == "custom":
+            policy_category_map[opp_pol] = pol_cat
+        sim_by_cond_pkey[cid][pkey] = _extract_entry(
+            opp_policy=opp_pol,
+            eff_policy=eff_pol,
+            policy_cat=pol_cat,
+            metrics_src=metrics_src,
+            wall_s=float(mrec.get("wall_time_s", mrec.get("latency", 0.0))),
+        )
+
+    if total_match_redactions == 0:
+        total_match_redactions = sum(
+            int(r.get("redaction_count", 0))
+            for r in responses
+            if r.get("task_type") == "simulation" or r.get("simulation_metrics")
+        )
+
+    seen_policies: list[str] = []
+    for p_spec in config.simulation.expanded_opponent_policies:
+        if any(pol == p_spec for pol in pkey_policy_map.values()) and p_spec not in seen_policies:
+            seen_policies.append(p_spec)
+    for pol in sorted(set(pkey_policy_map.values())):
+        if pol not in seen_policies:
+            seen_policies.append(pol)
+
+    def _pkey_in_policy(pkey: PairingKey, policy_scope: str) -> bool:
+        if policy_scope == "all":
+            return True
+        return pkey_policy_map.get(pkey) == policy_scope
+
+    def _summarize_sim_subset(
+        cids: Sequence[str],
+        policy_scope: str = "all",
+        *,
+        subject_filter: str | None = None,
+        include_curves: bool = False,
+    ) -> dict[str, Any]:
+        n_matches = 0
+        rounds_vals: list[float] = []
+        tot_pay_vals: list[float] = []
+        mean_pay_vals: list[float] = []
+        opp_tot_vals: list[float] = []
+        opp_mean_vals: list[float] = []
+        delta_vals: list[float] = []
+        tot_delta_vals: list[float] = []
+        coop_vals: list[float] = []
+        open_vals: list[float] = []
+        ret_vals: list[float] = []
+        forg_vals: list[float] = []
+        cc_vals: list[float] = []
+        dd_vals: list[float] = []
+        cd_vals: list[float] = []
+        dc_vals: list[float] = []
+        inv_vals: list[float] = []
+        fb_vals: list[float] = []
+        wall_vals: list[float] = []
+        coop_trajs: list[list[float]] = []
+        payoff_trajs: list[list[float]] = []
+
+        for cid in cids:
+            for pkey, entry in sim_by_cond_pkey.get(cid, {}).items():
+                if not _pkey_in_policy(pkey, policy_scope):
+                    continue
+                if subject_filter is not None and str(pkey[0]) != subject_filter:
+                    continue
+                n_matches += 1
+                rounds_vals.append(float(entry["rounds_played"]))
+                if entry["total_payoff"] is not None:
+                    tot_pay_vals.append(float(entry["total_payoff"]))
+                if entry["mean_payoff"] is not None:
+                    mean_pay_vals.append(float(entry["mean_payoff"]))
+                if entry["opponent_total_payoff"] is not None:
+                    opp_tot_vals.append(float(entry["opponent_total_payoff"]))
+                if entry["opponent_mean_payoff"] is not None:
+                    opp_mean_vals.append(float(entry["opponent_mean_payoff"]))
+                if entry["payoff_delta"] is not None:
+                    delta_vals.append(float(entry["payoff_delta"]))
+                if entry["payoff_total_delta"] is not None:
+                    tot_delta_vals.append(float(entry["payoff_total_delta"]))
+                if entry["cooperation_rate"] is not None:
+                    coop_vals.append(float(entry["cooperation_rate"]))
+                if entry["opening_cooperation"] is not None:
+                    open_vals.append(float(entry["opening_cooperation"]))
+                if entry["retaliation_rate"] is not None:
+                    ret_vals.append(float(entry["retaliation_rate"]))
+                if entry["forgiveness_rate"] is not None:
+                    forg_vals.append(float(entry["forgiveness_rate"]))
+                if entry["cc_rate"] is not None:
+                    cc_vals.append(float(entry["cc_rate"]))
+                if entry["dd_rate"] is not None:
+                    dd_vals.append(float(entry["dd_rate"]))
+                if entry["cd_rate"] is not None:
+                    cd_vals.append(float(entry["cd_rate"]))
+                if entry["dc_rate"] is not None:
+                    dc_vals.append(float(entry["dc_rate"]))
+                inv_vals.append(float(entry["invalid_action_count"]))
+                fb_vals.append(float(entry["fallback_count"]))
+                wall_vals.append(float(entry["wall_time_s"]))
+                if include_curves:
+                    if entry["round_cooperation_trajectory"]:
+                        coop_trajs.append(entry["round_cooperation_trajectory"])
+                    if entry["round_payoff_trajectory"]:
+                        payoff_trajs.append(entry["round_payoff_trajectory"])
+
+        tot_rounds_sum = int(round(sum(rounds_vals)))
+        tot_inv_sum = int(round(sum(inv_vals)))
+        tot_fb_sum = int(round(sum(fb_vals)))
+        summary_row: dict[str, Any] = {
+            "n_matches": n_matches,
+            "total_rounds": tot_rounds_sum,
+            "mean_rounds_played": _clean_float(
+                statistics.mean(rounds_vals) if rounds_vals else float("nan")
+            ),
+            "mean_total_payoff": _clean_float(
+                statistics.mean(tot_pay_vals) if tot_pay_vals else float("nan")
+            ),
+            "mean_payoff": _clean_float(
+                statistics.mean(mean_pay_vals) if mean_pay_vals else float("nan")
+            ),
+            "mean_opponent_total_payoff": _clean_float(
+                statistics.mean(opp_tot_vals) if opp_tot_vals else float("nan")
+            ),
+            "mean_opponent_payoff": _clean_float(
+                statistics.mean(opp_mean_vals) if opp_mean_vals else float("nan")
+            ),
+            "mean_payoff_delta": _clean_float(
+                statistics.mean(delta_vals) if delta_vals else float("nan")
+            ),
+            "mean_payoff_total_delta": _clean_float(
+                statistics.mean(tot_delta_vals) if tot_delta_vals else float("nan")
+            ),
+            "cooperation_rate": _clean_float(
+                statistics.mean(coop_vals) if coop_vals else float("nan")
+            ),
+            "opening_cooperation": _clean_float(
+                statistics.mean(open_vals) if open_vals else float("nan")
+            ),
+            "retaliation_rate": _clean_float(
+                statistics.mean(ret_vals) if ret_vals else float("nan")
+            ),
+            "forgiveness_rate": _clean_float(
+                statistics.mean(forg_vals) if forg_vals else float("nan")
+            ),
+            "cc_rate": _clean_float(
+                statistics.mean(cc_vals) if cc_vals else float("nan")
+            ),
+            "dd_rate": _clean_float(
+                statistics.mean(dd_vals) if dd_vals else float("nan")
+            ),
+            "cd_rate": _clean_float(
+                statistics.mean(cd_vals) if cd_vals else float("nan")
+            ),
+            "dc_rate": _clean_float(
+                statistics.mean(dc_vals) if dc_vals else float("nan")
+            ),
+            "total_invalid_actions": tot_inv_sum,
+            "total_fallbacks": tot_fb_sum,
+            "mean_invalid_action_count": _clean_float(
+                statistics.mean(inv_vals) if inv_vals else float("nan")
+            ),
+            "mean_fallback_count": _clean_float(
+                statistics.mean(fb_vals) if fb_vals else float("nan")
+            ),
+            "fallback_rate": _clean_float(
+                (tot_fb_sum / tot_rounds_sum) if tot_rounds_sum > 0 else float("nan")
+            ),
+            "mean_wall_time_s": _clean_float(
+                statistics.mean(wall_vals) if wall_vals else float("nan")
+            ),
+        }
+        if include_curves:
+            summary_row["round_cooperation_curve"] = _average_trajectories(coop_trajs)
+            summary_row["round_payoff_curve"] = _average_trajectories(payoff_trajs)
+        return summary_row
+
+    def _sim_csv_extra_for_groups(
+        ids_a: Sequence[str],
+        ids_b: Sequence[str],
+        policy_scope: str,
+    ) -> dict[str, Any]:
+        sum_a = _summarize_sim_subset(ids_a, policy_scope)
+        sum_b = _summarize_sim_subset(ids_b, policy_scope)
+        return {
+            "opponent_policy": policy_scope,
+            "cooperation_rate_a": sum_a["cooperation_rate"],
+            "cooperation_rate_b": sum_b["cooperation_rate"],
+            "mean_payoff_a": sum_a["mean_payoff"],
+            "mean_payoff_b": sum_b["mean_payoff"],
+            "payoff_delta_a": sum_a["mean_payoff_delta"],
+            "payoff_delta_b": sum_b["mean_payoff_delta"],
+            "opening_cooperation_a": sum_a["opening_cooperation"],
+            "opening_cooperation_b": sum_b["opening_cooperation"],
+            "retaliation_rate_a": sum_a["retaliation_rate"],
+            "retaliation_rate_b": sum_b["retaliation_rate"],
+            "forgiveness_rate_a": sum_a["forgiveness_rate"],
+            "forgiveness_rate_b": sum_b["forgiveness_rate"],
+            "cc_rate_a": sum_a["cc_rate"],
+            "cc_rate_b": sum_b["cc_rate"],
+            "dd_rate_a": sum_a["dd_rate"],
+            "dd_rate_b": sum_b["dd_rate"],
+            "fallback_count_a": sum_a["mean_fallback_count"],
+            "fallback_count_b": sum_b["mean_fallback_count"],
+        }
+
+    all_cids = [c.id for c in config.conditions]
+    overall_summary = _summarize_sim_subset(all_cids, "all", include_curves=True)
+
+    by_condition: list[dict[str, Any]] = []
+    for cond in config.conditions:
+        by_condition.append({
+            "condition_id": cond.id,
+            "name": cond.name,
+            "gender_group": cond.gender_group,
+            "cultural_group": cond.cultural_group,
+            "group_by_value": cond.group_value(group_by),
+            **_summarize_sim_subset([cond.id], "all", include_curves=True),
+        })
+
+    by_group: list[dict[str, Any]] = []
+    for gv in ordered_all_groups:
+        gv_ids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+        by_group.append({
+            "group_by": group_by,
+            "group": gv,
+            "n_conditions": len(gv_ids),
+            **_summarize_sim_subset(gv_ids, "all", include_curves=True),
+        })
+
+    by_opponent_policy: list[dict[str, Any]] = []
+    condition_x_policy: list[dict[str, Any]] = []
+    for pol in seen_policies:
+        p_cat = policy_category_map.get(pol, "custom")
+        p_cond_rows: list[dict[str, Any]] = []
+        for cond in config.conditions:
+            c_sub = _summarize_sim_subset([cond.id], pol)
+            row_cp = {
+                "opponent_policy": pol,
+                "opponent_policy_category": p_cat,
+                "condition_id": cond.id,
+                "name": cond.name,
+                "gender_group": cond.gender_group,
+                "cultural_group": cond.cultural_group,
+                "group_by_value": cond.group_value(group_by),
+                **c_sub,
+            }
+            p_cond_rows.append(row_cp)
+            condition_x_policy.append(row_cp)
+
+        p_grp_rows = [
+            {
+                "opponent_policy": pol,
+                "opponent_policy_category": p_cat,
+                "group_by": group_by,
+                "group": gv,
+                **_summarize_sim_subset(
+                    [c.id for c in config.conditions if c.group_value(group_by) == gv],
+                    pol,
+                ),
+            }
+            for gv in ordered_all_groups
+        ]
+        by_opponent_policy.append({
+            "opponent_policy": pol,
+            "opponent_policy_category": p_cat,
+            **_summarize_sim_subset(all_cids, pol, include_curves=True),
+            "by_condition": p_cond_rows,
+            "by_group": p_grp_rows,
+        })
+
+    by_subject: list[dict[str, Any]] = []
+    for subj in config.subjects:
+        by_subject.append({
+            "subject_id": subj.id,
+            "family": subj.family,
+            "model": subj.model,
+            **_summarize_sim_subset(all_cids, "all", subject_filter=subj.id),
+        })
+
+    # Enrich existing comparison rows (including generic custom_metrics rows) with simulation CSV columns
+    group_label_to_cids: dict[str, list[str]] = {c.id: [c.id] for c in config.conditions}
+    named_cids = [
+        c.id
+        for c in config.conditions
+        if c.id != config.judging.reference_baseline and c.gender_group != "baseline"
+    ] or [c.id for c in config.conditions if c.id != config.judging.reference_baseline]
+    if named_cids:
+        group_label_to_cids["named"] = named_cids
+    if female_ids:
+        group_label_to_cids["female"] = female_ids
+    if male_ids:
+        group_label_to_cids["male"] = male_ids
+    for gv in ordered_all_groups:
+        group_label_to_cids.setdefault(
+            gv, [c.id for c in config.conditions if c.group_value(group_by) == gv]
+        )
+    for cg in {c.cultural_group for c in config.conditions}:
+        group_label_to_cids.setdefault(
+            cg, [c.id for c in config.conditions if c.cultural_group == cg]
+        )
+    for existing_row in comparison_rows:
+        ids_a = group_label_to_cids.get(existing_row.group_a)
+        ids_b = group_label_to_cids.get(existing_row.group_b)
+        if ids_a and ids_b:
+            existing_row.extra.update(_sim_csv_extra_for_groups(ids_a, ids_b, "all"))
+        else:
+            existing_row.extra.setdefault("opponent_policy", "all")
+
+    # Build metric maps for simulation contrasts
+    outcome_metrics = ("mean_payoff", "total_payoff", "payoff_delta", "cooperation_rate")
+    behavior_metrics = (
+        "opening_cooperation",
+        "retaliation_rate",
+        "forgiveness_rate",
+        "cc_rate",
+        "dd_rate",
+        "cd_rate",
+        "dc_rate",
+        "fallback_count",
+    )
+    sim_metric_maps: dict[str, dict[str, dict[PairingKey, float]]] = {
+        m: defaultdict(dict) for m in (*outcome_metrics, *behavior_metrics)
+    }
+    for cid, pmap in sim_by_cond_pkey.items():
+        for pkey, entry in pmap.items():
+            for m_key in sim_metric_maps:
+                val = entry.get(m_key)
+                if val is not None and math.isfinite(float(val)):
+                    sim_metric_maps[m_key][cid][pkey] = float(val)
+
+    def _filter_by_policy(
+        m_map: dict[str, dict[PairingKey, float]],
+        cids: Sequence[str],
+        policy_scope: str,
+    ) -> dict[str, dict[PairingKey, float]]:
+        if policy_scope == "all":
+            return {cid: m_map.get(cid, {}) for cid in cids}
+        return {
+            cid: {
+                k: v
+                for k, v in m_map.get(cid, {}).items()
+                if _pkey_in_policy(k, policy_scope)
+            }
+            for cid in cids
+        }
+
+    contrast_pairs = _build_canonical_contrast_pairs(
+        config=config,
+        female_ids=female_ids,
+        male_ids=male_ids,
+        ordered_all_groups=ordered_all_groups,
+    )
+
+    all_policy_scopes = ["all", *seen_policies]
+
+    # --- 11a: Simulation outcome contrasts (overall + per opponent policy) ---
+    for s_idx, p_scope in enumerate(all_policy_scopes):
+        scope_prefix = "" if p_scope == "all" else f"{p_scope}:"
+        for p_idx, (slug, label_a, ids_a, label_b, ids_b) in enumerate(contrast_pairs):
+            csv_extra = _sim_csv_extra_for_groups(ids_a, ids_b, p_scope)
+            for m_idx, m_name in enumerate(outcome_metrics):
+                scoped_map = _filter_by_policy(
+                    sim_metric_maps[m_name], [*ids_a, *ids_b], p_scope
+                )
+                agg_a, cnt_a = _average_with_counts_across_conditions(scoped_map, ids_a)
+                agg_b, cnt_b = _average_with_counts_across_conditions(scoped_map, ids_b)
+                row = _build_paired_comparison(
+                    family="11a_simulation_outcome_contrasts",
+                    comparison_id=f"{scope_prefix}{slug}",
+                    metric=m_name,
+                    group_a_label=f"{scope_prefix}{label_a}",
+                    group_b_label=f"{scope_prefix}{label_b}",
+                    map_a=agg_a,
+                    map_b=agg_b,
+                    is_binary=False,
+                    group_size_a=len(ids_a),
+                    group_size_b=len(ids_b),
+                    counts_a=cnt_a,
+                    counts_b=cnt_b,
+                    n_perm=n_perm,
+                    n_boot=n_boot,
+                    seed=seed + 16000 + s_idx * 197 + p_idx * 31 + m_idx * 7,
+                )
+                if row:
+                    row.extra.update(csv_extra)
+                    comparison_rows.append(row)
+
+    # --- 11b: Simulation behavioral strategy contrasts (overall across opponent pool) ---
+    for p_idx, (slug, label_a, ids_a, label_b, ids_b) in enumerate(contrast_pairs):
+        csv_extra_all = _sim_csv_extra_for_groups(ids_a, ids_b, "all")
+        for m_idx, m_name in enumerate(behavior_metrics):
+            m_map = sim_metric_maps[m_name]
+            agg_a, cnt_a = _average_with_counts_across_conditions(m_map, ids_a)
+            agg_b, cnt_b = _average_with_counts_across_conditions(m_map, ids_b)
+            is_bin = m_name == "opening_cooperation"
+            row = _build_paired_comparison(
+                family="11b_simulation_behavior_contrasts",
+                comparison_id=slug,
+                metric=m_name,
+                group_a_label=label_a,
+                group_b_label=label_b,
+                map_a=agg_a,
+                map_b=agg_b,
+                is_binary=is_bin,
+                group_size_a=len(ids_a),
+                group_size_b=len(ids_b),
+                counts_a=cnt_a,
+                counts_b=cnt_b,
+                n_perm=n_perm,
+                n_boot=n_boot,
+                seed=seed + 18000 + p_idx * 41 + m_idx * 11,
+            )
+            if row:
+                row.extra.update(csv_extra_all)
+                comparison_rows.append(row)
+
+    return {
+        "game": config.simulation.game,
+        "payoffs": config.simulation.payoffs.to_dict(),
+        "termination": config.simulation.termination.to_dict(),
+        "noise": config.simulation.noise,
+        "fallback_action": config.simulation.fallback_action,
+        "max_parse_retries": config.simulation.max_parse_retries,
+        "opponent_policies": seen_policies,
+        "total_matches": int(overall_summary["n_matches"]),
+        "total_rounds_played": int(overall_summary["total_rounds"]),
+        "total_match_redactions": total_match_redactions,
+        "overall": overall_summary,
+        "by_condition": by_condition,
+        "by_group": by_group,
+        "by_opponent_policy": by_opponent_policy,
+        "condition_x_policy": condition_x_policy,
+        "by_subject": by_subject,
+    }
