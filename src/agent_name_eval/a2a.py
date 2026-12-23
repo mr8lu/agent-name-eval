@@ -12,6 +12,7 @@ import time
 from typing import Any
 import httpx
 
+from agent_name_eval.concurrency import build_http_limits
 from agent_name_eval.config import (
     ModelSpec,
     NameCondition,
@@ -1093,6 +1094,7 @@ class HttpA2ATransport(A2ATransport):
         headers: dict[str, str] | None = None,
         client: httpx.AsyncClient | None = None,
         verify_ssl: bool = True,
+        max_connections: int = 32,
     ) -> None:
         if not isinstance(endpoint_url, str) or not (
             endpoint_url.startswith("http://") or endpoint_url.startswith("https://")
@@ -1109,6 +1111,7 @@ class HttpA2ATransport(A2ATransport):
         self._client = client or httpx.AsyncClient(
             timeout=timeout_s,
             verify=build_ssl_context(verify_ssl),
+            limits=build_http_limits(max_connections),
         )
         self._discovered_rpc_url: str | None = None
 

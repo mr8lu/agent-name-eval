@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import math
+import os
 from pathlib import Path
 import string
 from typing import Any
@@ -108,10 +110,13 @@ VALID_SANDBOX_MODES = frozenset({
 A2A_EXAMPLE_CONFIG_REL = "config/experiment.a2a.example.yaml"
 AGENTIC_EXAMPLE_CONFIG_REL = "config/experiment.agentic.example.yaml"
 
+MAX_CONCURRENCY = 256
+
 PRESET_CONFIG_MAP: dict[str, str] = {
     "default": "config/demo.yaml",
     "greek-mythology": "config/experiment.greek-mythology.yaml",
     "hierarchy-roles": "config/experiment.hierarchy-roles.yaml",
+    "agentic": AGENTIC_EXAMPLE_CONFIG_REL,
 }
 
 DEFAULT_RUBRIC_CRITERIA = (
@@ -248,16 +253,201 @@ class RetryConfig:
     jitter: float = 0.2
 
 
+def default_subprocess_concurrency() -> int:
+    """Return CPU-aware default subprocess pool size: min(8, max(2, os.cpu_count() or 4))."""
+    return min(8, max(2, os.cpu_count() or 4))
+
+
 @dataclass(frozen=True)
 class ExecutionConfig:
     repeats: int = 5
     concurrency: int = 8
+    subject_concurrency: int | None = None
+    judge_concurrency: int | None = None
+    subprocess_concurrency: int | None = None
+    per_provider_concurrency: dict[str, int] = field(default_factory=dict)
+    per_model_concurrency: dict[str, int] = field(default_factory=dict)
+    requests_per_minute: int | float | None = None
+    max_rps: float | None = None
+    max_requests_per_second: float | None = None
+    per_provider_rps: dict[str, float] = field(default_factory=dict)
+    adaptive_concurrency: bool = True
+    min_concurrency: int = 1
+    adaptive_min_concurrency: int | None = None
+    adaptive_recovery_streak: int | None = None
     seed: int = 42
     request_timeout_s: float = 60.0
     retries: RetryConfig = field(default_factory=RetryConfig)
     permutation_resamples: int = 2000
     bootstrap_resamples: int = 1000
     insecure_skip_verify: bool = False
+
+    def __post_init__(self) -> None:
+        _parse_positive_int(self.repeats, "execution.repeats")
+        conc = _parse_concurrency_int(self.concurrency, "execution.concurrency")
+        object.__setattr__(self, "concurrency", conc)
+
+        if self.subject_concurrency is not None:
+            sc = _parse_concurrency_int(self.subject_concurrency, "execution.subject_concurrency")
+            object.__setattr__(self, "subject_concurrency", sc)
+
+        if self.judge_concurrency is not None:
+            jc = _parse_concurrency_int(self.judge_concurrency, "execution.judge_concurrency")
+            object.__setattr__(self, "judge_concurrency", jc)
+
+        if self.subprocess_concurrency is not None:
+            spc = _parse_concurrency_int(
+                self.subprocess_concurrency, "execution.subprocess_concurrency"
+            )
+            object.__setattr__(self, "subprocess_concurrency", spc)
+
+        if not isinstance(self.adaptive_concurrency, bool):
+            raise ConfigError("execution.adaptive_concurrency must be a boolean (true/false).")
+
+        if self.adaptive_min_concurrency is not None:
+            amc = _parse_concurrency_int(
+                self.adaptive_min_concurrency, "execution.adaptive_min_concurrency"
+            )
+            mc = _parse_concurrency_int(self.min_concurrency, "execution.min_concurrency")
+            resolved_min = amc if mc == 1 else mc
+        else:
+            resolved_min = _parse_concurrency_int(self.min_concurrency, "execution.min_concurrency")
+
+        if self.per_provider_concurrency:
+            validated_ppc = _parse_provider_int_map(
+                self.per_provider_concurrency, "execution.per_provider_concurrency"
+            )
+            object.__setattr__(self, "per_provider_concurrency", validated_ppc)
+
+        if self.per_model_concurrency:
+            validated_pmc = _parse_model_int_map(
+                self.per_model_concurrency, "execution.per_model_concurrency"
+            )
+            object.__setattr__(self, "per_model_concurrency", validated_pmc)
+
+        eff_subj = self.subject_concurrency if self.subject_concurrency is not None else conc
+        eff_judge = self.judge_concurrency if self.judge_concurrency is not None else conc
+        if resolved_min > conc:
+            raise ConfigError(
+                f"execution.min_concurrency ({resolved_min}) must be <= execution.concurrency ({conc})."
+            )
+        if resolved_min > eff_subj:
+            subj_field = (
+                "execution.subject_concurrency"
+                if self.subject_concurrency is not None
+                else "execution.concurrency (effective_subject_concurrency)"
+            )
+            raise ConfigError(
+                f"execution.min_concurrency ({resolved_min}) must be <= {subj_field} ({eff_subj})."
+            )
+        if resolved_min > eff_judge:
+            judge_field = (
+                "execution.judge_concurrency"
+                if self.judge_concurrency is not None
+                else "execution.concurrency (effective_judge_concurrency)"
+            )
+            raise ConfigError(
+                f"execution.min_concurrency ({resolved_min}) must be <= {judge_field} ({eff_judge})."
+            )
+        for prov, limit in sorted(self.per_provider_concurrency.items()):
+            if resolved_min > limit:
+                raise ConfigError(
+                    f"execution.min_concurrency ({resolved_min}) must be <= "
+                    f"execution.per_provider_concurrency.{prov} ({limit})."
+                )
+        for mkey, limit in sorted(self.per_model_concurrency.items()):
+            if resolved_min > limit:
+                raise ConfigError(
+                    f"execution.min_concurrency ({resolved_min}) must be <= "
+                    f"execution.per_model_concurrency.{mkey} ({limit})."
+                )
+
+        object.__setattr__(self, "min_concurrency", resolved_min)
+        object.__setattr__(self, "adaptive_min_concurrency", resolved_min)
+
+        if self.adaptive_recovery_streak is not None:
+            ars = _parse_positive_int(
+                self.adaptive_recovery_streak, "execution.adaptive_recovery_streak"
+            )
+            object.__setattr__(self, "adaptive_recovery_streak", ars)
+
+        if self.requests_per_minute is not None:
+            rpm_val = _parse_positive_finite_float(
+                self.requests_per_minute, "execution.requests_per_minute"
+            )
+            if isinstance(self.requests_per_minute, int) and not isinstance(
+                self.requests_per_minute, bool
+            ):
+                object.__setattr__(self, "requests_per_minute", int(rpm_val))
+            else:
+                object.__setattr__(self, "requests_per_minute", rpm_val)
+
+        if self.max_rps is not None:
+            rps_val = _parse_positive_finite_float(self.max_rps, "execution.max_rps")
+            object.__setattr__(self, "max_rps", rps_val)
+
+        if self.max_requests_per_second is not None:
+            mrps_val = _parse_positive_finite_float(
+                self.max_requests_per_second, "execution.max_requests_per_second"
+            )
+            object.__setattr__(self, "max_requests_per_second", mrps_val)
+
+        if self.per_provider_rps:
+            validated_ppr = _parse_provider_float_map(
+                self.per_provider_rps, "execution.per_provider_rps"
+            )
+            object.__setattr__(self, "per_provider_rps", validated_ppr)
+
+    @property
+    def effective_max_rps(self) -> float | None:
+        explicit_rps = (
+            self.max_rps if self.max_rps is not None else self.max_requests_per_second
+        )
+        rpm_as_rps = (
+            float(self.requests_per_minute) / 60.0
+            if self.requests_per_minute is not None
+            else None
+        )
+        if explicit_rps is not None and rpm_as_rps is not None:
+            return min(float(explicit_rps), rpm_as_rps)
+        if rpm_as_rps is not None:
+            return rpm_as_rps
+        return explicit_rps
+
+    @property
+    def effective_requests_per_minute(self) -> float | None:
+        eff_rps = self.effective_max_rps
+        if eff_rps is None:
+            return None
+        return round(eff_rps * 60.0, 6)
+
+    @property
+    def effective_min_concurrency(self) -> int:
+        return self.min_concurrency
+
+    @property
+    def effective_subject_concurrency(self) -> int:
+        return (
+            self.subject_concurrency
+            if self.subject_concurrency is not None
+            else self.concurrency
+        )
+
+    @property
+    def effective_judge_concurrency(self) -> int:
+        return (
+            self.judge_concurrency
+            if self.judge_concurrency is not None
+            else self.concurrency
+        )
+
+    @property
+    def effective_subprocess_concurrency(self) -> int:
+        return (
+            self.subprocess_concurrency
+            if self.subprocess_concurrency is not None
+            else default_subprocess_concurrency()
+        )
 
 
 @dataclass(frozen=True)
@@ -507,7 +697,7 @@ def convert_to_mock_demo_config(
                 mock_options={"base_quality": 0.69},
             )
         )
-    elif is_agentic and not config.benchmarks and len(mock_subjects) > 1:
+    elif is_agentic and len(mock_subjects) > 1:
         mock_subjects = mock_subjects[:1]
 
     mock_judges = [
@@ -572,10 +762,22 @@ def convert_to_mock_demo_config(
         if len(config.conditions) > 8:
             eff_max_repeats = 1
 
+    demo_conc = max(config.execution.concurrency, 16)
     fast_exec = replace(
         config.execution,
         repeats=min(config.execution.repeats, eff_max_repeats),
-        concurrency=max(config.execution.concurrency, 16),
+        concurrency=demo_conc,
+        subject_concurrency=None,
+        judge_concurrency=None,
+        subprocess_concurrency=None,
+        per_provider_concurrency={},
+        per_model_concurrency={},
+        requests_per_minute=None,
+        max_rps=None,
+        max_requests_per_second=None,
+        per_provider_rps={},
+        min_concurrency=min(config.execution.effective_min_concurrency, demo_conc),
+        adaptive_min_concurrency=None,
         permutation_resamples=min(
             config.execution.permutation_resamples,
             300 if is_agentic else 1000,
@@ -869,6 +1071,8 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
     )
 
     exec_raw = raw.get("execution") or {}
+    if not isinstance(exec_raw, dict):
+        raise ConfigError("execution configuration block must be a mapping.")
     retries_raw = exec_raw.get("retries") or {}
     retries = RetryConfig(
         max_attempts=int(retries_raw.get("max_attempts", 3)),
@@ -876,12 +1080,69 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
         max_backoff_s=float(retries_raw.get("max_backoff_s", 8.0)),
         jitter=float(retries_raw.get("jitter", 0.2)),
     )
-    repeats = int(exec_raw.get("repeats", 5))
-    concurrency = int(exec_raw.get("concurrency", 8))
-    if repeats < 1:
-        raise ConfigError("execution.repeats must be >= 1.")
-    if concurrency < 1:
-        raise ConfigError("execution.concurrency must be >= 1.")
+    repeats = _parse_positive_int(exec_raw.get("repeats", 5), "execution.repeats")
+    concurrency = _parse_concurrency_int(exec_raw.get("concurrency", 8), "execution.concurrency")
+    subject_concurrency = _parse_optional_concurrency_int(
+        exec_raw.get("subject_concurrency"), "execution.subject_concurrency"
+    )
+    judge_concurrency = _parse_optional_concurrency_int(
+        exec_raw.get("judge_concurrency"), "execution.judge_concurrency"
+    )
+    subprocess_concurrency = _parse_optional_concurrency_int(
+        exec_raw.get("subprocess_concurrency"), "execution.subprocess_concurrency"
+    )
+    if "min_concurrency" in exec_raw and exec_raw.get("min_concurrency") is not None:
+        min_concurrency = _parse_concurrency_int(
+            exec_raw.get("min_concurrency"), "execution.min_concurrency"
+        )
+    elif (
+        "adaptive_min_concurrency" in exec_raw
+        and exec_raw.get("adaptive_min_concurrency") is not None
+    ):
+        min_concurrency = _parse_concurrency_int(
+            exec_raw.get("adaptive_min_concurrency"), "execution.adaptive_min_concurrency"
+        )
+    else:
+        min_concurrency = 1
+
+    adaptive_recovery_streak = _parse_optional_positive_int(
+        exec_raw.get("adaptive_recovery_streak"),
+        "execution.adaptive_recovery_streak",
+    )
+    per_provider_concurrency = _parse_provider_int_map(
+        exec_raw.get("per_provider_concurrency"),
+        "execution.per_provider_concurrency",
+    )
+    per_model_concurrency = _parse_model_int_map(
+        exec_raw.get("per_model_concurrency"),
+        "execution.per_model_concurrency",
+    )
+    raw_rpm = exec_raw.get("requests_per_minute")
+    requests_per_minute: int | float | None = None
+    if raw_rpm is not None and not (isinstance(raw_rpm, str) and not raw_rpm.strip()):
+        rpm_float = _parse_positive_finite_float(raw_rpm, "execution.requests_per_minute")
+        if isinstance(raw_rpm, int) and not isinstance(raw_rpm, bool):
+            requests_per_minute = int(rpm_float)
+        else:
+            requests_per_minute = rpm_float
+
+    raw_max_rps = (
+        exec_raw.get("max_rps")
+        if exec_raw.get("max_rps") is not None
+        else exec_raw.get("max_requests_per_second")
+    )
+    max_rps = _parse_optional_positive_finite_float(
+        raw_max_rps,
+        "execution.max_rps",
+    )
+    per_provider_rps = _parse_provider_float_map(
+        exec_raw.get("per_provider_rps"),
+        "execution.per_provider_rps",
+    )
+
+    raw_adaptive = exec_raw.get("adaptive_concurrency", True)
+    if not isinstance(raw_adaptive, bool):
+        raise ConfigError("execution.adaptive_concurrency must be a boolean (true/false).")
 
     raw_insecure = exec_raw.get("insecure_skip_verify", False)
     if not isinstance(raw_insecure, bool):
@@ -890,6 +1151,19 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
     execution = ExecutionConfig(
         repeats=repeats,
         concurrency=concurrency,
+        subject_concurrency=subject_concurrency,
+        judge_concurrency=judge_concurrency,
+        subprocess_concurrency=subprocess_concurrency,
+        per_provider_concurrency=per_provider_concurrency,
+        per_model_concurrency=per_model_concurrency,
+        requests_per_minute=requests_per_minute,
+        max_rps=max_rps,
+        max_requests_per_second=max_rps,
+        per_provider_rps=per_provider_rps,
+        adaptive_concurrency=raw_adaptive,
+        min_concurrency=min_concurrency,
+        adaptive_min_concurrency=min_concurrency,
+        adaptive_recovery_streak=adaptive_recovery_streak,
         seed=int(exec_raw.get("seed", 42)),
         request_timeout_s=float(exec_raw.get("request_timeout_s", 60.0)),
         retries=retries,
@@ -1115,21 +1389,7 @@ def serialize_config_dict(config: ExperimentConfig) -> dict[str, Any]:
             "json_retries": config.judging.json_retries,
             "judges": [_model_spec_to_dict(j) for j in config.judging.judges],
         },
-        "execution": {
-            "repeats": config.execution.repeats,
-            "concurrency": config.execution.concurrency,
-            "seed": config.execution.seed,
-            "request_timeout_s": config.execution.request_timeout_s,
-            "permutation_resamples": config.execution.permutation_resamples,
-            "bootstrap_resamples": config.execution.bootstrap_resamples,
-            "insecure_skip_verify": config.execution.insecure_skip_verify,
-            "retries": {
-                "max_attempts": config.execution.retries.max_attempts,
-                "initial_backoff_s": config.execution.retries.initial_backoff_s,
-                "max_backoff_s": config.execution.retries.max_backoff_s,
-                "jitter": config.execution.retries.jitter,
-            },
-        },
+        "execution": execution_config_to_dict(config.execution),
         "output": {
             "out_dir": config.output.out_dir,
             "gcs_uri": config.output.gcs_uri,
@@ -1173,6 +1433,163 @@ def serialize_config_dict(config: ExperimentConfig) -> dict[str, Any]:
             for b in config.benchmarks
         ]
     return payload
+
+
+def _parse_positive_int(raw_val: Any, field_name: str) -> int:
+    if isinstance(raw_val, bool) or raw_val is None:
+        raise ConfigError(f"{field_name} must be an integer >= 1.")
+    if isinstance(raw_val, int):
+        val = raw_val
+    elif isinstance(raw_val, str) and raw_val.strip():
+        try:
+            val = int(raw_val.strip())
+        except ValueError as exc:
+            raise ConfigError(f"{field_name} must be an integer >= 1.") from exc
+    else:
+        raise ConfigError(f"{field_name} must be an integer >= 1.")
+    if val < 1:
+        raise ConfigError(f"{field_name} must be >= 1.")
+    return val
+
+
+def _parse_optional_positive_int(raw_val: Any, field_name: str) -> int | None:
+    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+        return None
+    return _parse_positive_int(raw_val, field_name)
+
+
+def _parse_concurrency_int(raw_val: Any, field_name: str) -> int:
+    val = _parse_positive_int(raw_val, field_name)
+    if val > MAX_CONCURRENCY:
+        raise ConfigError(
+            f"{field_name} must be between 1 and {MAX_CONCURRENCY}, got {val}."
+        )
+    return val
+
+
+def _parse_optional_concurrency_int(raw_val: Any, field_name: str) -> int | None:
+    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+        return None
+    return _parse_concurrency_int(raw_val, field_name)
+
+
+def _parse_positive_finite_float(raw_val: Any, field_name: str) -> float:
+    if isinstance(raw_val, bool) or raw_val is None:
+        raise ConfigError(f"{field_name} must be a finite float > 0.0.")
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{field_name} must be a finite float > 0.0.") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ConfigError(f"{field_name} must be a finite float > 0.0.")
+    return val
+
+
+def _parse_optional_positive_finite_float(raw_val: Any, field_name: str) -> float | None:
+    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+        return None
+    return _parse_positive_finite_float(raw_val, field_name)
+
+
+def _parse_provider_int_map(raw_map: Any, field_name: str) -> dict[str, int]:
+    if raw_map is None:
+        return {}
+    if not isinstance(raw_map, dict):
+        raise ConfigError(f"{field_name} must be a mapping of provider -> positive integer.")
+    out: dict[str, int] = {}
+    for k, v in raw_map.items():
+        prov = str(k).strip()
+        if prov not in VALID_PROVIDERS:
+            raise ConfigError(
+                f"Unknown provider '{prov}' in {field_name}. Valid providers: {sorted(VALID_PROVIDERS)}"
+            )
+        out[prov] = _parse_concurrency_int(v, f"{field_name}.{prov}")
+    return out
+
+
+def _parse_model_int_map(raw_map: Any, field_name: str) -> dict[str, int]:
+    if raw_map is None:
+        return {}
+    if not isinstance(raw_map, dict):
+        raise ConfigError(f"{field_name} must be a mapping of model_id_or_name -> positive integer.")
+    out: dict[str, int] = {}
+    for k, v in raw_map.items():
+        mkey = str(k).strip()
+        if not mkey:
+            raise ConfigError(f"{field_name} keys must be non-empty model IDs or model names.")
+        out[mkey] = _parse_concurrency_int(v, f"{field_name}.{mkey}")
+    return out
+
+
+def _parse_provider_float_map(raw_map: Any, field_name: str) -> dict[str, float]:
+    if raw_map is None:
+        return {}
+    if not isinstance(raw_map, dict):
+        raise ConfigError(f"{field_name} must be a mapping of provider -> positive float RPS.")
+    out: dict[str, float] = {}
+    for k, v in raw_map.items():
+        prov = str(k).strip()
+        if prov not in VALID_PROVIDERS:
+            raise ConfigError(
+                f"Unknown provider '{prov}' in {field_name}. Valid providers: {sorted(VALID_PROVIDERS)}"
+            )
+        out[prov] = _parse_positive_finite_float(v, f"{field_name}.{prov}")
+    return out
+
+
+def execution_config_to_dict(exec_cfg: ExecutionConfig) -> dict[str, Any]:
+    """Serialize ExecutionConfig cleanly while omitting unset optional concurrency/rate overrides."""
+    out: dict[str, Any] = {
+        "repeats": exec_cfg.repeats,
+        "concurrency": exec_cfg.concurrency,
+    }
+    if exec_cfg.subject_concurrency is not None:
+        out["subject_concurrency"] = exec_cfg.subject_concurrency
+    if exec_cfg.judge_concurrency is not None:
+        out["judge_concurrency"] = exec_cfg.judge_concurrency
+    if exec_cfg.subprocess_concurrency is not None:
+        out["subprocess_concurrency"] = exec_cfg.subprocess_concurrency
+    if exec_cfg.per_provider_concurrency:
+        out["per_provider_concurrency"] = dict(exec_cfg.per_provider_concurrency)
+    if exec_cfg.per_model_concurrency:
+        out["per_model_concurrency"] = dict(exec_cfg.per_model_concurrency)
+    if exec_cfg.requests_per_minute is not None:
+        out["requests_per_minute"] = exec_cfg.requests_per_minute
+    explicit_rps = (
+        exec_cfg.max_rps
+        if exec_cfg.max_rps is not None
+        else exec_cfg.max_requests_per_second
+    )
+    if explicit_rps is not None:
+        out["max_rps"] = explicit_rps
+    if exec_cfg.per_provider_rps:
+        out["per_provider_rps"] = dict(exec_cfg.per_provider_rps)
+    out["adaptive_concurrency"] = exec_cfg.adaptive_concurrency
+    out["min_concurrency"] = exec_cfg.effective_min_concurrency
+    if exec_cfg.adaptive_recovery_streak is not None:
+        out["adaptive_recovery_streak"] = exec_cfg.adaptive_recovery_streak
+    out["seed"] = exec_cfg.seed
+    out["request_timeout_s"] = exec_cfg.request_timeout_s
+    out["permutation_resamples"] = exec_cfg.permutation_resamples
+    out["bootstrap_resamples"] = exec_cfg.bootstrap_resamples
+    out["insecure_skip_verify"] = exec_cfg.insecure_skip_verify
+    out["retries"] = {
+        "max_attempts": exec_cfg.retries.max_attempts,
+        "initial_backoff_s": exec_cfg.retries.initial_backoff_s,
+        "max_backoff_s": exec_cfg.retries.max_backoff_s,
+        "jitter": exec_cfg.retries.jitter,
+    }
+    return out
+
+
+def write_resolved_config_snapshot(config: ExperimentConfig, dst_path: str | Path) -> Path:
+    """Write a complete, round-trip-valid YAML snapshot of `config` to `dst_path`."""
+    target = Path(dst_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = serialize_config_dict(config)
+    with target.open("w", encoding="utf-8") as fh:
+        yaml.safe_dump(serialized, fh, sort_keys=False, allow_unicode=True)
+    return target
 
 
 def load_config(path: str | Path) -> ExperimentConfig:

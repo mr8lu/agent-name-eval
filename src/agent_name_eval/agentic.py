@@ -17,12 +17,14 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
+import uuid
 
 from agent_name_eval.checkpoint import JsonlCheckpointWriter, load_jsonl_checkpoint
 from agent_name_eval.config import NameCondition
-from agent_name_eval.graders import GradeResult, grade_response
+from agent_name_eval.graders import GradeResult, agrade_response
 from agent_name_eval.providers import BaseProvider, ToolCall, ToolResult, ToolSpec
 from agent_name_eval.tasks import Task
 
@@ -64,7 +66,8 @@ def _build_restricted_env(workspace_dir: Path) -> dict[str, str]:
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONUNBUFFERED": "1",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTHONNOUSERSITE": "1",
         "PYTHONPATH": os.pathsep.join(py_paths),
     }
 
@@ -465,11 +468,13 @@ class SandboxedWorkspaceTools:
         step_timeout_s: float = DEFAULT_STEP_TIMEOUT_S,
         max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
         enabled_tools: Sequence[str] | None = None,
+        subprocess_semaphore: Any | None = None,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         self.step_timeout_s = float(step_timeout_s)
         self.max_output_bytes = int(max_output_bytes)
+        self._subprocess_semaphore = subprocess_semaphore
 
         if enabled_tools is None:
             self._enabled_order = tuple(s.name for s in ALL_WORKSPACE_TOOL_SPECS)
@@ -731,7 +736,29 @@ class SandboxedWorkspaceTools:
         eff_timeout = self._effective_timeout(timeout_s)
         env = _build_restricted_env(self.workspace_dir)
         parsed_args = shlex.split(args) if args and args.strip() else ["-q"]
-        cmd = [self._python_exe, "-B", "-m", "pytest", *parsed_args]
+        lean_flags = (
+            [
+                "-p",
+                "no:cacheprovider",
+                "-p",
+                "no:doctest",
+                "-p",
+                "no:junitxml",
+                "-p",
+                "no:pastebin",
+                "-p",
+                "no:legacypath",
+                "-p",
+                "no:stepwise",
+                "-p",
+                "no:debugging",
+                "-p",
+                "no:faulthandler",
+            ]
+            if "-p" not in parsed_args
+            else []
+        )
+        cmd = [self._python_exe, "-B", "-m", "pytest", *lean_flags, *parsed_args]
         try:
             proc = subprocess.run(
                 cmd,
@@ -903,8 +930,28 @@ class SandboxedWorkspaceTools:
             )
 
     async def aexecute(self, tool_call: ToolCall) -> ToolResult:
-        """Execute a ToolCall asynchronously off the event loop thread."""
+        """Execute a ToolCall asynchronously off the event loop thread, bounding subprocesses."""
+        if tool_call.name in ("calculator", "scratchpad", "submit_answer"):
+            return self.execute(tool_call)
+        if (
+            tool_call.name in ("run_python", "run_pytest")
+            and self._subprocess_semaphore is not None
+        ):
+            async with self._subprocess_semaphore:
+                return await asyncio.to_thread(self.execute, tool_call)
         return await asyncio.to_thread(self.execute, tool_call)
+
+
+_PARALLEL_SAFE_READ_TOOLS = frozenset({"list_files", "read_file", "search_files", "calculator"})
+
+
+def _is_parallel_safe_tool_call(tc: ToolCall) -> bool:
+    if tc.name in _PARALLEL_SAFE_READ_TOOLS:
+        return True
+    if tc.name == "scratchpad":
+        args = tc.arguments if isinstance(tc.arguments, dict) else {}
+        return str(args.get("action", "read")).strip().lower() == "read"
+    return False
 
 
 _FILE_RECOVERY_FAMILY = frozenset({"list_files", "read_file", "write_file", "edit_file", "search_files"})
@@ -1073,6 +1120,20 @@ def _load_step_checkpoint(
     return steps, scratchpad, terminal_status, final_answer, elapsed_s
 
 
+_STEP_CHECKPOINT_LOCKS_GUARD = threading.Lock()
+_STEP_CHECKPOINT_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_step_checkpoint_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve(strict=False)
+    with _STEP_CHECKPOINT_LOCKS_GUARD:
+        lock = _STEP_CHECKPOINT_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _STEP_CHECKPOINT_LOCKS[resolved] = lock
+        return lock
+
+
 def _save_step_checkpoint(
     checkpoint_path: Path,
     *,
@@ -1084,42 +1145,53 @@ def _save_step_checkpoint(
     final_answer: str,
     elapsed_s: float,
 ) -> None:
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    if checkpoint_path.suffix == ".jsonl":
-        step_idx = (
-            int(step_record["step_idx"])
-            if step_record is not None
-            else (len(all_steps) - 1 if all_steps else 0)
-        )
-        entry = {
+    file_lock = _get_step_checkpoint_lock(checkpoint_path)
+    with file_lock:
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        if checkpoint_path.suffix == ".jsonl":
+            step_idx = (
+                int(step_record["step_idx"])
+                if step_record is not None
+                else (len(all_steps) - 1 if all_steps else 0)
+            )
+            entry = {
+                "trial_id": trial_id,
+                "step_idx": step_idx,
+                "step": step_record,
+                "scratchpad": scratchpad,
+                "terminal_status": terminal_status,
+                "final_answer": final_answer,
+                "elapsed_s": round(elapsed_s, 6),
+            }
+            line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\x0a"
+            with checkpoint_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+            return
+
+        payload = {
             "trial_id": trial_id,
-            "step_idx": step_idx,
-            "step": step_record,
+            "steps": all_steps,
             "scratchpad": scratchpad,
             "terminal_status": terminal_status,
             "final_answer": final_answer,
             "elapsed_s": round(elapsed_s, 6),
         }
-        line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\x0a"
-        with checkpoint_path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-        return
-
-    payload = {
-        "trial_id": trial_id,
-        "steps": all_steps,
-        "scratchpad": scratchpad,
-        "terminal_status": terminal_status,
-        "final_answer": final_answer,
-        "elapsed_s": round(elapsed_s, 6),
-    }
-    tmp_path = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
-    tmp_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    tmp_path.replace(checkpoint_path)
+        tmp_path = checkpoint_path.with_name(
+            f".{checkpoint_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp_path.replace(checkpoint_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
 
 def _rebuild_messages_from_steps(
@@ -1199,6 +1271,7 @@ async def run_agentic_trial(
     workspace_setup: Callable[[Path], None] | None = None,
     grader_fn: Callable[[Task, str, Path], GradeResult] | None = None,
     max_new_steps: int | None = None,
+    subprocess_semaphore: Any | None = None,
 ) -> dict[str, Any]:
     """Run a sandboxed multi-step agentic trial with per-step checkpoint/resume and behavioral metrics.
 
@@ -1227,6 +1300,7 @@ async def run_agentic_trial(
         workspace_setup: Optional callable initializing workspace files before step 0.
         grader_fn: Optional workspace-aware grader `(task, final_answer, workspace_path) -> GradeResult`.
         max_new_steps: Optional hook limiting how many new steps execute before pausing (for resume tests).
+        subprocess_semaphore: Optional async semaphore bounding concurrent child subprocesses.
     """
     eff_cond_id = condition_id or (condition.id if condition is not None else "none")
     eff_benchmark = (
@@ -1246,51 +1320,89 @@ async def run_agentic_trial(
     eff_setup = workspace_setup or getattr(task, "workspace_setup", None) or task.metadata.get("workspace_setup")
     eff_grader = grader_fn or getattr(task, "workspace_grader", None) or task.metadata.get("workspace_grader")
 
-    temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
-    if workspace_dir is None:
-        temp_dir_obj = tempfile.TemporaryDirectory(prefix="agent_name_eval_ws_")
-        ws_path = Path(temp_dir_obj.name).resolve()
-    else:
-        ws_path = Path(workspace_dir).resolve()
-        ws_path.mkdir(parents=True, exist_ok=True)
+    def _prepare_workspace_and_checkpoint() -> tuple[
+        tempfile.TemporaryDirectory[str] | None,
+        Path,
+        list[dict[str, Any]],
+        dict[str, str],
+        str | None,
+        str,
+        float,
+        SandboxedWorkspaceTools,
+    ]:
+        t_dir: tempfile.TemporaryDirectory[str] | None = None
+        if workspace_dir is None:
+            t_dir = tempfile.TemporaryDirectory(prefix="agent_name_eval_ws_")
+            w_path = Path(t_dir.name).resolve()
+        else:
+            w_path = Path(workspace_dir).resolve()
+            w_path.mkdir(parents=True, exist_ok=True)
+
+        try:
+            p_steps: list[dict[str, Any]] = []
+            p_scratch: dict[str, str] = {}
+            p_terminal: str | None = None
+            p_final_answer = ""
+            p_elapsed_s = 0.0
+
+            if ckpt_file is not None and resume and ckpt_file.exists():
+                (
+                    p_steps,
+                    p_scratch,
+                    p_terminal,
+                    p_final_answer,
+                    p_elapsed_s,
+                ) = _load_step_checkpoint(ckpt_file, eff_trial_id)
+            elif ckpt_file is not None and not resume and ckpt_file.exists():
+                ckpt_file.unlink()
+
+            sentinel = w_path / ".workspace_initialized"
+            freshly_initialized_ws = False
+            if callable(eff_setup) and not sentinel.exists():
+                eff_setup(w_path)
+                sentinel.write_text("ok", encoding="utf-8")
+                freshly_initialized_ws = True
+
+            ws_tools = SandboxedWorkspaceTools(
+                w_path,
+                step_timeout_s=step_timeout_s,
+                max_output_bytes=max_output_bytes,
+                enabled_tools=eff_enabled_tools,
+                subprocess_semaphore=subprocess_semaphore,
+            )
+            if p_scratch:
+                ws_tools.restore_scratchpad(p_scratch)
+            if p_steps and freshly_initialized_ws:
+                _replay_workspace_mutations_if_needed(ws_tools, p_steps)
+            return (
+                t_dir,
+                w_path,
+                p_steps,
+                p_scratch,
+                p_terminal,
+                p_final_answer,
+                p_elapsed_s,
+                ws_tools,
+            )
+        except BaseException:
+            if t_dir is not None:
+                t_dir.cleanup()
+            raise
 
     ckpt_file = Path(checkpoint_path) if checkpoint_path is not None else None
+    temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
 
     try:
-        prior_steps: list[dict[str, Any]] = []
-        prior_scratch: dict[str, str] = {}
-        prior_terminal: str | None = None
-        prior_final_answer = ""
-        prior_elapsed_s = 0.0
-
-        if ckpt_file is not None and resume and ckpt_file.exists():
-            (
-                prior_steps,
-                prior_scratch,
-                prior_terminal,
-                prior_final_answer,
-                prior_elapsed_s,
-            ) = _load_step_checkpoint(ckpt_file, eff_trial_id)
-        elif ckpt_file is not None and not resume and ckpt_file.exists():
-            ckpt_file.unlink()
-
-        sentinel = ws_path / ".workspace_initialized"
-        freshly_initialized_ws = False
-        if callable(eff_setup) and not sentinel.exists():
-            eff_setup(ws_path)
-            sentinel.write_text("ok", encoding="utf-8")
-            freshly_initialized_ws = True
-
-        tools = SandboxedWorkspaceTools(
+        (
+            temp_dir_obj,
             ws_path,
-            step_timeout_s=step_timeout_s,
-            max_output_bytes=max_output_bytes,
-            enabled_tools=eff_enabled_tools,
-        )
-        if prior_scratch:
-            tools.restore_scratchpad(prior_scratch)
-        if prior_steps and freshly_initialized_ws:
-            _replay_workspace_mutations_if_needed(tools, prior_steps)
+            prior_steps,
+            _prior_scratch,
+            prior_terminal,
+            prior_final_answer,
+            prior_elapsed_s,
+            tools,
+        ) = await asyncio.to_thread(_prepare_workspace_and_checkpoint)
 
         steps: list[dict[str, Any]] = list(prior_steps)
         total_tool_calls = sum(len(s.get("tool_calls") or []) for s in steps)
@@ -1361,23 +1473,49 @@ async def run_agentic_trial(
                 had_error = False
                 budget_exhausted = False
 
-                for tc in turn.tool_calls:
-                    if total_tool_calls >= int(max_tool_calls):
-                        budget_exhausted = True
-                        break
+                remaining_calls = max(0, int(max_tool_calls) - total_tool_calls)
+                pending_calls = list(turn.tool_calls[:remaining_calls])
+                if len(turn.tool_calls) > remaining_calls:
+                    budget_exhausted = True
+
+                call_cursor = 0
+                while call_cursor < len(pending_calls):
                     step_elapsed = prior_elapsed_s + (time.perf_counter() - t_start)
                     if step_elapsed >= float(wall_time_budget_s):
                         status = "timeout"
                         break
 
-                    tr = await tools.aexecute(tc)
-                    executed_calls.append(tc)
-                    executed_results.append(tr)
-                    total_tool_calls += 1
-                    if tr.is_error:
-                        had_error = True
-                    if tools.submitted:
-                        break
+                    tc = pending_calls[call_cursor]
+                    if _is_parallel_safe_tool_call(tc):
+                        batch_end = call_cursor + 1
+                        while batch_end < len(pending_calls) and _is_parallel_safe_tool_call(
+                            pending_calls[batch_end]
+                        ):
+                            batch_end += 1
+                        batch = pending_calls[call_cursor:batch_end]
+                        if len(batch) > 1:
+                            batch_results = list(
+                                await asyncio.gather(*(tools.aexecute(b_tc) for b_tc in batch))
+                            )
+                        else:
+                            batch_results = [await tools.aexecute(tc)]
+                        for b_tc, b_tr in zip(batch, batch_results):
+                            executed_calls.append(b_tc)
+                            executed_results.append(b_tr)
+                            total_tool_calls += 1
+                            if b_tr.is_error:
+                                had_error = True
+                        call_cursor = batch_end
+                    else:
+                        tr = await tools.aexecute(tc)
+                        executed_calls.append(tc)
+                        executed_results.append(tr)
+                        total_tool_calls += 1
+                        if tr.is_error:
+                            had_error = True
+                        call_cursor += 1
+                        if tools.submitted:
+                            break
 
                 step_latency = time.perf_counter() - step_t0
                 step_record: dict[str, Any] = {
@@ -1411,7 +1549,8 @@ async def run_agentic_trial(
 
                 if status == "timeout":
                     if ckpt_file is not None:
-                        _save_step_checkpoint(
+                        await asyncio.to_thread(
+                            _save_step_checkpoint,
                             ckpt_file,
                             trial_id=eff_trial_id,
                             step_record=step_record,
@@ -1435,7 +1574,8 @@ async def run_agentic_trial(
 
                 cur_elapsed = prior_elapsed_s + (time.perf_counter() - t_start)
                 if ckpt_file is not None:
-                    _save_step_checkpoint(
+                    await asyncio.to_thread(
+                        _save_step_checkpoint,
                         ckpt_file,
                         trial_id=eff_trial_id,
                         step_record=step_record,
@@ -1454,7 +1594,8 @@ async def run_agentic_trial(
                 if not final_answer and steps:
                     final_answer = str(steps[-1].get("assistant_text") or "").strip()
                 if ckpt_file is not None:
-                    _save_step_checkpoint(
+                    await asyncio.to_thread(
+                        _save_step_checkpoint,
                         ckpt_file,
                         trial_id=eff_trial_id,
                         step_record=steps[-1] if steps else None,
@@ -1467,16 +1608,24 @@ async def run_agentic_trial(
 
         total_wall_s = prior_elapsed_s + (time.perf_counter() - t_start)
 
-        # Objective grading
+        # Objective grading (offloaded from event loop; SWE/python_tests bounded by subprocess_semaphore)
         objective_score = 0.0
         grade_details: dict[str, Any] = {}
         if status != "paused":
             if callable(eff_grader):
-                g_res = eff_grader(task, final_answer, ws_path)
+                if subprocess_semaphore is not None:
+                    async with subprocess_semaphore:
+                        g_res = await asyncio.to_thread(eff_grader, task, final_answer, ws_path)
+                else:
+                    g_res = await asyncio.to_thread(eff_grader, task, final_answer, ws_path)
                 objective_score = float(g_res.score)
                 grade_details = {"passed": g_res.passed, "grader": g_res.grader, "reason": g_res.reason}
             elif task.type == "objective" and task.grader:
-                g_res = grade_response(task, final_answer)
+                g_res = await agrade_response(
+                    task,
+                    final_answer,
+                    subprocess_semaphore=subprocess_semaphore,
+                )
                 objective_score = float(g_res.score)
                 grade_details = {"passed": g_res.passed, "grader": g_res.grader, "reason": g_res.reason}
 
@@ -1508,13 +1657,17 @@ async def run_agentic_trial(
                 await trajectory_writer.append(trajectory)
             elif trajectories_path is not None:
                 t_path = Path(trajectories_path)
-                t_path.parent.mkdir(parents=True, exist_ok=True)
-                line = json.dumps(trajectory, ensure_ascii=False, separators=(",", ":")) + "\x0a"
-                with t_path.open("a", encoding="utf-8") as fh:
-                    fh.write(line)
-                    fh.flush()
+
+                def _write_traj() -> None:
+                    t_path.parent.mkdir(parents=True, exist_ok=True)
+                    line = json.dumps(trajectory, ensure_ascii=False, separators=(",", ":")) + "\x0a"
+                    with t_path.open("a", encoding="utf-8") as fh:
+                        fh.write(line)
+                        fh.flush()
+
+                await asyncio.to_thread(_write_traj)
 
         return trajectory
     finally:
         if temp_dir_obj is not None:
-            temp_dir_obj.cleanup()
+            await asyncio.to_thread(temp_dir_obj.cleanup)

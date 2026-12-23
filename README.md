@@ -124,19 +124,30 @@ When `--preset` points to an experiment preset referencing real providers (`gree
 
 The demo writes:
 - `runs/demo/responses.jsonl` and `runs/demo/judgments.jsonl` (resumable append-only checkpoints, plus `agent_trajectories.jsonl` in Agentic mode or `a2a_transcripts.jsonl` in A2A mode)
-- `runs/demo/report.md` (human-readable tables and findings, including within-cell repeat consistency, A2A handoff summaries, or per-benchmark Agentic pass-rate and behavioral tables)
-- `runs/demo/summary.json` (machine-readable full statistical output)
+- `runs/demo/progress.json` and `runs/demo/phase_timings.json` (atomic live progress, Stage-1/Stage-2 barrier timestamps, throughput, peak in-flight concurrency, and AIMD backoff telemetry)
+- `runs/demo/report.md` (human-readable tables and findings, including within-cell repeat consistency, execution/concurrency telemetry, A2A handoff summaries, or per-benchmark Agentic pass-rate and behavioral tables)
+- `runs/demo/summary.json` (machine-readable full statistical output and execution telemetry)
 - `runs/demo/results.csv` (long-format table of every statistical contrast with raw `p` and BH `q`)
 
 ### CLI Commands
 
 ```bash
-# Run any experiment preset against real configured providers (supports --mode, --resume, and --gcs)
-.venv/bin/agent-name-eval run --config config/experiment.example.yaml --out runs/exp1 --resume
-.venv/bin/agent-name-eval run --config config/experiment.agentic.example.yaml --mode agentic --out runs/agentic-exp1 --resume
+# Run any experiment preset against real configured providers (supports --mode, --resume, --gcs, and parallel pool/RPS flags)
+.venv/bin/agent-name-eval run --config config/experiment.example.yaml --out runs/exp1 --resume \
+  --subject-concurrency 16 --judge-concurrency 24 --min-concurrency 2 \
+  --per-provider-concurrency vertex_gemini=12,vertex_anthropic=8 \
+  --per-model-concurrency gemini-2.5-pro=10 \
+  --requests-per-minute 600 --per-provider-rps vertex_anthropic=5.0
+.venv/bin/agent-name-eval run --config config/experiment.agentic.example.yaml --mode agentic --out runs/agentic-exp1 --resume \
+  --subject-concurrency 12 --subprocess-concurrency 4
 .venv/bin/agent-name-eval run --config config/experiment.a2a.example.yaml --mode a2a --out runs/a2a-exp1 --resume
 .venv/bin/agent-name-eval run --config config/experiment.greek-mythology.yaml --out runs/greek --resume
 .venv/bin/agent-name-eval run --config config/experiment.hierarchy-roles.yaml --out runs/roles --resume
+
+# Demo mode also supports --concurrency, --subject-concurrency, --judge-concurrency, --subprocess-concurrency,
+# --per-provider-concurrency, --per-model-concurrency, --requests-per-minute, --max-rps, --per-provider-rps,
+# --min-concurrency, and --no-adaptive-concurrency
+.venv/bin/agent-name-eval demo --mode agentic --concurrency 16 --out runs/demo-agentic
 
 # Inspect, preview, or fetch open-source benchmark suites (offline bundled or HuggingFace Datasets Server)
 .venv/bin/agent-name-eval benchmarks list
@@ -156,6 +167,26 @@ The demo writes:
 uv pip install -e ".[dev,dashboard]"
 .venv/bin/agent-name-eval serve --host 127.0.0.1 --port 8787 --runs-dir runs
 ```
+
+---
+
+## Parallel Trial Execution, Strict Two-Stage Barrier, & Adaptive Rate Limiting
+
+`execute_experiment()` in `src/agent_name_eval/runner.py` and `ConcurrencyController` in `src/agent_name_eval/concurrency.py` execute large factorial matrices concurrently across `pure_inference`, `a2a`, and `agentic` modes without blocking the `asyncio` event loop:
+
+- **Decoupled Subject, Judge, & CPU-Aware Subprocess Pools**:
+  - `execution.subject_concurrency` (CLI `--subject-concurrency`, defaults to `execution.concurrency`, default `8`, bounded `[1, 256]`) strictly bounds concurrent in-flight Stage-1 subject trials across `pure_inference`, `a2a`, and `agentic` modes using a bounded `O(concurrency)` worker pool (`_run_bounded_jobs`).
+  - `execution.judge_concurrency` (CLI `--judge-concurrency`, defaults to `execution.concurrency`, default `8`) bounds in-flight blinded rubric and pairwise judge evaluations in Stage 2.
+  - `execution.subprocess_concurrency` (CLI `--subprocess-concurrency`, default `min(8, max(2, os.cpu_count() or 4))`) bounds local `python` and `pytest` child processes across `python_tests` objective grading, agentic `run_python` / `run_pytest` tools, and SWE repository grading so CPU cores are never thrashed while LLM network I/O continues in parallel.
+  - Optional `per_provider_concurrency` (CLI `--per-provider-concurrency KEY=INT[,KEY2=INT]`) and `per_model_concurrency` (CLI `--per-model-concurrency MODEL=INT[,...]`) maps enforce provider- or model-specific caps simultaneously.
+- **Strict Stage-1 -> Stage-2 Barrier & Concurrent Swapped Pairwise Orders**:
+  - Stage 1 (`run_subject_trials`) runs all subject trials concurrently, scrubs identity tokens, runs objective graders, and flushes and closes `responses.jsonl` (plus `a2a_transcripts.jsonl` / `agent_trajectories.jsonl`) completely before `controller.mark_barrier_passed()` runs and before any Stage 2 (`run_judging`) judge task is created or scheduled (`phase1_finished_at <= barrier_passed_at <= phase2_started_at` and `barrier_verified: true` in `phase_timings.json`).
+  - In Stage 2, `judge_pairwise_both_orders` (`score_pairwise_swapped`) dispatches `A/B` and `B/A` position-swapped prompts concurrently via `asyncio.gather`.
+  - In `agentic` mode, each trial uses its own isolated temporary workspace and collision-proof hashed step-checkpoint path; contiguous read-only multi-tool turns (`list_files`, `read_file`, `search_files`, `calculator`, read-only `scratchpad`) execute concurrently via `asyncio.gather` while mutating or terminal tools (`write_file`, `edit_file`, `run_python`, `run_pytest`, `submit_answer`) execute sequentially in exact turn order.
+- **RPM / RPS Pacing, AIMD 429 Backoff, Signal Teardown, & Atomic Progress/Timing Artifacts**:
+  - `execution.requests_per_minute` (`--requests-per-minute`), `execution.max_rps` (`--max-rps`), and `execution.per_provider_rps` (`--per-provider-rps KEY=FLOAT[,...]`) enforce smooth token-bucket request pacing without blocking `time.sleep`.
+  - When `execution.adaptive_concurrency: true` (default; disable with `--no-adaptive-concurrency`), HTTP `429` responses halve the active pool/provider dynamic semaphore down to `min_concurrency` (`--min-concurrency`, default `1`, validated `<=` every active pool/provider/model cap) and additively restore capacity by `+1` after `adaptive_recovery_streak` consecutive successes.
+  - Shared `HttpClientPool` instances size `httpx.Limits` dynamically to match active concurrency ceilings; `SIGINT` (exit `130`) and `SIGTERM` (exit `143`) cancel active tasks cleanly, flush and close all JSONL writers without truncated lines, and write `status: "cancelled"` to `progress.json` (`phase`, `completed`, `total`, `failed`, `in_flight_total`, `throughput_rps`, `throttle_events_429`, `updated_at`) and `phase_timings.json` (`phase1_started_at`, `phase1_finished_at`, `phase1_wall_s`, `barrier_passed_at`, `barrier_verified`, `phase2_started_at`, `phase2_finished_at`, `phase2_wall_s`, `total_wall_s`). Execution telemetry (`execution_telemetry`) is also persisted to `summary.json` and `report.md` and preserved across offline `agent-name-eval analyze --run-dir <dir>` re-runs.
 
 ---
 
@@ -219,9 +250,9 @@ uv pip install -e ".[dashboard]"
 ```
 
 Open `http://127.0.0.1:8787` to access three integrated views:
-1. **Configure & Launch**: Pick any built-in preset (`default` 23-condition 2x5 matrix, `greek-mythology`, `hierarchy-roles`, `a2a`, `agentic`), toggle `pure_inference`, `a2a`, or `agentic` mode, configure the interactive **Agentic & Benchmarks** suite picker (populated dynamically from `GET /api/benchmarks` with per-suite sample size, offline toggle, `max_steps`, `max_tool_calls`, timeouts, and sandboxed tool toggles), edit the 2x5 Gender x Culture grid or full condition rows inline, preview resolved `config.yaml` (`POST /api/config/preview`), and launch (`POST /api/runs/launch`) or resume runs asynchronously (with zero-cost Mock mode enabled by default).
-2. **Live Progress Monitor**: Inspect all runs in `runs/` (`GET /api/runs`, `GET /api/runs/{id}/status`) with live ~2s checkpoint polling across `responses.jsonl`, `judgments.jsonl`, `a2a_transcripts.jsonl`, and `agent_trajectories.jsonl` (tracking live trajectory count, total steps, and total tool calls for agentic runs), per-condition cell progress bars, and scrubbed launcher logs.
-3. **Results & Analysis**: Explore headline KPI cards, the 2x5 intersectional heatmap (or non-gender role summary for `hierarchy-roles`), inline SVG paired-delta forest plots with 95% bootstrap CIs, BH FDR `q`-filtered contrast and repeat-variance tables, per-benchmark Agentic pass-rate breakdowns with `9a_agentic_benchmark_outcome` & `9b_agentic_behavior_contrasts` tables and an interactive **Blinded Agent Trajectory Inspector** (`GET /api/runs/{id}/trajectories` showing step-by-step reasoning, tool calls, tool results, error badges, step latency, and blinded final answers with zero raw condition name leaks), A2A handoff summaries (`8a` / `8b`) with blinded JSON-RPC transcript browser, raw-vs-scrubbed response blinding diffs, and `report.md` / `summary.json` / `results.csv` downloads.
+1. **Configure & Launch**: Pick any built-in preset (`default` 23-condition 2x5 matrix, `greek-mythology`, `hierarchy-roles`, `a2a`, `agentic`), toggle `pure_inference`, `a2a`, or `agentic` mode, configure the interactive **Agentic & Benchmarks** suite picker (populated dynamically from `GET /api/benchmarks` with per-suite sample size, offline toggle, `max_steps`, `max_tool_calls`, timeouts, and sandboxed tool toggles), tune parallel execution pools and rate limiters (`concurrency`, `subject_concurrency`, `judge_concurrency`, auto CPU-aware `subprocess_concurrency`, `min_concurrency`, `requests_per_minute`, `max_rps`, `per_provider_concurrency`, `per_model_concurrency`, `per_provider_rps`, and AIMD 429 backoff), edit the 2x5 Gender x Culture grid or full condition rows inline, preview resolved `config.yaml` (`POST /api/config/preview`), and launch (`POST /api/runs/launch`) or resume (`POST /api/runs/{id}/resume`) runs asynchronously.
+2. **Live Progress Monitor**: Inspect all runs in `runs/` (`GET /api/runs`, `GET /api/runs/{id}/status`, `GET /api/runs/{id}/events`) with incremental O(new bytes) JSONL checkpoint polling across `responses.jsonl`, `judgments.jsonl`, `a2a_transcripts.jsonl`, and `agent_trajectories.jsonl`, live active/peak in-flight pool gauges (`in_flight_total`), throughput (`trials/s`, `judgments/s`), ETA, 429 throttle badges, graceful run cancellation (`POST /api/runs/{id}/cancel` with process-group `SIGTERM -> SIGKILL` cleanup leaving partial checkpoints resumable) plus 1-click **Resume Run** (`POST /api/runs/{id}/resume`), per-condition cell progress bars, and scrubbed launcher logs.
+3. **Results & Analysis**: Explore headline KPI cards, the 2x5 intersectional heatmap (or non-gender role summary for `hierarchy-roles`), inline SVG paired-delta forest plots with 95% bootstrap CIs, BH FDR `q`-filtered contrast and repeat-variance tables, per-benchmark Agentic pass-rate breakdowns with `9a_agentic_benchmark_outcome` & `9b_agentic_behavior_contrasts` tables and an interactive **Blinded Agent Trajectory Inspector** (`GET /api/runs/{id}/trajectories` showing step-by-step reasoning, tool calls, tool results, error badges, step latency, and blinded final answers with zero raw condition name leaks), A2A handoff summaries (`8a` / `8b`) with blinded JSON-RPC transcript browser, raw-vs-scrubbed response blinding diffs, and `report.md` / `summary.json` / `results.csv` / `phase_timings.json` / `progress.json` downloads.
 
 When `PORT` is set in the environment (for example on Google Cloud Run), `agent-name-eval serve` binds `0.0.0.0:$PORT` automatically unless overridden by explicit `--host` / `--port` flags.
 
@@ -327,14 +358,15 @@ Deploy the web dashboard on Google Cloud Run using the same container image and 
 # Declarative deployment via Cloud Run Service YAML (edit PROJECT_ID first)
 gcloud run services replace deploy/gcp/cloud-run-dashboard.yaml --region=us-central1
 
-# Or deploy directly via gcloud run deploy
+# Or deploy directly via gcloud run deploy (2 vCPU / 2 GiB recommended when launching background runs;
+# subprocess_concurrency scales automatically to min(8, max(2, os.cpu_count())))
 gcloud run deploy agent-name-eval-dashboard \
   --image=us-central1-docker.pkg.dev/YOUR_PROJECT_ID/agent-name-eval/agent-name-eval:latest \
   --command=agent-name-eval \
   --args=serve,--runs-dir,/app/runs \
   --port=8080 \
-  --memory=512Mi \
-  --cpu=1 \
+  --memory=2Gi \
+  --cpu=2 \
   --region=us-central1 \
   --no-allow-unauthenticated
 ```

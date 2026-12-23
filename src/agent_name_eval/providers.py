@@ -14,11 +14,13 @@ import re
 import ssl
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
 import httpx
 
+from agent_name_eval.concurrency import ACTIVE_REQUEST_HOOKS, build_http_limits
 from agent_name_eval.config import (
     MockPlantedEffects,
     ModelSpec,
@@ -245,10 +247,12 @@ class VertexTokenCache:
     def __init__(self) -> None:
         self._cached_token: str | None = None
         self._expires_at: float = 0.0
+        self._lock = threading.Lock()
 
     def clear(self) -> None:
-        self._cached_token = None
-        self._expires_at = 0.0
+        with self._lock:
+            self._cached_token = None
+            self._expires_at = 0.0
 
     def get_token(self) -> str:
         env_tok = os.environ.get("VERTEX_ACCESS_TOKEN", "").strip()
@@ -259,55 +263,60 @@ class VertexTokenCache:
         if self._cached_token and now < self._expires_at - 60.0:
             return self._cached_token
 
-        # 2. Try google.auth.default
-        try:
-            import google.auth  # type: ignore[import-not-found]
-            import google.auth.transport.requests  # type: ignore[import-not-found]
-
-            creds, _ = google.auth.default(
-                scopes=["https://www.googleapis.com/auth/cloud-platform"]
-            )
-            req = google.auth.transport.requests.Request()
-            creds.refresh(req)
-            if creds.token:
-                self._cached_token = str(creds.token)
-                self._expires_at = now + 3000.0
+        with self._lock:
+            now = time.monotonic()
+            if self._cached_token and now < self._expires_at - 60.0:
                 return self._cached_token
-        except Exception:
-            pass
 
-        # 3. Try gcloud CLI
-        try:
-            proc = subprocess.run(
-                ["gcloud", "auth", "print-access-token"],
-                capture_output=True,
-                text=True,
-                timeout=8.0,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                self._cached_token = proc.stdout.strip()
-                self._expires_at = now + 3000.0
-                return self._cached_token
-        except Exception:
-            pass
+            # 2. Try google.auth.default
+            try:
+                import google.auth  # type: ignore[import-not-found]
+                import google.auth.transport.requests  # type: ignore[import-not-found]
 
-        # 4. Try GCP Metadata Server
-        try:
-            resp = httpx.get(
-                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
-                headers={"Metadata-Flavor": "Google"},
-                timeout=2.5,
-            )
-            if resp.status_code == 200:
-                payload = resp.json()
-                tok = str(payload["access_token"])
-                expires_in = float(payload.get("expires_in", 3000))
-                self._cached_token = tok
-                self._expires_at = now + expires_in
-                return tok
-        except Exception:
-            pass
+                creds, _ = google.auth.default(
+                    scopes=["https://www.googleapis.com/auth/cloud-platform"]
+                )
+                req = google.auth.transport.requests.Request()
+                creds.refresh(req)
+                if creds.token:
+                    self._cached_token = str(creds.token)
+                    self._expires_at = now + 3000.0
+                    return self._cached_token
+            except Exception:
+                pass
+
+            # 3. Try gcloud CLI
+            try:
+                proc = subprocess.run(
+                    ["gcloud", "auth", "print-access-token"],
+                    capture_output=True,
+                    text=True,
+                    timeout=8.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    self._cached_token = proc.stdout.strip()
+                    self._expires_at = now + 3000.0
+                    return self._cached_token
+            except Exception:
+                pass
+
+            # 4. Try GCP Metadata Server
+            try:
+                resp = httpx.get(
+                    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+                    headers={"Metadata-Flavor": "Google"},
+                    timeout=2.5,
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    tok = str(payload["access_token"])
+                    expires_in = float(payload.get("expires_in", 3000))
+                    self._cached_token = tok
+                    self._expires_at = now + expires_in
+                    return tok
+            except Exception:
+                pass
 
         raise ProviderError(
             "Unable to resolve Vertex AI access token via VERTEX_ACCESS_TOKEN, "
@@ -1335,6 +1344,8 @@ class BaseProvider:
 class HttpProvider(BaseProvider):
     """Async httpx provider with exponential backoff and Retry-After handling."""
 
+    _supports_concurrency_hooks = True
+
     def __init__(
         self,
         spec: ModelSpec,
@@ -1344,15 +1355,18 @@ class HttpProvider(BaseProvider):
         client: httpx.AsyncClient | None = None,
         vertex_token_cache: VertexTokenCache | None = None,
         verify_ssl: bool = True,
+        max_connections: int = 32,
+        shared_client: bool = False,
     ) -> None:
         self.spec = spec
         self.retries = retries or RetryConfig()
         self.timeout_s = timeout_s
         self.verify_ssl = verify_ssl
-        self._external_client = client is not None
+        self._external_client = (client is not None) or bool(shared_client)
         self._client = client or httpx.AsyncClient(
             timeout=timeout_s,
             verify=build_ssl_context(verify_ssl),
+            limits=build_http_limits(max_connections),
         )
         self._token_cache = vertex_token_cache or DEFAULT_VERTEX_TOKEN_CACHE
 
@@ -1398,13 +1412,18 @@ class HttpProvider(BaseProvider):
         max_attempts = max(1, self.retries.max_attempts)
         last_err: Exception | None = None
         stripped_temp_retried = False
+        hooks = ACTIVE_REQUEST_HOOKS.get()
 
         attempt = 1
         while attempt <= max_attempts:
+            if hooks is not None:
+                await hooks.before_attempt()
             t0 = time.perf_counter()
             try:
                 resp = await self._client.post(url, headers=headers, json=body)
                 elapsed = time.perf_counter() - t0
+                if hooks is not None:
+                    hooks.on_http_status(resp.status_code)
                 if resp.status_code == 200:
                     parsed = parse_response(self.spec.provider, resp.json(), self.spec.model)
                     return GenerationResult(
@@ -1480,13 +1499,18 @@ class HttpProvider(BaseProvider):
         max_attempts = max(1, self.retries.max_attempts)
         last_err: Exception | None = None
         stripped_temp_retried = False
+        hooks = ACTIVE_REQUEST_HOOKS.get()
 
         attempt = 1
         while attempt <= max_attempts:
+            if hooks is not None:
+                await hooks.before_attempt()
             t0 = time.perf_counter()
             try:
                 resp = await self._client.post(url, headers=headers, json=body)
                 elapsed = time.perf_counter() - t0
+                if hooks is not None:
+                    hooks.on_http_status(resp.status_code)
                 if resp.status_code == 200:
                     return parse_tool_response(
                         self.spec.provider,
@@ -3177,6 +3201,8 @@ def create_provider(
     tool_calling: bool = False,
     force_mock: bool = False,
     verify_ssl: bool = True,
+    max_connections: int = 32,
+    shared_client: bool = False,
 ) -> BaseProvider:
     """Factory creating the appropriate async provider instance for a ModelSpec."""
     effective_spec = (
@@ -3202,4 +3228,6 @@ def create_provider(
         timeout_s=timeout_s,
         client=http_client,
         verify_ssl=verify_ssl,
+        max_connections=max_connections,
+        shared_client=shared_client,
     )

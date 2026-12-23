@@ -640,6 +640,22 @@ body {
   font-weight: 600;
 }
 
+.btn-danger-xs:hover:not(:disabled),
+.btn-danger-sm:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.btn-danger-sm {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border: 1px solid var(--danger-border);
+  padding: 5px 11px;
+  font-size: 12.5px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-weight: 600;
+}
+
 .btn-sm {
   padding: 5px 11px;
   font-size: 12.5px;
@@ -1054,6 +1070,12 @@ body {
   background: var(--warn-bg);
   border-color: var(--warn-border);
   color: var(--warn-text);
+}
+
+.badge-cancelled {
+  background: #fff7ed;
+  border-color: #ea580c;
+  color: #9a3412;
 }
 
 .badge-neutral {

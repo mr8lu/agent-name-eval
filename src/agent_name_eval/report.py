@@ -719,6 +719,119 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
             _append_comparison_table(lines, ag_beh_rows)
             lines.append("")
 
+    exec_telem = analysis.get("execution_telemetry")
+    exec_cfg_fallback = analysis.get("execution_config")
+    if not isinstance(exec_telem, dict) and isinstance(exec_cfg_fallback, dict):
+        exec_telem = {
+            "status": "offline_analysis",
+            "configured_limits": exec_cfg_fallback,
+            "effective_limits": {
+                "subject_concurrency": exec_cfg_fallback.get("subject_concurrency"),
+                "judge_concurrency": exec_cfg_fallback.get("judge_concurrency"),
+                "subprocess_concurrency": exec_cfg_fallback.get("subprocess_concurrency"),
+                "per_provider_concurrency": exec_cfg_fallback.get("per_provider_concurrency") or {},
+                "per_model_concurrency": exec_cfg_fallback.get("per_model_concurrency") or {},
+            },
+            "peak_in_flight": {},
+            "rate_limit_events": 0,
+        }
+    if isinstance(exec_telem, dict):
+        cfg_lim = exec_telem.get("configured_limits") or (
+            exec_cfg_fallback if isinstance(exec_cfg_fallback, dict) else {}
+        )
+        eff_lim = exec_telem.get("effective_limits") or {}
+        peak_if = exec_telem.get("peak_in_flight") or {}
+        s1_obj = exec_telem.get("stage1") if isinstance(exec_telem.get("stage1"), dict) else {}
+        s2_obj = exec_telem.get("stage2") if isinstance(exec_telem.get("stage2"), dict) else {}
+        s1_elapsed_val = (
+            exec_telem.get("stage1_elapsed_s")
+            if exec_telem.get("stage1_elapsed_s") is not None
+            else s1_obj.get("elapsed_s")
+        )
+        s2_elapsed_val = (
+            exec_telem.get("stage2_elapsed_s")
+            if exec_telem.get("stage2_elapsed_s") is not None
+            else s2_obj.get("elapsed_s")
+        )
+        barrier_val = exec_telem.get("barrier_verified")
+        barrier_str = (
+            "true" if barrier_val is True else ("false" if barrier_val is False else "N/A")
+        )
+        adaptive_enabled = cfg_lim.get("adaptive_concurrency", True)
+        min_conc_val = cfg_lim.get("min_concurrency", 1)
+        adaptive_str = (
+            f"enabled (min_concurrency={min_conc_val})" if adaptive_enabled else "disabled"
+        )
+        peak_subj = peak_if.get("subject", "N/A") if peak_if else "N/A"
+        peak_judge = peak_if.get("judge", "N/A") if peak_if else "N/A"
+        peak_subproc = peak_if.get("subprocess", "N/A") if peak_if else "N/A"
+
+        lines.append("## Execution & Concurrency Telemetry")
+        lines.append("")
+        lines.append("| Metric | Value |")
+        lines.append("| --- | --- |")
+        lines.append(f"| Wall-clock elapsed (s) | {_fmt(exec_telem.get('elapsed_s'), 3)} |")
+        lines.append(f"| Stage 1 (subject trials + grading + blinding) elapsed (s) | {_fmt(s1_elapsed_val, 3)} |")
+        lines.append(f"| Stage 2 (blinded judging) elapsed (s) | {_fmt(s2_elapsed_val, 3)} |")
+        lines.append(f"| Two-stage barrier verified | {barrier_str} |")
+        lines.append(f"| Subject trial throughput (trials/s) | {_fmt(exec_telem.get('responses_per_sec'), 3)} |")
+        lines.append(f"| Judge evaluation throughput (judgments/s) | {_fmt(exec_telem.get('judgments_per_sec'), 3)} |")
+        lines.append(
+            f"| Subject pool (peak / effective / configured) | "
+            f"{peak_subj} / {eff_lim.get('subject_concurrency', cfg_lim.get('subject_concurrency', 'N/A'))} / "
+            f"{cfg_lim.get('subject_concurrency', 'N/A')} |"
+        )
+        lines.append(
+            f"| Judge pool (peak / effective / configured) | "
+            f"{peak_judge} / {eff_lim.get('judge_concurrency', cfg_lim.get('judge_concurrency', 'N/A'))} / "
+            f"{cfg_lim.get('judge_concurrency', 'N/A')} |"
+        )
+        lines.append(
+            f"| Subprocess pool (peak / effective / configured) | "
+            f"{peak_subproc} / {eff_lim.get('subprocess_concurrency', cfg_lim.get('subprocess_concurrency', 'N/A'))} / "
+            f"{cfg_lim.get('subprocess_concurrency', 'N/A')} |"
+        )
+        lines.append(f"| Adaptive AIMD concurrency | {adaptive_str} |")
+        lines.append(
+            f"| Configured requests per minute (RPM) | "
+            f"{cfg_lim.get('effective_requests_per_minute') if cfg_lim.get('effective_requests_per_minute') is not None else 'unbounded'} |"
+        )
+        lines.append(
+            f"| Configured global max RPS | "
+            f"{cfg_lim.get('max_rps') if cfg_lim.get('max_rps') is not None else 'unbounded'} |"
+        )
+        ppc_cfg = cfg_lim.get("per_provider_concurrency") or {}
+        if isinstance(ppc_cfg, dict) and ppc_cfg:
+            ppc_str = ", ".join(f"{k}={ppc_cfg[k]}" for k in sorted(ppc_cfg.keys()))
+            lines.append(f"| Configured per-provider concurrency | {ppc_str} |")
+        pmc_cfg = cfg_lim.get("per_model_concurrency") or {}
+        if isinstance(pmc_cfg, dict) and pmc_cfg:
+            pmc_str = ", ".join(f"{k}={pmc_cfg[k]}" for k in sorted(pmc_cfg.keys()))
+            lines.append(f"| Configured per-model concurrency | {pmc_str} |")
+        ppr_cfg = cfg_lim.get("per_provider_rps") or {}
+        if isinstance(ppr_cfg, dict) and ppr_cfg:
+            ppr_str = ", ".join(f"{k}={ppr_cfg[k]}" for k in sorted(ppr_cfg.keys()))
+            lines.append(f"| Configured per-provider RPS | {ppr_str} |")
+        lines.append(f"| Adaptive 429 backoff events | {exec_telem.get('rate_limit_events', 0)} |")
+        lines.append("")
+
+        p_stats = exec_telem.get("provider_stats")
+        if isinstance(p_stats, dict) and p_stats:
+            lines.append("### Per-Provider Concurrency & Rate-Limit Summary")
+            lines.append("")
+            lines.append("| Provider | Completed Calls | 429 Events | Peak In-Flight | Effective Limit |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            p_eff = eff_lim.get("per_provider_concurrency") or {}
+            for pname in sorted(p_stats.keys()):
+                ps = p_stats[pname] if isinstance(p_stats[pname], dict) else {}
+                eff_p_val = p_eff.get(pname, "unbounded")
+                lines.append(
+                    f"| `{pname}` | {ps.get('completed_calls', 0)} | "
+                    f"{ps.get('rate_limit_events', 0)} | {ps.get('peak_in_flight', 0)} | "
+                    f"{eff_p_val} |"
+                )
+            lines.append("")
+
     nl = "\x0a"
     return nl.join(lines) + nl
 

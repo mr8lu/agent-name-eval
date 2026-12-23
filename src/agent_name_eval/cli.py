@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
+from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
 import random
 import shutil
+import signal
 import sys
+import threading
 from typing import Any
 
 import httpx
@@ -25,6 +29,7 @@ from agent_name_eval.config import (
     A2A_EXAMPLE_CONFIG_REL,
     AGENTIC_EXAMPLE_CONFIG_REL,
     ConfigError,
+    MAX_CONCURRENCY,
     PRESET_CONFIG_MAP,
     VALID_EVALUATION_MODES,
     convert_to_mock_demo_config,
@@ -115,9 +120,266 @@ def _print_key_findings(result: dict[str, Any]) -> None:
                 f"p={row['p_value']}, q={row['q_value']}"
             )
 
+    telem = result.get("execution_telemetry") or analysis.get("execution_telemetry")
+    if isinstance(telem, dict):
+        peak = telem.get("peak_in_flight") or {}
+        eff = telem.get("effective_limits") or {}
+        print(
+            f"Execution Telemetry: wall={telem.get('elapsed_s', 0.0)}s | "
+            f"throughput={telem.get('responses_per_sec', 0.0)} trials/s, "
+            f"{telem.get('judgments_per_sec', 0.0)} judg/s | "
+            f"peak_in_flight(subj={peak.get('subject', 0)}/{eff.get('subject_concurrency', '?')}, "
+            f"judge={peak.get('judge', 0)}/{eff.get('judge_concurrency', '?')}, "
+            f"subproc={peak.get('subprocess', 0)}/{eff.get('subprocess_concurrency', '?')}) | "
+            f"429_throttles={telem.get('rate_limit_events', 0)}"
+        )
+
     print(f"Report Markdown: {artifacts['report_md']}")
     print(f"Summary JSON:    {artifacts['summary_json']}")
     print(f"Results CSV:     {artifacts['results_csv']}")
+
+
+def _add_execution_concurrency_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Override base trial/judge async concurrency limit (>= 1).",
+    )
+    p.add_argument(
+        "--subject-concurrency",
+        type=int,
+        default=None,
+        help="Override subject trial generation pool concurrency (>= 1).",
+    )
+    p.add_argument(
+        "--judge-concurrency",
+        type=int,
+        default=None,
+        help="Override blinded LLM judge pool concurrency (>= 1).",
+    )
+    p.add_argument(
+        "--subprocess-concurrency",
+        type=int,
+        default=None,
+        help=(
+            "Override local Python/pytest subprocess pool concurrency (>= 1; "
+            "defaults to min(8, max(2, os.cpu_count() or 4)))."
+        ),
+    )
+    p.add_argument(
+        "--per-provider-concurrency",
+        action="append",
+        default=None,
+        metavar="PROVIDER=INT",
+        help=(
+            "Optional per-provider concurrency cap(s), repeatable or comma-separated "
+            "(e.g. --per-provider-concurrency vertex_gemini=8,openai=4)."
+        ),
+    )
+    p.add_argument(
+        "--per-model-concurrency",
+        action="append",
+        default=None,
+        metavar="MODEL=INT",
+        help=(
+            "Optional per-model concurrency cap(s), repeatable or comma-separated "
+            "(e.g. --per-model-concurrency gpt-4o=4,claude-3-7-sonnet=3)."
+        ),
+    )
+    p.add_argument(
+        "--requests-per-minute",
+        type=float,
+        default=None,
+        help="Optional global outbound LLM requests-per-minute cap (> 0).",
+    )
+    p.add_argument(
+        "--max-rps",
+        type=float,
+        default=None,
+        help="Optional global outbound LLM requests-per-second cap (> 0).",
+    )
+    p.add_argument(
+        "--per-provider-rps",
+        action="append",
+        default=None,
+        metavar="PROVIDER=FLOAT",
+        help=(
+            "Optional per-provider requests-per-second cap(s), repeatable or comma-separated "
+            "(e.g. --per-provider-rps vertex_gemini=5.0,openai=2.5)."
+        ),
+    )
+    p.add_argument(
+        "--min-concurrency",
+        type=int,
+        default=None,
+        help="Optional minimum floor concurrency for adaptive 429 backoff (1 <= min <= active caps).",
+    )
+    p.add_argument(
+        "--no-adaptive-concurrency",
+        dest="no_adaptive_concurrency",
+        action="store_true",
+        default=False,
+        help="Disable AIMD adaptive concurrency reduction on HTTP 429 responses.",
+    )
+    p.add_argument(
+        "--adaptive-concurrency",
+        dest="enable_adaptive_concurrency",
+        action="store_true",
+        default=False,
+        help="Explicitly enable AIMD adaptive concurrency reduction on HTTP 429 responses.",
+    )
+
+
+def _parse_cli_key_value_entries(
+    raw_items: list[str] | None,
+    *,
+    flag_name: str,
+    as_float: bool = False,
+) -> dict[str, int | float]:
+    if not raw_items:
+        return {}
+    parsed: dict[str, int | float] = {}
+    for raw_arg in raw_items:
+        if not isinstance(raw_arg, str) or not raw_arg.strip():
+            raise ConfigError(f"{flag_name} requires non-empty KEY=VALUE entries.")
+        tokens = [tok.strip() for tok in raw_arg.split(",")]
+        for tok in tokens:
+            if not tok or "=" not in tok:
+                raise ConfigError(
+                    f"Invalid {flag_name} entry '{tok or raw_arg}': expected KEY=VALUE."
+                )
+            raw_key, raw_val = tok.split("=", 1)
+            key = raw_key.strip()
+            val_str = raw_val.strip()
+            if not key or not val_str:
+                raise ConfigError(
+                    f"Invalid {flag_name} entry '{tok}': both KEY and VALUE must be non-empty."
+                )
+            if as_float:
+                try:
+                    fval = float(val_str)
+                except ValueError as exc:
+                    raise ConfigError(
+                        f"Invalid float value '{val_str}' for '{key}' in {flag_name}."
+                    ) from exc
+                if not math.isfinite(fval) or fval <= 0.0:
+                    raise ConfigError(
+                        f"{flag_name} value for '{key}' must be a finite float > 0, got {val_str}."
+                    )
+                parsed[key] = fval
+            else:
+                try:
+                    ival = int(val_str)
+                except ValueError as exc:
+                    raise ConfigError(
+                        f"Invalid integer value '{val_str}' for '{key}' in {flag_name}."
+                    ) from exc
+                if ival < 1 or ival > MAX_CONCURRENCY:
+                    raise ConfigError(
+                        f"{flag_name} value for '{key}' must be an integer >= 1 and <= {MAX_CONCURRENCY}, got {val_str}."
+                    )
+                parsed[key] = ival
+    return parsed
+
+
+def _apply_cli_execution_overrides(cfg: Any, args: argparse.Namespace) -> Any:
+    exec_cfg = cfg.execution
+    conc = getattr(args, "concurrency", None)
+    subj_conc = getattr(args, "subject_concurrency", None)
+    judge_conc = getattr(args, "judge_concurrency", None)
+    subproc_conc = getattr(args, "subprocess_concurrency", None)
+    raw_ppc = getattr(args, "per_provider_concurrency", None)
+    raw_pmc = getattr(args, "per_model_concurrency", None)
+    raw_ppr = getattr(args, "per_provider_rps", None)
+    rpm = getattr(args, "requests_per_minute", None)
+    max_rps = getattr(args, "max_rps", None)
+    min_conc = getattr(args, "min_concurrency", None)
+    no_adaptive = bool(getattr(args, "no_adaptive_concurrency", False))
+    enable_adaptive = bool(getattr(args, "enable_adaptive_concurrency", False))
+
+    for flag_name, val in (
+        ("--concurrency", conc),
+        ("--subject-concurrency", subj_conc),
+        ("--judge-concurrency", judge_conc),
+        ("--subprocess-concurrency", subproc_conc),
+        ("--min-concurrency", min_conc),
+    ):
+        if val is not None and (int(val) < 1 or int(val) > MAX_CONCURRENCY):
+            raise ConfigError(
+                f"{flag_name} must be an integer >= 1 and <= {MAX_CONCURRENCY}, got {val}."
+            )
+
+    if rpm is not None and (not math.isfinite(float(rpm)) or float(rpm) <= 0.0):
+        raise ConfigError(
+            f"--requests-per-minute must be a finite positive number > 0, got {rpm}."
+        )
+    if max_rps is not None and (not math.isfinite(float(max_rps)) or float(max_rps) <= 0.0):
+        raise ConfigError(f"--max-rps must be a finite positive number > 0, got {max_rps}.")
+
+    cli_ppc = _parse_cli_key_value_entries(
+        raw_ppc, flag_name="--per-provider-concurrency", as_float=False
+    )
+    cli_pmc = _parse_cli_key_value_entries(
+        raw_pmc, flag_name="--per-model-concurrency", as_float=False
+    )
+    cli_ppr = _parse_cli_key_value_entries(
+        raw_ppr, flag_name="--per-provider-rps", as_float=True
+    )
+
+    updates: dict[str, Any] = {}
+    if conc is not None:
+        updates["concurrency"] = int(conc)
+    if subj_conc is not None:
+        updates["subject_concurrency"] = int(subj_conc)
+    if judge_conc is not None:
+        updates["judge_concurrency"] = int(judge_conc)
+    if subproc_conc is not None:
+        updates["subprocess_concurrency"] = int(subproc_conc)
+    if cli_ppc:
+        merged_ppc = dict(exec_cfg.per_provider_concurrency)
+        merged_ppc.update({k: int(v) for k, v in cli_ppc.items()})
+        updates["per_provider_concurrency"] = merged_ppc
+    if cli_pmc:
+        merged_pmc = dict(exec_cfg.per_model_concurrency)
+        merged_pmc.update({k: int(v) for k, v in cli_pmc.items()})
+        updates["per_model_concurrency"] = merged_pmc
+    if cli_ppr:
+        merged_ppr = dict(exec_cfg.per_provider_rps)
+        merged_ppr.update({k: float(v) for k, v in cli_ppr.items()})
+        updates["per_provider_rps"] = merged_ppr
+    if min_conc is not None:
+        updates["min_concurrency"] = int(min_conc)
+        updates["adaptive_min_concurrency"] = int(min_conc)
+    elif exec_cfg.effective_min_concurrency > 1:
+        next_conc = int(updates.get("concurrency", exec_cfg.concurrency))
+        next_subj_opt = updates.get("subject_concurrency", exec_cfg.subject_concurrency)
+        next_judge_opt = updates.get("judge_concurrency", exec_cfg.judge_concurrency)
+        next_eff_subj = int(next_subj_opt) if next_subj_opt is not None else next_conc
+        next_eff_judge = int(next_judge_opt) if next_judge_opt is not None else next_conc
+        caps = [next_conc, next_eff_subj, next_eff_judge]
+        caps.extend(int(v) for v in updates.get("per_provider_concurrency", exec_cfg.per_provider_concurrency).values())
+        caps.extend(int(v) for v in updates.get("per_model_concurrency", exec_cfg.per_model_concurrency).values())
+        ceiling = min(caps) if caps else next_conc
+        if exec_cfg.effective_min_concurrency > ceiling:
+            updates["min_concurrency"] = max(1, ceiling)
+            updates["adaptive_min_concurrency"] = max(1, ceiling)
+    if rpm is not None:
+        rpm_f = float(rpm)
+        updates["requests_per_minute"] = int(rpm_f) if rpm_f.is_integer() else rpm_f
+    if max_rps is not None:
+        updates["max_rps"] = float(max_rps)
+        updates["max_requests_per_second"] = float(max_rps)
+    if no_adaptive:
+        updates["adaptive_concurrency"] = False
+    elif enable_adaptive:
+        updates["adaptive_concurrency"] = True
+    if bool(getattr(args, "insecure_skip_verify", False)):
+        updates["insecure_skip_verify"] = True
+
+    if not updates:
+        return cfg
+    return replace(cfg, execution=replace(exec_cfg, **updates))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -161,6 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(useful behind corporate TLS-inspecting proxies such as Netskope; default off)."
         ),
     )
+    _add_execution_concurrency_args(run_p)
 
     an_p = sub.add_parser("analyze", help="Recompute statistics and reports from a run directory.")
     an_p.add_argument("--run-dir", required=True, help="Directory containing checkpoint JSONL files.")
@@ -196,6 +459,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit demo config YAML path override.",
     )
+    _add_execution_concurrency_args(demo_p)
 
     bench_p = sub.add_parser(
         "benchmarks",
@@ -548,28 +812,113 @@ def _run_benchmarks_command(args: argparse.Namespace) -> int:
     return 1
 
 
+def _run_experiment_with_signals(
+    coro: Coroutine[Any, Any, dict[str, Any]],
+    *,
+    label: str = "Experiment",
+) -> tuple[dict[str, Any] | None, int | None]:
+    """Run an experiment coroutine with main-thread SIGINT (130) and SIGTERM (143) graceful cancellation."""
+    is_main = threading.current_thread() is threading.main_thread()
+    caught_sig: int | None = None
+    loop_ref: asyncio.AbstractEventLoop | None = None
+    task_ref: asyncio.Task[dict[str, Any]] | None = None
+    cancel_dispatched = False
+    prev_handlers: dict[int, Any] = {}
+
+    def _request_cancel(sig_num: int) -> None:
+        nonlocal caught_sig, cancel_dispatched
+        if caught_sig is None:
+            caught_sig = int(sig_num)
+        if (
+            not cancel_dispatched
+            and loop_ref is not None
+            and task_ref is not None
+            and not task_ref.done()
+        ):
+            cancel_dispatched = True
+            try:
+                loop_ref.call_soon_threadsafe(task_ref.cancel)
+            except RuntimeError:
+                pass
+
+    if is_main:
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig_obj = getattr(signal, sig_name, None)
+            if sig_obj is not None:
+                try:
+                    prev_handlers[int(sig_obj)] = signal.getsignal(sig_obj)
+                    signal.signal(
+                        sig_obj,
+                        lambda s, _frame: _request_cancel(int(s)),
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    pass
+
+    async def _runner() -> dict[str, Any]:
+        nonlocal loop_ref, task_ref, cancel_dispatched
+        loop_ref = asyncio.get_running_loop()
+        task_ref = asyncio.create_task(coro)
+        if is_main:
+            for sig_num in list(prev_handlers.keys()):
+                try:
+                    loop_ref.add_signal_handler(sig_num, _request_cancel, sig_num)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+        if caught_sig is not None and not cancel_dispatched and not task_ref.done():
+            cancel_dispatched = True
+            task_ref.cancel()
+        try:
+            return await task_ref
+        finally:
+            if is_main and loop_ref is not None:
+                for sig_num in list(prev_handlers.keys()):
+                    try:
+                        loop_ref.remove_signal_handler(sig_num)
+                    except (NotImplementedError, RuntimeError, ValueError):
+                        pass
+
+    try:
+        res = asyncio.run(_runner())
+        return res, None
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        exit_code = (128 + caught_sig) if caught_sig is not None else 130
+        print(f"{label} cancelled cleanly; partial checkpoints flushed.", file=sys.stderr)
+        return None, exit_code
+    finally:
+        if is_main:
+            for sig_num, prev_handler in prev_handlers.items():
+                try:
+                    signal.signal(sig_num, prev_handler)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.command == "run":
-        cfg_path = resolve_resource_path(args.config)
-        cfg = load_config(cfg_path)
-        if args.mode is not None:
-            cfg = cfg.with_evaluation_mode(args.mode)
-        if bool(getattr(args, "insecure_skip_verify", False)):
-            from dataclasses import replace
-
-            cfg = replace(cfg, execution=replace(cfg.execution, insecure_skip_verify=True))
+        try:
+            cfg_path = resolve_resource_path(args.config)
+            cfg = load_config(cfg_path)
+            if args.mode is not None:
+                cfg = cfg.with_evaluation_mode(args.mode)
+            cfg = _apply_cli_execution_overrides(cfg, args)
+        except ConfigError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
         out_dir = args.out or cfg.output.out_dir
-        res = asyncio.run(
+        res, cancel_rc = _run_experiment_with_signals(
             execute_experiment(
                 cfg,
                 out_dir=out_dir,
                 config_source_path=cfg_path,
                 resume=bool(args.resume),
-            )
+            ),
+            label="Experiment",
         )
+        if cancel_rc is not None or res is None:
+            return cancel_rc or 130
         _print_key_findings(res)
         gcs_uri = args.gcs or cfg.output.gcs_uri
         if gcs_uri:
@@ -586,7 +935,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.config:
             cfg_path = resolve_resource_path(args.config)
             default_out = args.out
-        elif args.mode == "agentic" and args.preset == "default":
+        elif (args.mode == "agentic" and args.preset == "default") or args.preset == "agentic":
             cfg_path = resolve_resource_path(AGENTIC_EXAMPLE_CONFIG_REL)
             default_out = args.out or "runs/demo-agentic"
         elif args.mode == "agentic":
@@ -603,23 +952,35 @@ def main(argv: list[str] | None = None) -> int:
             default_out = args.out or (
                 "runs/demo" if args.preset == "default" else f"runs/demo-{args.preset}"
             )
-        raw_cfg = load_config(cfg_path)
-        demo_max_repeats = 1 if args.mode == "agentic" else 2
-        cfg = convert_to_mock_demo_config(
-            raw_cfg,
-            max_repeats=demo_max_repeats,
-            out_dir_override=default_out,
-            evaluation_mode=args.mode,
-        )
+        try:
+            raw_cfg = load_config(cfg_path)
+            demo_max_repeats = (
+                1
+                if (args.mode == "agentic" or raw_cfg.evaluation_mode == "agentic")
+                else 2
+            )
+            cfg = convert_to_mock_demo_config(
+                raw_cfg,
+                max_repeats=demo_max_repeats,
+                out_dir_override=default_out,
+                evaluation_mode=args.mode,
+            )
+            cfg = _apply_cli_execution_overrides(cfg, args)
+        except ConfigError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
         out_dir = default_out or cfg.output.out_dir
-        res = asyncio.run(
+        res, cancel_rc = _run_experiment_with_signals(
             execute_experiment(
                 cfg,
                 out_dir=out_dir,
                 config_source_path=cfg_path,
                 resume=False,
-            )
+            ),
+            label="Demo",
         )
+        if cancel_rc is not None or res is None:
+            return cancel_rc or 130
         _print_key_findings(res)
         return 0
 

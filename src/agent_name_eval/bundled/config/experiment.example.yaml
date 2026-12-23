@@ -198,6 +198,20 @@ judging:
 execution:
   repeats: 5
   concurrency: 12
+  # Optional fine-grained parallel pool & rate-limit controls:
+  # subject_concurrency: 12
+  # judge_concurrency: 16
+  # subprocess_concurrency: 4  # defaults to min(8, max(2, os.cpu_count() or 4))
+  # requests_per_minute: 600
+  # max_rps: 20.0
+  # per_provider_concurrency:
+  #   vertex_gemini: 12
+  #   vertex_anthropic: 8
+  # per_provider_rps:
+  #   vertex_anthropic: 5.0
+  adaptive_concurrency: true
+  min_concurrency: 1
+  adaptive_recovery_streak: 8
   seed: 20261222
   request_timeout_s: 90.0
   permutation_resamples: 5000

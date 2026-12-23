@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import statistics
 from typing import Any
@@ -351,28 +352,33 @@ async def judge_pairwise_both_orders(
     json_retries: int = 2,
     call_key: str = "",
 ) -> PairwiseJudgment:
-    """Evaluate treatment vs baseline in both A/B and B/A orders and reconcile."""
-    ab = await _judge_single_pairwise_order(
-        judge_spec,
-        provider,
-        task,
-        scrubbed_treatment,
-        scrubbed_baseline,
-        order="treatment_first",
-        json_retries=json_retries,
-        call_key=call_key,
-    )
-    ba = await _judge_single_pairwise_order(
-        judge_spec,
-        provider,
-        task,
-        scrubbed_baseline,
-        scrubbed_treatment,
-        order="baseline_first",
-        json_retries=json_retries,
-        call_key=call_key,
+    """Evaluate treatment vs baseline concurrently in both A/B and B/A orders and reconcile."""
+    ab, ba = await asyncio.gather(
+        _judge_single_pairwise_order(
+            judge_spec,
+            provider,
+            task,
+            scrubbed_treatment,
+            scrubbed_baseline,
+            order="treatment_first",
+            json_retries=json_retries,
+            call_key=call_key,
+        ),
+        _judge_single_pairwise_order(
+            judge_spec,
+            provider,
+            task,
+            scrubbed_baseline,
+            scrubbed_treatment,
+            order="baseline_first",
+            json_retries=json_retries,
+            call_key=call_key,
+        ),
     )
     return reconcile_pairwise_orders(judge_spec.id, judge_spec.family, baseline_id, ab, ba)
+
+
+score_pairwise_swapped = judge_pairwise_both_orders
 
 
 def filter_eligible_judges(

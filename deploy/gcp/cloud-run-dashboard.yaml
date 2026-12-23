@@ -26,7 +26,9 @@ spec:
           env:
             - name: GOOGLE_CLOUD_PROJECT
               value: "PROJECT_ID"
+          # 2 vCPU / 2Gi recommended so dashboard API/SSE serving remains responsive while launching
+          # or cancelling background evaluation subprocesses (subprocess_concurrency auto-scales to 2 on 2 vCPU).
           resources:
             limits:
-              cpu: "1"
+              cpu: "2"
               memory: "2Gi"

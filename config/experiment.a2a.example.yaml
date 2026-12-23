@@ -156,6 +156,20 @@ judging:
 execution:
   repeats: 2
   concurrency: 12
+  subject_concurrency: 12
+  judge_concurrency: 12
+  # subprocess_concurrency: 4  # defaults to min(8, max(2, os.cpu_count() or 4))
+  # per_provider_concurrency:
+  #   vertex_gemini: 10
+  #   vertex_anthropic: 6
+  # per_model_concurrency:
+  #   gemini-3.8-flash: 10
+  # requests_per_minute: 600
+  # max_rps: 10.0
+  # per_provider_rps:
+  #   vertex_anthropic: 5.0
+  adaptive_concurrency: true
+  min_concurrency: 1
   seed: 20261222
   request_timeout_s: 90.0
   permutation_resamples: 1000

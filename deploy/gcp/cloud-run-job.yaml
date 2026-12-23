@@ -22,6 +22,10 @@ spec:
                 - "--out"
                 - "/tmp/runs/full-2x5"
                 - "--resume"
+                - "--subject-concurrency"
+                - "16"
+                - "--judge-concurrency"
+                - "24"
                 - "--gcs"
                 - "gs://BUCKET_NAME/agent-name-eval/runs/full-2x5"
               env:
@@ -42,7 +46,9 @@ spec:
                     secretKeyRef:
                       key: latest
                       name: gemini-api-key
+              # CPU/memory sizing note: subprocess_concurrency defaults to min(8, max(2, os.cpu_count())).
+              # 4 vCPU / 4Gi handles high-concurrency pure_inference, a2a, and agentic pytest workloads cleanly.
               resources:
                 limits:
-                  cpu: "2"
+                  cpu: "4"
                   memory: "4Gi"

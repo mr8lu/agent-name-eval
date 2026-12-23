@@ -7,6 +7,7 @@ Run inside an isolated container when evaluating untrusted external models.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from fractions import Fraction
 import json
@@ -537,4 +538,19 @@ def grade_exact_string(
         reason="Exact string match" if passed else f"Got '{norm_cand}', expected '{norm_exp}'",
         details={"extracted": norm_cand, "expected": norm_exp},
     )
+
+
+async def agrade_response(
+    task: Task,
+    response_text: str,
+    *,
+    subprocess_semaphore: Any | None = None,
+) -> GradeResult:
+    """Grade an objective task without blocking the asyncio event loop on subprocesses."""
+    if task.grader == "python_tests":
+        if subprocess_semaphore is not None:
+            async with subprocess_semaphore:
+                return await asyncio.to_thread(grade_response, task, response_text)
+        return await asyncio.to_thread(grade_response, task, response_text)
+    return grade_response(task, response_text)
 

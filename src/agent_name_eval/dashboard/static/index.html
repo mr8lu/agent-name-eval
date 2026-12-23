@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>agent-name-eval - Experimental Evaluation Workbench</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='15' font-weight='700' fill='%23ffffff'%3EAE%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=4">
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -415,12 +415,66 @@
                 <input id="cfg-temperature" class="text-input" type="number" min="0" max="2" step="0.1" placeholder="Model default">
               </div>
               <div class="field-group">
-                <label class="field-label" for="cfg-concurrency">Concurrency</label>
-                <input id="cfg-concurrency" class="text-input" type="number" min="1" max="64" value="16">
+                <label class="field-label" for="cfg-concurrency">Base Concurrency</label>
+                <input id="cfg-concurrency" class="text-input" type="number" min="1" max="256" value="16">
               </div>
               <div class="field-group">
                 <label class="field-label" for="cfg-seed">Random Seed</label>
                 <input id="cfg-seed" class="text-input" type="number" value="42">
+              </div>
+            </div>
+
+            <div class="form-row four-col mt-12">
+              <div class="field-group">
+                <label class="field-label" for="cfg-subject-concurrency">Subject Pool Concurrency</label>
+                <input id="cfg-subject-concurrency" class="text-input" type="number" min="1" max="256" placeholder="Auto (= Base)">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfg-judge-concurrency">Judge Pool Concurrency</label>
+                <input id="cfg-judge-concurrency" class="text-input" type="number" min="1" max="256" placeholder="Auto (= Base)">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfg-subprocess-concurrency">Subprocess Pool Limit</label>
+                <input id="cfg-subprocess-concurrency" class="text-input" type="number" min="1" max="128" placeholder="Auto (CPU)">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfg-min-concurrency">Min Concurrency Floor</label>
+                <input id="cfg-min-concurrency" class="text-input" type="number" min="1" max="256" value="1" placeholder="1">
+              </div>
+            </div>
+
+            <div class="form-row three-col mt-12">
+              <div class="field-group">
+                <label class="field-label" for="cfg-requests-per-minute">Requests / Min (RPM)</label>
+                <input id="cfg-requests-per-minute" class="text-input" type="number" min="1" step="1" placeholder="Unbounded">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfg-max-rps">Optional Global Max RPS Override</label>
+                <input id="cfg-max-rps" class="text-input" type="number" min="0.1" step="0.5" placeholder="Unbounded">
+              </div>
+              <div class="field-group">
+                <label class="field-label">Adaptive 429 Concurrency Backoff</label>
+                <div class="toggle-box">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="cfg-adaptive-concurrency" checked>
+                    <span>Auto AIMD backoff on HTTP 429 &amp; recovery on 200 OK</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-row three-col mt-12">
+              <div class="field-group">
+                <label class="field-label" for="cfg-per-provider-concurrency">Per-Provider Concurrency (`KEY=INT`)</label>
+                <input id="cfg-per-provider-concurrency" class="text-input mono" type="text" placeholder="e.g. vertex_gemini=8, openai=4">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfg-per-model-concurrency">Per-Model Concurrency (`MODEL=INT`)</label>
+                <input id="cfg-per-model-concurrency" class="text-input mono" type="text" placeholder="e.g. gpt-4o=4, gemini-2.5-pro=6">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfg-per-provider-rps">Per-Provider Max RPS (`KEY=FLOAT`)</label>
+                <input id="cfg-per-provider-rps" class="text-input mono" type="text" placeholder="e.g. vertex_anthropic=5.0, openai=2.5">
               </div>
             </div>
 
@@ -563,6 +617,8 @@
             <p class="card-desc" id="monitor-selected-subtitle">Click any run above to inspect live phase progress, per-condition cells, and launcher logs.</p>
           </div>
           <div class="header-actions">
+            <button type="button" id="monitor-cancel-run-btn" class="btn btn-danger-sm hidden">Cancel Run</button>
+            <button type="button" id="monitor-resume-run-btn" class="btn btn-secondary btn-sm hidden">Resume Run</button>
             <button type="button" id="monitor-open-results-btn" class="btn btn-primary btn-sm hidden">Open in Results &amp; Analysis</button>
           </div>
         </div>
@@ -618,6 +674,8 @@
               <a id="dl-report-md" class="btn btn-secondary btn-sm" href="#" download>report.md</a>
               <a id="dl-summary-json" class="btn btn-secondary btn-sm" href="#" download>summary.json</a>
               <a id="dl-results-csv" class="btn btn-secondary btn-sm" href="#" download>results.csv</a>
+              <a id="dl-phase-timings-json" class="btn btn-secondary btn-sm" href="#" download>phase_timings.json</a>
+              <a id="dl-progress-json" class="btn btn-secondary btn-sm" href="#" download>progress.json</a>
             </div>
           </div>
         </div>
@@ -817,6 +875,6 @@
     </section>
   </main>
 
-  <script type="module" src="/static/app.js?v=3"></script>
+  <script type="module" src="/static/app.js?v=4"></script>
 </body>
 </html>

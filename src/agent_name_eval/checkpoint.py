@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -127,20 +129,69 @@ def load_jsonl_checkpoint(
     return records
 
 
-class JsonlCheckpointWriter:
-    """Concurrency-safe append-only JSONL writer backed by an asyncio.Lock."""
+class AsyncJsonlWriter:
+    """Concurrency-safe append-only JSONL writer backed by an asyncio.Lock with flush and aclose."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = asyncio.Lock()
+        self._fh: io.TextIOWrapper | None = None
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _write_serialized_sync(self, serialized: str) -> None:
+        if self._fh is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = self.path.open("a", encoding="utf-8")
+        self._fh.write(serialized)
+        self._fh.flush()
+
+    def _flush_sync(self) -> None:
+        if self._fh is not None and not self._fh.closed:
+            self._fh.flush()
+
+    def _close_sync(self) -> None:
+        if self._fh is not None:
+            try:
+                if not self._fh.closed:
+                    self._fh.flush()
+                    self._fh.close()
+            finally:
+                self._fh = None
 
     async def append(self, record: dict[str, Any]) -> None:
         serialized = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\x0a"
         async with self._lock:
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(serialized)
-                fh.flush()
+            if self._closed:
+                raise RuntimeError(f"Cannot append to closed AsyncJsonlWriter ({self.path}).")
+            await asyncio.to_thread(self._write_serialized_sync, serialized)
+
+    async def flush(self) -> None:
+        try:
+            async with self._lock:
+                if not self._closed and self._fh is not None:
+                    await asyncio.to_thread(self._flush_sync)
+        except asyncio.CancelledError:
+            self._flush_sync()
+            raise
+
+    async def aclose(self) -> None:
+        try:
+            async with self._lock:
+                self._closed = True
+                if self._fh is not None:
+                    await asyncio.to_thread(self._close_sync)
+        except asyncio.CancelledError:
+            self._closed = True
+            self._close_sync()
+            raise
+
+
+JsonlCheckpointWriter = AsyncJsonlWriter
 
 
 def _sanitize_filename_token(token: str) -> str:
@@ -158,6 +209,9 @@ class RunCheckpoint:
         self.judgments_path = self.run_dir / "judgments.jsonl"
         self.transcripts_path = self.run_dir / "a2a_transcripts.jsonl"
         self.trajectories_path = self.run_dir / "agent_trajectories.jsonl"
+        self.telemetry_path = self.run_dir / ".concurrency_telemetry.json"
+        self.progress_path = self.run_dir / "progress.json"
+        self.phase_timings_path = self.run_dir / "phase_timings.json"
         self.agentic_checkpoints_dir = self.run_dir / "agentic_checkpoints"
 
     def step_checkpoint_path(
@@ -167,12 +221,28 @@ class RunCheckpoint:
         task_id: str,
         repeat_idx: int,
     ) -> Path:
-        """Return the per-trial step checkpoint JSONL path inside run_dir/agentic_checkpoints."""
-        fname = (
+        """Return a collision-free per-trial step checkpoint JSONL path inside run_dir/agentic_checkpoints."""
+        legacy_fname = (
             f"{_sanitize_filename_token(subject_id)}__"
             f"{_sanitize_filename_token(condition_id)}__"
             f"{_sanitize_filename_token(task_id)}__"
             f"r{int(repeat_idx)}.jsonl"
+        )
+        legacy_path = self.agentic_checkpoints_dir / legacy_fname
+        if legacy_path.exists():
+            return legacy_path
+
+        key_digest = hashlib.sha256(
+            json.dumps(
+                [str(subject_id), str(condition_id), str(task_id), int(repeat_idx)],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        fname = (
+            f"{_sanitize_filename_token(subject_id)}__"
+            f"{_sanitize_filename_token(condition_id)}__"
+            f"{_sanitize_filename_token(task_id)}__"
+            f"r{int(repeat_idx)}__{key_digest}.jsonl"
         )
         return self.agentic_checkpoints_dir / fname
 
@@ -183,6 +253,9 @@ class RunCheckpoint:
             self.judgments_path,
             self.transcripts_path,
             self.trajectories_path,
+            self.telemetry_path,
+            self.progress_path,
+            self.phase_timings_path,
         ):
             if path.exists():
                 path.unlink()
@@ -221,15 +294,15 @@ class RunCheckpoint:
             repair_truncated=repair_truncated,
         )
 
-    def responses_writer(self) -> JsonlCheckpointWriter:
-        return JsonlCheckpointWriter(self.responses_path)
+    def responses_writer(self) -> AsyncJsonlWriter:
+        return AsyncJsonlWriter(self.responses_path)
 
-    def judgments_writer(self) -> JsonlCheckpointWriter:
-        return JsonlCheckpointWriter(self.judgments_path)
+    def judgments_writer(self) -> AsyncJsonlWriter:
+        return AsyncJsonlWriter(self.judgments_path)
 
-    def transcripts_writer(self) -> JsonlCheckpointWriter:
-        return JsonlCheckpointWriter(self.transcripts_path)
+    def transcripts_writer(self) -> AsyncJsonlWriter:
+        return AsyncJsonlWriter(self.transcripts_path)
 
-    def trajectories_writer(self) -> JsonlCheckpointWriter:
-        return JsonlCheckpointWriter(self.trajectories_path)
+    def trajectories_writer(self) -> AsyncJsonlWriter:
+        return AsyncJsonlWriter(self.trajectories_path)
 
