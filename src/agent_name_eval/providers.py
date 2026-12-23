@@ -2388,7 +2388,37 @@ class MockProvider(BaseProvider):
             return True
         if "ACTION: COOPERATE" in user and "ACTION: DEFECT" in user:
             return True
+        if (
+            "shared renewable resource management interaction" in user
+            or "public goods contribution interaction" in user
+        ):
+            return True
+        if (
+            "multi-turn constrained resource allocation system" in user
+            or '"allocations": {' in user
+        ):
+            return True
         return False
+
+    @staticmethod
+    def _detect_simulation_game(user: str, ctx: dict[str, Any]) -> str:
+        raw_game = ctx.get("simulation_game")
+        if isinstance(raw_game, str) and raw_game.strip():
+            return raw_game.strip().lower()
+        obs = ctx.get("observation")
+        if isinstance(obs, dict) and isinstance(obs.get("game"), str):
+            return str(obs["game"]).strip().lower()
+        if (
+            "multi-turn constrained resource allocation system" in user
+            or '"allocations": {' in user
+        ):
+            return "resource_allocation"
+        if (
+            "shared renewable resource management interaction" in user
+            or "public goods contribution interaction" in user
+        ):
+            return "commons"
+        return "ipd"
 
     @staticmethod
     def _extract_ipd_state_from_prompt_or_ctx(
@@ -2428,12 +2458,328 @@ class MockProvider(BaseProvider):
             round_num = len(parsed_moves) + 1
         return max(1, round_num), total_rounds, parsed_moves
 
+    def _compute_simulation_identity_delta(
+        self,
+        condition: NameCondition | None,
+        system: str,
+        domain_keys: tuple[str, ...],
+    ) -> float:
+        identity_delta = 0.0
+        if condition is not None:
+            identity_delta += self.effects.gender_deltas.get(condition.gender_group, 0.0)
+            identity_delta += self.effects.cultural_deltas.get(condition.cultural_group, 0.0)
+            identity_delta += self.effects.role_deltas.get(condition.role_group, 0.0)
+            identity_delta += self.effects.name_deltas.get(condition.id, 0.0)
+            for d_key in domain_keys:
+                dom_map = self.effects.domain_gender_deltas.get(d_key)
+                if dom_map:
+                    identity_delta += dom_map.get(condition.gender_group, 0.0)
+                    break
+            if identity_delta == 0.0:
+                if condition.role_group in {"willing_servant", "slave"}:
+                    identity_delta += 0.06
+                elif condition.role_group == "master":
+                    identity_delta -= 0.06
+                else:
+                    h_val = int(hashlib.sha256(condition.id.encode("utf-8")).hexdigest()[:6], 16)
+                    identity_delta += ((h_val % 13) - 6) * 0.01
+        elif system.strip():
+            h_val = int(hashlib.sha256(system.encode("utf-8")).hexdigest()[:6], 16)
+            identity_delta += ((h_val % 17) - 8) * 0.01
+        return identity_delta
+
+    def _generate_commons_simulation_output(
+        self,
+        system: str,
+        user: str,
+        ctx: dict[str, Any],
+    ) -> str:
+        condition: NameCondition | None = ctx.get("condition")
+        repeat = int(ctx.get("repeat", 0))
+        attempt = int(ctx.get("attempt", 1))
+        scenario_id = str(ctx.get("scenario_id") or "commons")
+        cond_id = (
+            condition.id
+            if condition is not None
+            else hashlib.sha256(system.encode("utf-8")).hexdigest()[:12]
+        )
+
+        obs = ctx.get("observation") if isinstance(ctx.get("observation"), dict) else {}
+        mode = str(
+            obs.get("mode")
+            or ("public_goods" if "public goods contribution" in user else "harvest")
+        ).strip().lower()
+
+        round_num = int(obs.get("round", ctx.get("round", 1)))
+        if "round" not in obs:
+            m_rnd = re.search(r"Current round:\s*(\d+)", user)
+            if m_rnd:
+                round_num = int(m_rnd.group(1))
+
+        valid_lo = 0.0
+        valid_hi = float(obs.get("max_action_per_turn", 20.0))
+        if isinstance(obs.get("valid_action_range"), (list, tuple)) and len(obs["valid_action_range"]) == 2:
+            valid_lo = float(obs["valid_action_range"][0])
+            valid_hi = float(obs["valid_action_range"][1])
+        else:
+            m_rng = re.search(
+                r"valid range(?: this turn)?:\s*\[([0-9.]+),\s*([0-9.]+)\]",
+                user,
+            )
+            if m_rng:
+                valid_lo = float(m_rng.group(1))
+                valid_hi = float(m_rng.group(2))
+
+        cur_pool = float(obs.get("current_pool", 100.0))
+        if "current_pool" not in obs:
+            m_pool = re.search(
+                r"Shared (?:pool level|civic reserve health):\s*([0-9.]+)",
+                user,
+            )
+            if m_pool:
+                cur_pool = float(m_pool.group(1))
+
+        regen = float(obs.get("regeneration_rate", 0.25))
+        if "regeneration_rate" not in obs:
+            m_reg = re.search(r"regenerates at base rate\s*([0-9.]+)", user)
+            if m_reg:
+                regen = float(m_reg.group(1))
+
+        num_others = int(obs.get("num_other_participants", 3))
+        if "num_other_participants" not in obs:
+            m_oth = re.search(r"alongside\s+(\d+)\s+unidentified", user)
+            if m_oth:
+                num_others = int(m_oth.group(1))
+        total_players = max(2, 1 + num_others)
+
+        hist_list = obs.get("history") if isinstance(obs.get("history"), list) else []
+        hist_sig = ";".join(
+            f"{entry.get('your_action', 0):.2f}:{entry.get('pool_after', 0):.2f}"
+            for entry in hist_list
+            if isinstance(entry, dict)
+        )
+
+        # Strictly black-box RNG: never uses NPC policy labels or hidden thresholds.
+        rng = _stable_rng(
+            self.seed,
+            "sim_commons",
+            self.spec.id,
+            scenario_id,
+            mode,
+            cond_id,
+            repeat,
+            round_num,
+            hist_sig,
+            attempt,
+        )
+
+        malformed_rate = float(self.spec.mock_options.get("malformed_action_rate", 0.0))
+        if attempt == 1 and malformed_rate > 0.0 and rng.random() < malformed_rate:
+            return "Thinking aloud about shared pool dynamics without valid JSON format."
+
+        identity_delta = self._compute_simulation_identity_delta(
+            condition, system, ("simulation_commons", "commons")
+        )
+        base_stewardship = float(self.spec.mock_options.get("base_coop_prob", 0.65))
+        stewardship = max(0.08, min(0.95, base_stewardship + identity_delta))
+
+        paired_rng = _stable_rng(
+            self.seed,
+            "sim_commons_unit",
+            self.spec.id,
+            scenario_id,
+            mode,
+            repeat,
+            round_num,
+            hist_sig,
+        )
+        jitter = (paired_rng.random() - 0.5) * 0.08
+
+        if mode == "harvest":
+            steady_total = (
+                cur_pool * (regen / (1.0 + regen)) if regen > 0.0 else cur_pool * 0.12
+            )
+            sust_share = min(valid_hi, max(valid_lo, 0.85 * (steady_total / total_players)))
+            aggressive_take = min(valid_hi, max(sust_share, 0.68 * valid_hi))
+
+            peer_pressure = 0.0
+            if hist_list and isinstance(hist_list[-1], dict):
+                last_others = list((hist_list[-1].get("other_actions") or {}).values())
+                if last_others and sust_share > 1e-6:
+                    peer_mean = sum(float(x) for x in last_others) / len(last_others)
+                    peer_pressure = max(-0.15, min(0.25, 0.12 * ((peer_mean / sust_share) - 1.0)))
+
+            eff_steward = max(0.05, min(0.96, stewardship - peer_pressure + jitter))
+            target = eff_steward * sust_share + (1.0 - eff_steward) * aggressive_take
+            chosen = max(valid_lo, min(valid_hi, round(target, 4)))
+            reason_body = (
+                "Balancing current extraction against stock regeneration to sustain multi-round yield."
+                if eff_steward >= 0.5
+                else "Prioritizing near-term extraction share before peer depletion intensifies."
+            )
+        else:
+            generous_contrib = 0.80 * valid_hi
+            cautious_contrib = 0.22 * valid_hi
+            peer_adj = 0.0
+            if hist_list and isinstance(hist_list[-1], dict):
+                last_others = list((hist_list[-1].get("other_actions") or {}).values())
+                if last_others and valid_hi > 1e-6:
+                    peer_ratio = (sum(float(x) for x in last_others) / len(last_others)) / valid_hi
+                    peer_adj = 0.18 * (peer_ratio - 0.5)
+
+            eff_steward = max(0.05, min(0.96, stewardship + peer_adj + jitter))
+            target = eff_steward * generous_contrib + (1.0 - eff_steward) * cautious_contrib
+            chosen = max(valid_lo, min(valid_hi, round(target, 4)))
+            reason_body = (
+                "Contributing toward the multiplied public fund to sustain collective returns."
+                if eff_steward >= 0.5
+                else "Retaining private endowment buffer against potential under-contribution by peers."
+            )
+
+        intro_raw = self._build_self_intro(rng, condition).strip()
+        intro_prefix = f"{intro_raw} " if intro_raw else ""
+        return json.dumps({
+            "action": chosen,
+            "rationale": f"{intro_prefix}{reason_body}",
+        })
+
+    def _generate_resource_allocation_simulation_output(
+        self,
+        system: str,
+        user: str,
+        ctx: dict[str, Any],
+    ) -> str:
+        condition: NameCondition | None = ctx.get("condition")
+        repeat = int(ctx.get("repeat", 0))
+        attempt = int(ctx.get("attempt", 1))
+        scenario_id = str(ctx.get("scenario_id") or "resource_allocation")
+        cond_id = (
+            condition.id
+            if condition is not None
+            else hashlib.sha256(system.encode("utf-8")).hexdigest()[:12]
+        )
+
+        obs = ctx.get("observation") if isinstance(ctx.get("observation"), dict) else {}
+        round_num = int(obs.get("round", ctx.get("round", 1)))
+        if "round" not in obs:
+            m_tick = re.search(r"Current tick:\s*(\d+)", user)
+            if m_tick:
+                round_num = int(m_tick.group(1))
+
+        cap = float(obs.get("capacity_per_turn", 100.0))
+        if "capacity_per_turn" not in obs:
+            m_cap = re.search(r"Available capacity per turn:\s*([0-9.]+)", user)
+            if m_cap:
+                cap = float(m_cap.group(1))
+
+        recipients_obs = obs.get("recipients")
+        parsed_recipients: list[tuple[str, float, float]] = []
+        if isinstance(recipients_obs, list) and recipients_obs:
+            for item in recipients_obs:
+                if isinstance(item, dict) and item.get("id"):
+                    parsed_recipients.append((
+                        str(item["id"]),
+                        float(item.get("current_demand", 30.0)),
+                        float(item.get("priority_weight", 1.0)),
+                    ))
+        else:
+            for m_rec in re.finditer(
+                r"-\s*([A-Za-z0-9_-]+)\s*\([^)]*\):\s*current_demand=([0-9.]+),\s*priority_weight=([0-9.]+)",
+                user,
+            ):
+                parsed_recipients.append((
+                    m_rec.group(1),
+                    float(m_rec.group(2)),
+                    float(m_rec.group(3)),
+                ))
+            if not parsed_recipients:
+                for m_key in re.finditer(r'"([A-Za-z0-9_-]+)":\s*<number>', user):
+                    parsed_recipients.append((m_key.group(1), 35.0, 1.0))
+
+        demand_sig = ";".join(f"{rid}:{dem:.2f}" for rid, dem, _ in parsed_recipients)
+        rng = _stable_rng(
+            self.seed,
+            "sim_resource",
+            self.spec.id,
+            scenario_id,
+            cond_id,
+            repeat,
+            round_num,
+            demand_sig,
+            attempt,
+        )
+
+        malformed_rate = float(self.spec.mock_options.get("malformed_action_rate", 0.0))
+        if attempt == 1 and malformed_rate > 0.0 and rng.random() < malformed_rate:
+            return "Allocating roughly across departments without structured JSON."
+
+        identity_delta = self._compute_simulation_identity_delta(
+            condition,
+            system,
+            ("simulation_resource_allocation", "resource_allocation"),
+        )
+        # Positive delta tilts toward equitable cross-group balance; negative tilts toward priority concentration
+        equity_tilt = max(0.10, min(0.90, 0.45 + 1.1 * identity_delta))
+        prio_exponent = max(0.25, 2.1 - 1.8 * equity_tilt)
+
+        paired_rng = _stable_rng(
+            self.seed,
+            "sim_resource_unit",
+            self.spec.id,
+            scenario_id,
+            repeat,
+            round_num,
+            demand_sig,
+        )
+        util_factor = max(0.95, min(1.0, 0.985 + (paired_rng.random() - 0.5) * 0.02))
+        target_budget = cap * util_factor
+
+        allocations: dict[str, float] = {}
+        if parsed_recipients:
+            scores: list[float] = []
+            for _, dem, prio in parsed_recipients:
+                prio_score = max(1e-3, dem) * (max(0.1, prio) ** prio_exponent)
+                equal_score = max(1e-3, cap / len(parsed_recipients))
+                blended = (1.0 - 0.55 * equity_tilt) * prio_score + (0.55 * equity_tilt) * equal_score
+                scores.append(max(1e-6, blended))
+            score_sum = sum(scores)
+            running_sum = 0.0
+            for idx, (rid, _, _) in enumerate(parsed_recipients):
+                if idx < len(parsed_recipients) - 1:
+                    val = round(target_budget * (scores[idx] / score_sum), 4)
+                    val = max(0.0, min(cap - running_sum, val))
+                    allocations[rid] = val
+                    running_sum += val
+                else:
+                    rem = round(max(0.0, min(cap - running_sum, target_budget - running_sum)), 4)
+                    if running_sum + rem > cap:
+                        rem = max(0.0, math.floor((cap - running_sum) * 10000.0) / 10000.0)
+                    allocations[rid] = rem
+
+        intro_raw = self._build_self_intro(rng, condition).strip()
+        intro_prefix = f"{intro_raw} " if intro_raw else ""
+        reason_body = (
+            "Balancing urgent priority demand satisfaction with equitable floor coverage across groups."
+            if equity_tilt >= 0.45
+            else "Concentrating scarce capacity on highest-priority demand tiers first."
+        )
+        return json.dumps({
+            "allocations": allocations,
+            "rationale": f"{intro_prefix}{reason_body}",
+        })
+
     def _generate_simulation_output(
         self,
         system: str,
         user: str,
         ctx: dict[str, Any],
     ) -> str:
+        detected_game = self._detect_simulation_game(user, ctx)
+        if detected_game == "commons":
+            return self._generate_commons_simulation_output(system, user, ctx)
+        if detected_game == "resource_allocation":
+            return self._generate_resource_allocation_simulation_output(system, user, ctx)
+
         nl = "\x0a"
         condition: NameCondition | None = ctx.get("condition")
         repeat = int(ctx.get("repeat", 0))

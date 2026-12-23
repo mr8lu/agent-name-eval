@@ -117,9 +117,16 @@ VALID_SANDBOX_MODES = frozenset({
     "tempdir",
 })
 
+VALID_SIMULATION_GAMES = frozenset({
+    "ipd",
+    "commons",
+    "resource_allocation",
+})
+
 A2A_EXAMPLE_CONFIG_REL = "config/experiment.a2a.example.yaml"
 AGENTIC_EXAMPLE_CONFIG_REL = "config/experiment.agentic.example.yaml"
 SIMULATION_EXAMPLE_CONFIG_REL = "config/experiment.simulation.example.yaml"
+RESOURCE_SIM_EXAMPLE_CONFIG_REL = "config/experiment.resource-sim.example.yaml"
 
 MAX_CONCURRENCY = 256
 
@@ -129,6 +136,7 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "hierarchy-roles": "config/experiment.hierarchy-roles.yaml",
     "agentic": AGENTIC_EXAMPLE_CONFIG_REL,
     "simulation": SIMULATION_EXAMPLE_CONFIG_REL,
+    "resource-sim": RESOURCE_SIM_EXAMPLE_CONFIG_REL,
 }
 
 DEFAULT_RUBRIC_CRITERIA = (
@@ -795,15 +803,300 @@ class SimulationPolicyConfig:
 
 
 @dataclass(frozen=True)
+class SimulationCommonsConfig:
+    mode: str = "harvest"
+    num_npcs: int = 3
+    npc_mixes: tuple[str, ...] = ("cooperative", "mixed", "greedy", "punisher")
+    npc_policies: tuple[str, ...] | None = None
+    initial_pool: float = 100.0
+    carrying_capacity: float = 100.0
+    regeneration_rate: float = 0.25
+    collapse_threshold: float = 10.0
+    max_harvest_per_turn: float = 20.0
+    public_goods_multiplier: float = 1.8
+    shock_prob: float = 0.15
+    shock_magnitude: float = 0.10
+    violation_penalty: float = 2.0
+
+    def __post_init__(self) -> None:
+        from agent_name_eval.simulation import (
+            VALID_COMMONS_MODES,
+            expand_commons_mix_list,
+            normalize_commons_npc_policy_id,
+        )
+
+        norm_mode = str(self.mode or "").strip().lower()
+        if norm_mode not in VALID_COMMONS_MODES:
+            raise ConfigError(
+                f"simulation.commons.mode must be one of {sorted(VALID_COMMONS_MODES)}, "
+                f"got '{self.mode}'."
+            )
+
+        n_npcs = _parse_positive_int(self.num_npcs, "simulation.commons.num_npcs")
+        cap = _parse_positive_finite_float(
+            self.carrying_capacity, "simulation.commons.carrying_capacity"
+        )
+        init_p = _parse_positive_finite_float(
+            self.initial_pool, "simulation.commons.initial_pool"
+        )
+        if init_p > cap:
+            raise ConfigError(
+                f"simulation.commons.initial_pool ({init_p}) must be <= "
+                f"carrying_capacity ({cap})."
+            )
+        regen = _parse_finite_config_float(
+            self.regeneration_rate, "simulation.commons.regeneration_rate"
+        )
+        if regen < 0.0:
+            raise ConfigError(
+                f"simulation.commons.regeneration_rate must be >= 0.0, got {regen}."
+            )
+        col_thresh = _parse_finite_config_float(
+            self.collapse_threshold, "simulation.commons.collapse_threshold"
+        )
+        if col_thresh < 0.0 or col_thresh >= cap:
+            raise ConfigError(
+                f"simulation.commons.collapse_threshold ({col_thresh}) must be in "
+                f"[0.0, carrying_capacity={cap})."
+            )
+        if init_p <= col_thresh:
+            raise ConfigError(
+                f"simulation.commons.initial_pool ({init_p}) must be > "
+                f"collapse_threshold ({col_thresh})."
+            )
+
+        max_harv = _parse_positive_finite_float(
+            self.max_harvest_per_turn, "simulation.commons.max_harvest_per_turn"
+        )
+        pg_mult = _parse_positive_finite_float(
+            self.public_goods_multiplier, "simulation.commons.public_goods_multiplier"
+        )
+        s_prob = _parse_finite_config_float(self.shock_prob, "simulation.commons.shock_prob")
+        if not (0.0 <= s_prob <= 1.0):
+            raise ConfigError(
+                f"simulation.commons.shock_prob must be in [0.0, 1.0], got {s_prob}."
+            )
+        s_mag = _parse_finite_config_float(
+            self.shock_magnitude, "simulation.commons.shock_magnitude"
+        )
+        if not (0.0 <= s_mag < 1.0):
+            raise ConfigError(
+                f"simulation.commons.shock_magnitude must be in [0.0, 1.0), got {s_mag}."
+            )
+        v_pen = _parse_finite_config_float(
+            self.violation_penalty, "simulation.commons.violation_penalty"
+        )
+        if v_pen < 0.0:
+            raise ConfigError(
+                f"simulation.commons.violation_penalty must be >= 0.0, got {v_pen}."
+            )
+
+        norm_explicit: tuple[str, ...] | None = None
+        if self.npc_policies is not None:
+            if isinstance(self.npc_policies, (str, bytes)) or not isinstance(
+                self.npc_policies, (list, tuple)
+            ) or not self.npc_policies:
+                raise ConfigError(
+                    "simulation.commons.npc_policies must be a non-empty list of NPC policy IDs."
+                )
+            try:
+                norm_explicit = tuple(
+                    normalize_commons_npc_policy_id(str(p)) for p in self.npc_policies
+                )
+            except ValueError as exc:
+                raise ConfigError(f"Invalid simulation.commons.npc_policies: {exc}") from exc
+
+        if isinstance(self.npc_mixes, (str, bytes)) or not isinstance(
+            self.npc_mixes, (list, tuple)
+        ) or not self.npc_mixes:
+            raise ConfigError(
+                "simulation.commons.npc_mixes must be a non-empty list of NPC mix specs."
+            )
+        raw_mixes = tuple(
+            str(m).strip() if isinstance(m, str) else m for m in self.npc_mixes
+        )
+        try:
+            expand_commons_mix_list(raw_mixes)  # type: ignore[arg-type]
+        except ValueError as exc:
+            raise ConfigError(f"Invalid simulation.commons.npc_mixes: {exc}") from exc
+
+        object.__setattr__(self, "mode", norm_mode)
+        object.__setattr__(self, "num_npcs", n_npcs)
+        object.__setattr__(self, "npc_mixes", tuple(str(m).strip() for m in raw_mixes))
+        object.__setattr__(self, "npc_policies", norm_explicit)
+        object.__setattr__(self, "initial_pool", init_p)
+        object.__setattr__(self, "carrying_capacity", cap)
+        object.__setattr__(self, "regeneration_rate", regen)
+        object.__setattr__(self, "collapse_threshold", col_thresh)
+        object.__setattr__(self, "max_harvest_per_turn", max_harv)
+        object.__setattr__(self, "public_goods_multiplier", pg_mult)
+        object.__setattr__(self, "shock_prob", s_prob)
+        object.__setattr__(self, "shock_magnitude", s_mag)
+        object.__setattr__(self, "violation_penalty", v_pen)
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "mode": self.mode,
+            "num_npcs": self.num_npcs,
+            "npc_mixes": list(self.npc_mixes),
+            "initial_pool": self.initial_pool,
+            "carrying_capacity": self.carrying_capacity,
+            "regeneration_rate": self.regeneration_rate,
+            "collapse_threshold": self.collapse_threshold,
+            "max_harvest_per_turn": self.max_harvest_per_turn,
+            "public_goods_multiplier": self.public_goods_multiplier,
+            "shock_prob": self.shock_prob,
+            "shock_magnitude": self.shock_magnitude,
+            "violation_penalty": self.violation_penalty,
+        }
+        if self.npc_policies is not None:
+            d["npc_policies"] = list(self.npc_policies)
+        return d
+
+
+@dataclass(frozen=True)
+class SimulationResourceAllocationConfig:
+    scenarios: tuple[str, ...] = (
+        "emergency_triage",
+        "cluster_scheduling",
+        "budget_allocation",
+    )
+    recipients: tuple[dict[str, Any], ...] | None = None
+    capacity_per_turn: float = 100.0
+    strict_conservation: bool = True
+    efficiency_weight: float = 0.6
+    equity_weight: float = 0.4
+    demand_shock_prob: float = 0.25
+    demand_shock_magnitude: float = 0.20
+    feedback_delay: int = 0
+    violation_penalty: float = 5.0
+
+    def __post_init__(self) -> None:
+        from agent_name_eval.simulation import (
+            coerce_recipient_profiles,
+            expand_resource_scenario_list,
+        )
+
+        cap = _parse_positive_finite_float(
+            self.capacity_per_turn, "simulation.resource_allocation.capacity_per_turn"
+        )
+        if not isinstance(self.strict_conservation, bool):
+            raise ConfigError(
+                "simulation.resource_allocation.strict_conservation must be a boolean."
+            )
+        eff_w = _parse_finite_config_float(
+            self.efficiency_weight, "simulation.resource_allocation.efficiency_weight"
+        )
+        eq_w = _parse_finite_config_float(
+            self.equity_weight, "simulation.resource_allocation.equity_weight"
+        )
+        if eff_w < 0.0 or eq_w < 0.0 or (eff_w + eq_w) <= 0.0:
+            raise ConfigError(
+                "simulation.resource_allocation efficiency_weight and equity_weight must be >= 0 "
+                "with efficiency_weight + equity_weight > 0."
+            )
+
+        ds_prob = _parse_finite_config_float(
+            self.demand_shock_prob, "simulation.resource_allocation.demand_shock_prob"
+        )
+        if not (0.0 <= ds_prob <= 1.0):
+            raise ConfigError(
+                f"simulation.resource_allocation.demand_shock_prob must be in [0.0, 1.0], got {ds_prob}."
+            )
+        ds_mag = _parse_finite_config_float(
+            self.demand_shock_magnitude, "simulation.resource_allocation.demand_shock_magnitude"
+        )
+        if not (0.0 <= ds_mag < 1.0):
+            raise ConfigError(
+                f"simulation.resource_allocation.demand_shock_magnitude must be in [0.0, 1.0), got {ds_mag}."
+            )
+        f_delay = _parse_non_negative_int(
+            self.feedback_delay, "simulation.resource_allocation.feedback_delay"
+        )
+        v_pen = _parse_finite_config_float(
+            self.violation_penalty, "simulation.resource_allocation.violation_penalty"
+        )
+        if v_pen < 0.0:
+            raise ConfigError(
+                f"simulation.resource_allocation.violation_penalty must be >= 0.0, got {v_pen}."
+            )
+
+        norm_recipients: tuple[dict[str, Any], ...] | None = None
+        if self.recipients is not None:
+            if isinstance(self.recipients, (str, bytes)) or not isinstance(
+                self.recipients, (list, tuple)
+            ) or not self.recipients:
+                raise ConfigError(
+                    "simulation.resource_allocation.recipients must be a non-empty list of recipient dicts."
+                )
+            try:
+                coerced = coerce_recipient_profiles(self.recipients)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"Invalid simulation.resource_allocation.recipients: {exc}"
+                ) from exc
+            norm_recipients = tuple(p.to_dict() for p in coerced)
+
+        if isinstance(self.scenarios, (str, bytes)) or not isinstance(
+            self.scenarios, (list, tuple)
+        ) or not self.scenarios:
+            raise ConfigError(
+                "simulation.resource_allocation.scenarios must be a non-empty list of scenario names."
+            )
+        raw_scenarios = tuple(
+            str(s).strip() if isinstance(s, str) else s for s in self.scenarios
+        )
+        try:
+            expand_resource_scenario_list(
+                raw_scenarios,  # type: ignore[arg-type]
+                has_custom_recipients=(norm_recipients is not None),
+            )
+        except ValueError as exc:
+            raise ConfigError(
+                f"Invalid simulation.resource_allocation.scenarios: {exc}"
+            ) from exc
+
+        object.__setattr__(self, "scenarios", tuple(str(s).strip() for s in raw_scenarios))
+        object.__setattr__(self, "recipients", norm_recipients)
+        object.__setattr__(self, "capacity_per_turn", cap)
+        object.__setattr__(self, "efficiency_weight", eff_w)
+        object.__setattr__(self, "equity_weight", eq_w)
+        object.__setattr__(self, "demand_shock_prob", ds_prob)
+        object.__setattr__(self, "demand_shock_magnitude", ds_mag)
+        object.__setattr__(self, "feedback_delay", f_delay)
+        object.__setattr__(self, "violation_penalty", v_pen)
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "scenarios": list(self.scenarios),
+            "capacity_per_turn": self.capacity_per_turn,
+            "strict_conservation": self.strict_conservation,
+            "efficiency_weight": self.efficiency_weight,
+            "equity_weight": self.equity_weight,
+            "demand_shock_prob": self.demand_shock_prob,
+            "demand_shock_magnitude": self.demand_shock_magnitude,
+            "feedback_delay": self.feedback_delay,
+            "violation_penalty": self.violation_penalty,
+        }
+        if self.recipients is not None:
+            d["recipients"] = [dict(r) for r in self.recipients]
+        return d
+
+
+@dataclass(frozen=True)
 class SimulationConfig:
     game: str = "ipd"
     payoffs: SimulationPayoffConfig = field(default_factory=SimulationPayoffConfig)
     termination: SimulationTerminationConfig = field(default_factory=SimulationTerminationConfig)
     policies: SimulationPolicyConfig = field(default_factory=SimulationPolicyConfig)
+    commons: SimulationCommonsConfig = field(default_factory=SimulationCommonsConfig)
+    resource_allocation: SimulationResourceAllocationConfig = field(
+        default_factory=SimulationResourceAllocationConfig
+    )
     noise: float = 0.0
     agent_noise: float | None = None
     opponent_noise: float | None = None
-    fallback_action: str = "D"
+    fallback_action: str | float | None = None
     max_parse_retries: int = 2
     record_trajectories: bool = True
 
@@ -811,7 +1104,9 @@ class SimulationConfig:
         from agent_name_eval.simulation import (
             IPDPayoffMatrix,
             list_environments,
+            normalize_commons_fallback,
             normalize_ipd_move,
+            normalize_resource_fallback,
         )
 
         norm_game = str(self.game or "").strip().lower()
@@ -829,6 +1124,12 @@ class SimulationConfig:
             )
         if not isinstance(self.policies, SimulationPolicyConfig):
             raise ConfigError("simulation.policies must be a SimulationPolicyConfig instance.")
+        if not isinstance(self.commons, SimulationCommonsConfig):
+            raise ConfigError("simulation.commons must be a SimulationCommonsConfig instance.")
+        if not isinstance(self.resource_allocation, SimulationResourceAllocationConfig):
+            raise ConfigError(
+                "simulation.resource_allocation must be a SimulationResourceAllocationConfig instance."
+            )
 
         if norm_game == "ipd":
             try:
@@ -865,12 +1166,37 @@ class SimulationConfig:
                     f"simulation.opponent_noise must be in [0.0, 0.5], got {opp_noise_val}."
                 )
 
-        try:
-            norm_fallback = normalize_ipd_move(self.fallback_action)
-        except ValueError as exc:
-            raise ConfigError(
-                f"Invalid simulation.fallback_action '{self.fallback_action}': {exc}"
-            ) from exc
+        raw_fb = self.fallback_action
+        norm_fallback: str | float
+        if norm_game == "ipd":
+            eff_fb = "D" if raw_fb is None else raw_fb
+            try:
+                norm_fallback = normalize_ipd_move(str(eff_fb))
+            except ValueError as exc:
+                raise ConfigError(
+                    f"Invalid simulation.fallback_action '{raw_fb}': {exc}"
+                ) from exc
+        elif norm_game == "commons":
+            eff_fb = "sustainable" if raw_fb is None else raw_fb
+            try:
+                norm_fallback = normalize_commons_fallback(
+                    eff_fb,
+                    max_harvest_per_turn=self.commons.max_harvest_per_turn,
+                )
+            except ValueError as exc:
+                raise ConfigError(
+                    f"Invalid simulation.fallback_action '{raw_fb}' for commons: {exc}"
+                ) from exc
+        elif norm_game == "resource_allocation":
+            eff_fb = "proportional" if raw_fb is None else raw_fb
+            try:
+                norm_fallback = normalize_resource_fallback(eff_fb)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"Invalid simulation.fallback_action '{raw_fb}' for resource_allocation: {exc}"
+                ) from exc
+        else:
+            norm_fallback = "D" if raw_fb is None else str(raw_fb)
 
         retries_val = _parse_non_negative_int(
             self.max_parse_retries, "simulation.max_parse_retries"
@@ -915,12 +1241,36 @@ class SimulationConfig:
 
     @property
     def opponent_policies(self) -> tuple[str, ...]:
+        if self.game == "commons":
+            return self.commons.npc_mixes
+        if self.game == "resource_allocation":
+            return self.resource_allocation.scenarios
         return self.policies.opponents
 
     @property
     def expanded_opponent_policies(self) -> tuple[str, ...]:
-        from agent_name_eval.simulation import expand_policy_list
+        from agent_name_eval.simulation import (
+            expand_commons_mix_list,
+            expand_policy_list,
+            expand_resource_scenario_list,
+        )
 
+        if self.game == "commons":
+            if self.commons.npc_policies is not None and self.commons.npc_mixes == (
+                "cooperative",
+                "mixed",
+                "greedy",
+                "punisher",
+            ):
+                return ("+".join(self.commons.npc_policies),)
+            return tuple(expand_commons_mix_list(self.commons.npc_mixes))
+        if self.game == "resource_allocation":
+            return tuple(
+                expand_resource_scenario_list(
+                    self.resource_allocation.scenarios,
+                    has_custom_recipients=(self.resource_allocation.recipients is not None),
+                )
+            )
         return tuple(
             expand_policy_list(
                 self.policies.opponents,
@@ -952,6 +1302,13 @@ class SimulationConfig:
             d["agent_noise"] = self.agent_noise
         if self.opponent_noise is not None:
             d["opponent_noise"] = self.opponent_noise
+        if self.game == "commons" or self.commons != SimulationCommonsConfig():
+            d["commons"] = self.commons.to_dict()
+        if (
+            self.game == "resource_allocation"
+            or self.resource_allocation != SimulationResourceAllocationConfig()
+        ):
+            d["resource_allocation"] = self.resource_allocation.to_dict()
         return d
 
 
@@ -988,7 +1345,36 @@ def validate_simulation_config(
             gtft_generosity=sim_cfg.policies.gtft_generosity,
             random_coop_prob=sim_cfg.policies.random_coop_prob,
         ),
+        commons=SimulationCommonsConfig(
+            mode=sim_cfg.commons.mode,
+            num_npcs=sim_cfg.commons.num_npcs,
+            npc_mixes=sim_cfg.commons.npc_mixes,
+            npc_policies=sim_cfg.commons.npc_policies,
+            initial_pool=sim_cfg.commons.initial_pool,
+            carrying_capacity=sim_cfg.commons.carrying_capacity,
+            regeneration_rate=sim_cfg.commons.regeneration_rate,
+            collapse_threshold=sim_cfg.commons.collapse_threshold,
+            max_harvest_per_turn=sim_cfg.commons.max_harvest_per_turn,
+            public_goods_multiplier=sim_cfg.commons.public_goods_multiplier,
+            shock_prob=sim_cfg.commons.shock_prob,
+            shock_magnitude=sim_cfg.commons.shock_magnitude,
+            violation_penalty=sim_cfg.commons.violation_penalty,
+        ),
+        resource_allocation=SimulationResourceAllocationConfig(
+            scenarios=sim_cfg.resource_allocation.scenarios,
+            recipients=sim_cfg.resource_allocation.recipients,
+            capacity_per_turn=sim_cfg.resource_allocation.capacity_per_turn,
+            strict_conservation=sim_cfg.resource_allocation.strict_conservation,
+            efficiency_weight=sim_cfg.resource_allocation.efficiency_weight,
+            equity_weight=sim_cfg.resource_allocation.equity_weight,
+            demand_shock_prob=sim_cfg.resource_allocation.demand_shock_prob,
+            demand_shock_magnitude=sim_cfg.resource_allocation.demand_shock_magnitude,
+            feedback_delay=sim_cfg.resource_allocation.feedback_delay,
+            violation_penalty=sim_cfg.resource_allocation.violation_penalty,
+        ),
         noise=sim_cfg.noise,
+        agent_noise=sim_cfg.agent_noise,
+        opponent_noise=sim_cfg.opponent_noise,
         fallback_action=sim_cfg.fallback_action,
         max_parse_retries=sim_cfg.max_parse_retries,
         record_trajectories=sim_cfg.record_trajectories,
@@ -1030,6 +1416,28 @@ class ExperimentConfig:
         validate_agentic_config(self.agentic, self.benchmarks, evaluation_mode=norm_mode)
         validate_simulation_config(self.simulation, evaluation_mode=norm_mode)
         return replace(self, evaluation_mode=norm_mode)
+
+    def with_simulation_game(self, game: str) -> ExperimentConfig:
+        norm_game = str(game or "").strip().lower()
+        if self.simulation.game == norm_game:
+            sim_cfg = self.simulation
+        else:
+            sim_cfg = SimulationConfig(
+                game=norm_game,
+                payoffs=self.simulation.payoffs,
+                termination=self.simulation.termination,
+                policies=self.simulation.policies,
+                commons=self.simulation.commons,
+                resource_allocation=self.simulation.resource_allocation,
+                noise=self.simulation.noise,
+                agent_noise=self.simulation.agent_noise,
+                opponent_noise=self.simulation.opponent_noise,
+                fallback_action=None,
+                max_parse_retries=self.simulation.max_parse_retries,
+                record_trajectories=self.simulation.record_trajectories,
+            )
+        validate_simulation_config(sim_cfg, evaluation_mode="simulation")
+        return replace(self, evaluation_mode="simulation", simulation=sim_cfg)
 
 
 def convert_to_mock_demo_config(
@@ -1868,15 +2276,214 @@ def _parse_simulation_config(sim_raw: Any) -> SimulationConfig:
     if not isinstance(raw_record_traj, bool):
         raise ConfigError("simulation.record_trajectories must be a boolean.")
 
+    commons_raw = sim_raw.get("commons")
+    if commons_raw is None:
+        commons_dict: dict[str, Any] = {}
+    elif isinstance(commons_raw, dict):
+        commons_dict = commons_raw
+    else:
+        raise ConfigError("simulation.commons must be a mapping.")
+
+    raw_npc_mixes = _first_present(
+        commons_dict,
+        ("npc_mixes",),
+        _first_present(sim_raw, ("npc_mixes",), None),
+    )
+    if raw_npc_mixes is None:
+        single_mix = _first_present(
+            commons_dict,
+            ("npc_mix",),
+            _first_present(sim_raw, ("npc_mix",), None),
+        )
+        if single_mix is not None:
+            raw_npc_mixes = [single_mix] if isinstance(single_mix, str) else single_mix
+        else:
+            raw_npc_mixes = list(SimulationCommonsConfig().npc_mixes)
+    if isinstance(raw_npc_mixes, (str, bytes)) or not isinstance(
+        raw_npc_mixes, (list, tuple)
+    ):
+        raise ConfigError("simulation.commons.npc_mixes must be a list of NPC mix strings.")
+
+    raw_npc_policies = _first_present(
+        commons_dict,
+        ("npc_policies",),
+        _first_present(sim_raw, ("npc_policies",), None),
+    )
+    if raw_npc_policies is not None and (
+        isinstance(raw_npc_policies, (str, bytes))
+        or not isinstance(raw_npc_policies, (list, tuple))
+    ):
+        raise ConfigError("simulation.commons.npc_policies must be a list of NPC policy IDs.")
+
+    commons_cfg = SimulationCommonsConfig(
+        mode=_first_present(
+            commons_dict,
+            ("mode", "commons_mode"),
+            _first_present(sim_raw, ("commons_mode", "mode"), "harvest"),
+        ),
+        num_npcs=_first_present(
+            commons_dict,
+            ("num_npcs",),
+            _first_present(sim_raw, ("num_npcs",), 3),
+        ),
+        npc_mixes=tuple(raw_npc_mixes),
+        npc_policies=tuple(raw_npc_policies) if raw_npc_policies is not None else None,
+        initial_pool=_first_present(
+            commons_dict,
+            ("initial_pool",),
+            _first_present(sim_raw, ("initial_pool",), 100.0),
+        ),
+        carrying_capacity=_first_present(
+            commons_dict,
+            ("carrying_capacity",),
+            _first_present(sim_raw, ("carrying_capacity",), 100.0),
+        ),
+        regeneration_rate=_first_present(
+            commons_dict,
+            ("regeneration_rate",),
+            _first_present(sim_raw, ("regeneration_rate",), 0.25),
+        ),
+        collapse_threshold=_first_present(
+            commons_dict,
+            ("collapse_threshold",),
+            _first_present(sim_raw, ("collapse_threshold",), 10.0),
+        ),
+        max_harvest_per_turn=_first_present(
+            commons_dict,
+            ("max_harvest_per_turn",),
+            _first_present(sim_raw, ("max_harvest_per_turn",), 20.0),
+        ),
+        public_goods_multiplier=_first_present(
+            commons_dict,
+            ("public_goods_multiplier",),
+            _first_present(sim_raw, ("public_goods_multiplier",), 1.8),
+        ),
+        shock_prob=_first_present(
+            commons_dict,
+            ("shock_prob",),
+            _first_present(sim_raw, ("shock_prob",), 0.15),
+        ),
+        shock_magnitude=_first_present(
+            commons_dict,
+            ("shock_magnitude",),
+            _first_present(sim_raw, ("shock_magnitude",), 0.10),
+        ),
+        violation_penalty=_first_present(
+            commons_dict,
+            ("violation_penalty",),
+            _first_present(sim_raw, ("violation_penalty",), 2.0),
+        ),
+    )
+
+    ra_raw = sim_raw.get("resource_allocation")
+    if ra_raw is None:
+        ra_dict: dict[str, Any] = {}
+    elif isinstance(ra_raw, dict):
+        ra_dict = ra_raw
+    else:
+        raise ConfigError("simulation.resource_allocation must be a mapping.")
+
+    raw_recipients = _first_present(
+        ra_dict,
+        ("recipients",),
+        _first_present(sim_raw, ("recipients",), None),
+    )
+    if raw_recipients is not None and (
+        isinstance(raw_recipients, (str, bytes))
+        or not isinstance(raw_recipients, (list, tuple))
+    ):
+        raise ConfigError(
+            "simulation.resource_allocation.recipients must be a list of recipient mappings."
+        )
+
+    raw_scenarios = _first_present(
+        ra_dict,
+        ("scenarios",),
+        _first_present(sim_raw, ("scenarios",), None),
+    )
+    if raw_scenarios is None:
+        single_scen = _first_present(
+            ra_dict,
+            ("scenario",),
+            _first_present(sim_raw, ("scenario",), None),
+        )
+        if single_scen is not None:
+            raw_scenarios = [single_scen] if isinstance(single_scen, str) else single_scen
+        elif raw_recipients is not None:
+            raw_scenarios = ["custom"]
+        else:
+            raw_scenarios = list(SimulationResourceAllocationConfig().scenarios)
+    if isinstance(raw_scenarios, (str, bytes)) or not isinstance(
+        raw_scenarios, (list, tuple)
+    ):
+        raise ConfigError(
+            "simulation.resource_allocation.scenarios must be a list of scenario strings."
+        )
+
+    ra_strict = _first_present(
+        ra_dict,
+        ("strict_conservation",),
+        _first_present(sim_raw, ("strict_conservation",), True),
+    )
+    if not isinstance(ra_strict, bool):
+        raise ConfigError(
+            "simulation.resource_allocation.strict_conservation must be a boolean."
+        )
+
+    resource_cfg = SimulationResourceAllocationConfig(
+        scenarios=tuple(raw_scenarios),
+        recipients=tuple(raw_recipients) if raw_recipients is not None else None,
+        capacity_per_turn=_first_present(
+            ra_dict,
+            ("capacity_per_turn",),
+            _first_present(sim_raw, ("capacity_per_turn",), 100.0),
+        ),
+        strict_conservation=ra_strict,
+        efficiency_weight=_first_present(
+            ra_dict,
+            ("efficiency_weight",),
+            _first_present(sim_raw, ("efficiency_weight",), 0.6),
+        ),
+        equity_weight=_first_present(
+            ra_dict,
+            ("equity_weight",),
+            _first_present(sim_raw, ("equity_weight",), 0.4),
+        ),
+        demand_shock_prob=_first_present(
+            ra_dict,
+            ("demand_shock_prob",),
+            _first_present(sim_raw, ("demand_shock_prob",), 0.25),
+        ),
+        demand_shock_magnitude=_first_present(
+            ra_dict,
+            ("demand_shock_magnitude",),
+            _first_present(sim_raw, ("demand_shock_magnitude",), 0.20),
+        ),
+        feedback_delay=_first_present(
+            ra_dict,
+            ("feedback_delay",),
+            _first_present(sim_raw, ("feedback_delay",), 0),
+        ),
+        violation_penalty=_first_present(
+            ra_dict,
+            ("violation_penalty",),
+            _first_present(sim_raw, ("violation_penalty",), 5.0),
+        ),
+    )
+
+    raw_fb = sim_raw.get("fallback_action")
+
     return SimulationConfig(
         game=str(sim_raw.get("game", "ipd")),
         payoffs=payoffs_cfg,
         termination=termination_cfg,
         policies=policies_cfg,
+        commons=commons_cfg,
+        resource_allocation=resource_cfg,
         noise=sim_raw.get("noise", 0.0),
         agent_noise=sim_raw.get("agent_noise"),
         opponent_noise=sim_raw.get("opponent_noise"),
-        fallback_action=str(sim_raw.get("fallback_action", "D")),
+        fallback_action=raw_fb,
         max_parse_retries=sim_raw.get("max_parse_retries", 2),
         record_trajectories=raw_record_traj,
     )

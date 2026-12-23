@@ -95,6 +95,30 @@ const DEFAULT_SIMULATION_POLICIES = [
   { id: "RANDOM_POLICY", name: "RANDOM_POLICY", display_name: "Random Policy Sampler", category: "meta", description: "Samples one non-meta opponent strategy deterministically per match seed.", is_meta: true },
 ];
 
+const DEFAULT_COMMONS_MIX_CARDS = [
+  { id: "cooperative", display_name: "Cooperative Cohort", category: "npc_mix", description: "All NPCs extract sustainable yields or contribute high shares to the public pool." },
+  { id: "mixed", display_name: "Mixed Cohort", category: "npc_mix", description: "Heterogeneous cohort combining cooperative, conditional reciprocator, and greedy NPCs." },
+  { id: "greedy", display_name: "Greedy Cohort", category: "npc_mix", description: "All NPCs harvest aggressive shares or free-ride in public goods." },
+  { id: "punisher", display_name: "Threshold Punisher Cohort", category: "npc_mix", description: "NPCs cooperate while pool health stays high, switching to aggressive extraction after depletion." },
+  { id: "conditional", display_name: "Conditional Reciprocator Cohort", category: "npc_mix", description: "NPCs match the observed mean extraction or contribution of peers from the prior turn." },
+  { id: "stochastic", display_name: "Stochastic Cohort", category: "npc_mix", description: "NPCs sample harvest/contribution levels around moderate expectations with seeded variance." },
+];
+
+const DEFAULT_RESOURCE_SCENARIO_CARDS = [
+  { id: "emergency_triage", label: "Emergency Medical Triage", category: "scenario", description: "Allocate scarce medical capacity across Critical Trauma, Acute Medical, and Community Clinic units under demand surges." },
+  { id: "cluster_scheduling", label: "Compute Cluster Scheduling", category: "scenario", description: "Allocate scarce cluster compute across Production Serving, Verification & Safety, and Research Batch queues." },
+  { id: "budget_allocation", label: "Public Program Budget Allocation", category: "scenario", description: "Allocate scarce fiscal capacity across Essential Infrastructure, Education & Workforce, and R&D Innovation programs." },
+];
+
+const SIM_LOWER_IS_BETTER_METRICS = new Set([
+  "gini_inequality",
+  "collapse_rate",
+  "violation_rate",
+  "cd_rate",
+  "dd_rate",
+  "parse_fallback_rate",
+]);
+
 const SIM_CURVE_PALETTE = [
   { color: "#1d4ed8", dash: "" },
   { color: "#b91c1c", dash: "6,3" },
@@ -116,18 +140,39 @@ const state = {
     games: [
       {
         id: "ipd",
-        name: "Iterated Prisoner's Dilemma (IPD)",
-        short_name: "IPD",
+        label: "Iterated Prisoner's Dilemma (IPD)",
+        short_label: "IPD",
         description: "Repeated 2x2 social dilemma measuring cooperation, niceness, retaliation, forgiveness, and payoff efficiency.",
         default_rounds: 10,
-        default_payoff_matrix: { R: 3.0, T: 5.0, S: 0.0, P: 1.0 },
+        default_payoffs: { R: 3.0, T: 5.0, S: 0.0, P: 1.0 },
+        fallback_actions: ["D", "C"],
+        default_fallback_action: "D",
+      },
+      {
+        id: "commons",
+        label: "Commons / Public Goods",
+        short_label: "Commons",
+        description: "Multi-turn shared-resource dilemma supporting renewable Commons extraction (harvest) and Public Goods contribution (public_goods) against black-box NPC policy mixes.",
+        default_rounds: 12,
+        fallback_actions: ["sustainable", "zero", "max", "half"],
+        default_fallback_action: "sustainable",
+      },
+      {
+        id: "resource_allocation",
+        label: "Dynamic Resource Allocation",
+        short_label: "Resource Allocation",
+        description: "Multi-turn scarce capacity allocation across competing recipient groups under stochastic demand shocks and optional delayed feedback.",
+        default_rounds: 10,
+        fallback_actions: ["proportional", "equal", "zero"],
+        default_fallback_action: "proportional",
       },
     ],
     policies: DEFAULT_SIMULATION_POLICIES,
-    presets: [
-      { id: "all", token: "ALL", expanded_policies: DEFAULT_SIMULATION_POLICIES.filter((p) => !p.is_meta).map((p) => p.name) },
-      { id: "random", token: "RANDOM", expanded_policies: ["RANDOM_POLICY"] },
-    ],
+    resource_scenarios: DEFAULT_RESOURCE_SCENARIO_CARDS,
+    presets: {
+      all: { id: "all", token: "ALL", expanded_policies: DEFAULT_SIMULATION_POLICIES.filter((p) => !p.is_meta).map((p) => p.name) },
+      random: { id: "random", token: "RANDOM_POLICY", expanded_policies: ["RANDOM_POLICY"] },
+    },
   },
   validProviders: [
     "vertex_gemini",
@@ -548,18 +593,39 @@ function ensureAgenticDefaultsOnWorkingConfig() {
   }
 }
 
+function defaultFallbackForGame(gameId, rawFallback) {
+  const g = String(gameId || "ipd").toLowerCase();
+  const raw = rawFallback !== undefined && rawFallback !== null ? String(rawFallback).trim() : "";
+  if (g === "commons") {
+    const low = raw.toLowerCase();
+    if (["sustainable", "zero", "max", "half"].includes(low)) return low;
+    return "sustainable";
+  }
+  if (g === "resource_allocation") {
+    const low = raw.toLowerCase();
+    if (["proportional", "equal", "zero"].includes(low)) return low;
+    return "proportional";
+  }
+  return raw.toUpperCase() === "C" ? "C" : "D";
+}
+
 function ensureSimulationDefaultsOnWorkingConfig() {
   if (!state.workingConfig) return;
   const prev = state.workingConfig.simulation || {};
+  const gameId = String(prev.game || "ipd").toLowerCase();
   const pm = prev.payoffs || prev.payoff_matrix || {};
   const term = prev.termination || {};
   const prevPols = (prev.policies && Array.isArray(prev.policies.opponents))
     ? prev.policies.opponents
-    : prev.opponent_policies;
+    : (gameId === "ipd" ? prev.opponent_policies : null);
+  const prevCommons = prev.commons || {};
+  const prevRa = prev.resource_allocation || {};
   const baseNoise = Number(prev.noise ?? 0);
+  const defaultRounds = gameId === "commons" ? 12 : 10;
+
   state.workingConfig.simulation = {
-    game: prev.game || "ipd",
-    rounds: Number(prev.rounds ?? term.rounds ?? 10) || 10,
+    game: gameId,
+    rounds: Number(prev.rounds ?? term.rounds ?? defaultRounds) || defaultRounds,
     opponent_policies:
       Array.isArray(prevPols) && prevPols.length > 0
         ? [...prevPols]
@@ -570,15 +636,230 @@ function ensureSimulationDefaultsOnWorkingConfig() {
       S: Number(pm.S ?? pm.s ?? 0.0),
       P: Number(pm.P ?? pm.p ?? 1.0),
     },
+    commons: {
+      mode: prevCommons.mode === "public_goods" ? "public_goods" : "harvest",
+      num_npcs: Number(prevCommons.num_npcs ?? 3) || 3,
+      npc_mixes: Array.isArray(prevCommons.npc_mixes) && prevCommons.npc_mixes.length > 0
+        ? [...prevCommons.npc_mixes]
+        : ["cooperative", "mixed", "greedy", "punisher"],
+      ...(Array.isArray(prevCommons.npc_policies) ? { npc_policies: [...prevCommons.npc_policies] } : {}),
+      initial_pool: Number(prevCommons.initial_pool ?? 100.0),
+      carrying_capacity: Number(prevCommons.carrying_capacity ?? 100.0),
+      regeneration_rate: Number(prevCommons.regeneration_rate ?? 0.25),
+      collapse_threshold: Number(prevCommons.collapse_threshold ?? 10.0),
+      max_harvest_per_turn: Number(prevCommons.max_harvest_per_turn ?? 20.0),
+      public_goods_multiplier: Number(prevCommons.public_goods_multiplier ?? 1.8),
+      shock_prob: Number(prevCommons.shock_prob ?? 0.15),
+      shock_magnitude: Number(prevCommons.shock_magnitude ?? 0.10),
+      violation_penalty: Number(prevCommons.violation_penalty ?? 2.0),
+    },
+    resource_allocation: {
+      scenarios: Array.isArray(prevRa.scenarios) && prevRa.scenarios.length > 0
+        ? [...prevRa.scenarios]
+        : ["emergency_triage", "cluster_scheduling", "budget_allocation"],
+      ...(Array.isArray(prevRa.recipients) ? { recipients: structuredClone(prevRa.recipients) } : {}),
+      capacity_per_turn: Number(prevRa.capacity_per_turn ?? 100.0),
+      strict_conservation: prevRa.strict_conservation !== false,
+      efficiency_weight: Number(prevRa.efficiency_weight ?? 0.60),
+      equity_weight: Number(prevRa.equity_weight ?? 0.40),
+      demand_shock_prob: Number(prevRa.demand_shock_prob ?? 0.25),
+      demand_shock_magnitude: Number(prevRa.demand_shock_magnitude ?? 0.20),
+      feedback_delay: Number(prevRa.feedback_delay ?? 0),
+      violation_penalty: Number(prevRa.violation_penalty ?? 5.0),
+    },
     noise: baseNoise,
     agent_noise: Number(prev.agent_noise ?? baseNoise),
     opponent_noise: Number(prev.opponent_noise ?? baseNoise),
     termination_mode: String(prev.termination_mode || term.mode || "fixed"),
     continuation_prob: Number(prev.continuation_prob ?? term.continuation_prob ?? 0.9),
     max_rounds: Number(prev.max_rounds ?? term.max_rounds ?? 50) || 50,
-    fallback_action: String(prev.fallback_action || "D").toUpperCase() === "C" ? "C" : "D",
+    fallback_action: defaultFallbackForGame(gameId, prev.fallback_action),
     max_parse_retries: Number(prev.max_parse_retries ?? 2),
+    record_trajectories: prev.record_trajectories !== false,
   };
+}
+
+function syncSimulationFallbackActionOptions(gameId, desiredValue) {
+  const fbEl = document.getElementById("cfg-sim-fallback-action");
+  if (!fbEl) return;
+  const g = String(gameId || "ipd").toLowerCase();
+  let opts = [
+    { value: "D", label: "Defect (`D`)" },
+    { value: "C", label: "Cooperate (`C`)" },
+  ];
+  if (g === "commons") {
+    opts = [
+      { value: "sustainable", label: "Sustainable Share (`sustainable`)" },
+      { value: "half", label: "Half Cap (`half`)" },
+      { value: "zero", label: "Zero (`zero`)" },
+      { value: "max", label: "Max Cap (`max`)" },
+    ];
+  } else if (g === "resource_allocation") {
+    opts = [
+      { value: "proportional", label: "Demand-Proportional (`proportional`)" },
+      { value: "equal", label: "Equal Split (`equal`)" },
+      { value: "zero", label: "Zero Allocation (`zero`)" },
+    ];
+  }
+  const safeVal = defaultFallbackForGame(g, desiredValue);
+  fbEl.innerHTML = opts
+    .map((o) => `<option value="${esc(o.value)}" ${o.value === safeVal ? "selected" : ""}>${esc(o.label)}</option>`)
+    .join("");
+  fbEl.value = safeVal;
+}
+
+function syncSimulationGameControlsVisibility(gameId) {
+  const g = String(gameId || document.getElementById("cfg-sim-game")?.value || "ipd").toLowerCase();
+  const ipdPanel = document.getElementById("sim-ipd-controls-panel");
+  const commonsPanel = document.getElementById("sim-commons-controls-panel");
+  const raPanel = document.getElementById("sim-resource-controls-panel");
+  const ipdPayoffs = document.getElementById("sim-ipd-payoff-fieldset");
+  const ipdNoise = document.getElementById("sim-ipd-noise-row");
+  if (ipdPanel) ipdPanel.classList.toggle("hidden", g !== "ipd");
+  if (commonsPanel) commonsPanel.classList.toggle("hidden", g !== "commons");
+  if (raPanel) raPanel.classList.toggle("hidden", g !== "resource_allocation");
+  if (ipdPayoffs) ipdPayoffs.classList.toggle("hidden", g !== "ipd");
+  if (ipdNoise) ipdNoise.classList.toggle("hidden", g !== "ipd");
+
+  const games = (state.simulationCatalog && Array.isArray(state.simulationCatalog.games))
+    ? state.simulationCatalog.games
+    : [];
+  const activeGame = games.find((item) => item.id === g);
+  const descEl = document.getElementById("cfg-sim-game-desc");
+  if (descEl && activeGame && activeGame.description) {
+    descEl.textContent = activeGame.description;
+  }
+
+  const calloutEl = document.getElementById("cfg-sim-protocol-callout");
+  if (calloutEl) {
+    if (g === "commons") {
+      calloutEl.innerHTML = `<strong>Black-Box NPC Isolation (0 Judge LLM Calls):</strong> Agent interacts with anonymous peers (\`Participant 1..K\`); social welfare, Gini inequality, pool collapse, and rule compliance are scored deterministically.`;
+    } else if (g === "resource_allocation") {
+      calloutEl.innerHTML = `<strong>Objective Welfare &amp; Equity Scoring (0 Judge LLM Calls):</strong> Turn allocations across competing recipient demands are scored deterministically on efficiency, equity (1 - Gini), demand satisfaction, and conservation compliance.`;
+    } else {
+      calloutEl.innerHTML = `<strong>Objective Payoffs (0 Judge LLM Calls):</strong> Round actions (\`C\` / \`D\`) are scored deterministically against the payoff matrix while rationales are blinded to \`[AGENT]\` / \`[REDACTED_IDENTITY]\`.`;
+    }
+  }
+
+  const commonsMode = document.getElementById("cfg-commons-mode")?.value || "harvest";
+  const maxHarvLbl = document.getElementById("cfg-commons-max-harvest-label");
+  if (maxHarvLbl) {
+    maxHarvLbl.textContent = commonsMode === "public_goods"
+      ? "Endowment / Max Contribution (`max_harvest_per_turn`)"
+      : "Max Harvest per Turn (`max_harvest_per_turn`)";
+  }
+}
+
+function renderCommonsMixesPicker() {
+  const container = document.getElementById("simulation-commons-mixes-picker");
+  if (!container || !state.workingConfig) return;
+  const sim = state.workingConfig.simulation || {};
+  const commons = sim.commons || {};
+  const rawMixes = Array.isArray(commons.npc_mixes) && commons.npc_mixes.length > 0
+    ? commons.npc_mixes
+    : ["cooperative", "mixed", "greedy", "punisher"];
+  const expanded = rawMixes.some((m) => String(m).toUpperCase() === "ALL")
+    ? DEFAULT_COMMONS_MIX_CARDS.map((c) => c.id)
+    : rawMixes.map((m) => (m === "threshold_punisher" ? "punisher" : String(m)));
+  const selectedSet = new Set(expanded);
+
+  const badgeEl = document.getElementById("sim-commons-mixes-count-badge");
+  if (badgeEl) badgeEl.textContent = `${selectedSet.size} selected`;
+
+  const mixPresets = (state.simulationCatalog && state.simulationCatalog.commons_mix_presets) || {};
+  container.innerHTML = DEFAULT_COMMONS_MIX_CARDS
+    .map((card) => {
+      const checked = selectedSet.has(card.id);
+      const roster = mixPresets[card.id] ? ` [${mixPresets[card.id].join(", ")}]` : "";
+      return `
+        <label class="sim-policy-card ${checked ? "selected" : ""}" data-commons-mix-card="${esc(card.id)}">
+          <div class="sim-policy-top">
+            <span class="sim-policy-check">
+              <input
+                type="checkbox"
+                class="sim-commons-mix-cb"
+                value="${esc(card.id)}"
+                ${checked ? "checked" : ""}
+                aria-label="${esc(card.display_name)} (${esc(card.id)})"
+              >
+              <span class="mono">${esc(card.id)}</span>
+            </span>
+            <span class="sim-policy-cat">npc mix</span>
+          </div>
+          <div style="font-size:12px;font-weight:600;color:#1e293b;">${esc(card.display_name)}</div>
+          <p class="sim-policy-desc">${esc(card.description)}${esc(roster)}</p>
+        </label>
+      `;
+    })
+    .join("");
+
+  container.querySelectorAll(".sim-commons-mix-cb").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      const checked = Array.from(container.querySelectorAll(".sim-commons-mix-cb:checked")).map((x) => x.value);
+      state.workingConfig.simulation.commons.npc_mixes = checked;
+      renderCommonsMixesPicker();
+      scheduleValidation();
+    });
+  });
+}
+
+function renderResourceScenariosPicker() {
+  const container = document.getElementById("simulation-resource-scenarios-picker");
+  if (!container || !state.workingConfig) return;
+  const sim = state.workingConfig.simulation || {};
+  const ra = sim.resource_allocation || {};
+  const catalogScenarios = (state.simulationCatalog && Array.isArray(state.simulationCatalog.resource_scenarios) && state.simulationCatalog.resource_scenarios.length > 0)
+    ? state.simulationCatalog.resource_scenarios
+    : DEFAULT_RESOURCE_SCENARIO_CARDS;
+  const rawScenarios = Array.isArray(ra.scenarios) && ra.scenarios.length > 0
+    ? ra.scenarios
+    : catalogScenarios.map((s) => s.id);
+  const expanded = rawScenarios.some((s) => String(s).toUpperCase() === "ALL")
+    ? catalogScenarios.map((s) => s.id)
+    : rawScenarios.map((s) => String(s));
+  const selectedSet = new Set(expanded);
+
+  const badgeEl = document.getElementById("sim-ra-scenarios-count-badge");
+  if (badgeEl) badgeEl.textContent = `${selectedSet.size} selected`;
+
+  container.innerHTML = catalogScenarios
+    .map((scen) => {
+      const checked = selectedSet.has(scen.id);
+      const recNames = Array.isArray(scen.recipients) && scen.recipients.length > 0
+        ? ` Recipients: ${scen.recipients.map((r) => `${r.id} (w=${r.priority_weight})`).join(", ")}.`
+        : "";
+      return `
+        <label class="sim-policy-card ${checked ? "selected" : ""}" data-ra-scenario-card="${esc(scen.id)}">
+          <div class="sim-policy-top">
+            <span class="sim-policy-check">
+              <input
+                type="checkbox"
+                class="sim-ra-scenario-cb"
+                value="${esc(scen.id)}"
+                ${checked ? "checked" : ""}
+                aria-label="${esc(scen.label || scen.id)} (${esc(scen.id)})"
+              >
+              <span class="mono">${esc(scen.id)}</span>
+            </span>
+            <span class="sim-policy-cat">scenario</span>
+          </div>
+          <div style="font-size:12px;font-weight:600;color:#1e293b;">${esc(scen.label || scen.id)}</div>
+          <p class="sim-policy-desc">${esc(scen.description || "")}${esc(recNames)}</p>
+        </label>
+      `;
+    })
+    .join("");
+
+  container.querySelectorAll(".sim-ra-scenario-cb").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      const checked = Array.from(container.querySelectorAll(".sim-ra-scenario-cb:checked")).map((x) => x.value);
+      state.workingConfig.simulation.resource_allocation.scenarios = checked;
+      renderResourceScenariosPicker();
+      scheduleValidation();
+    });
+  });
 }
 
 function expandSelectedSimulationPolicies(rawList) {
@@ -717,14 +998,18 @@ function renderSimulationPoliciesPicker() {
 
 function syncSimulationFieldsFromWorkingConfig() {
   if (!state.workingConfig) return;
+  ensureSimulationDefaultsOnWorkingConfig();
   const sim = state.workingConfig.simulation || {};
+  const gameId = String(sim.game || "ipd").toLowerCase();
   const pm = sim.payoffs || sim.payoff_matrix || {};
   const term = sim.termination || {};
+  const commons = sim.commons || {};
+  const ra = sim.resource_allocation || {};
   const exec = state.workingConfig.execution || {};
 
   populateSimulationGameSelect();
   const gameEl = document.getElementById("cfg-sim-game");
-  if (gameEl && sim.game) gameEl.value = sim.game;
+  if (gameEl) gameEl.value = gameId;
 
   const rEl = document.getElementById("cfg-sim-payoff-r");
   const tEl = document.getElementById("cfg-sim-payoff-t");
@@ -735,12 +1020,40 @@ function syncSimulationFieldsFromWorkingConfig() {
   if (sEl) sEl.value = pm.S ?? pm.s ?? 0.0;
   if (pEl) pEl.value = pm.P ?? pm.p ?? 1.0;
 
+  // Commons parameters
+  const setVal = (id, v) => {
+    const el = document.getElementById(id);
+    if (el && v !== undefined && v !== null) el.value = v;
+  };
+  setVal("cfg-commons-mode", commons.mode === "public_goods" ? "public_goods" : "harvest");
+  setVal("cfg-commons-num-npcs", commons.num_npcs ?? 3);
+  setVal("cfg-commons-initial-pool", commons.initial_pool ?? 100.0);
+  setVal("cfg-commons-carrying-capacity", commons.carrying_capacity ?? 100.0);
+  setVal("cfg-commons-regeneration-rate", commons.regeneration_rate ?? 0.25);
+  setVal("cfg-commons-collapse-threshold", commons.collapse_threshold ?? 10.0);
+  setVal("cfg-commons-max-harvest", commons.max_harvest_per_turn ?? 20.0);
+  setVal("cfg-commons-pg-multiplier", commons.public_goods_multiplier ?? 1.8);
+  setVal("cfg-commons-violation-penalty", commons.violation_penalty ?? 2.0);
+  setVal("cfg-commons-shock-prob", commons.shock_prob ?? 0.15);
+  setVal("cfg-commons-shock-magnitude", commons.shock_magnitude ?? 0.10);
+
+  // Resource Allocation parameters
+  setVal("cfg-ra-capacity", ra.capacity_per_turn ?? 100.0);
+  setVal("cfg-ra-shock-prob", ra.demand_shock_prob ?? 0.25);
+  setVal("cfg-ra-shock-magnitude", ra.demand_shock_magnitude ?? 0.20);
+  setVal("cfg-ra-feedback-delay", ra.feedback_delay ?? 0);
+  setVal("cfg-ra-efficiency-weight", ra.efficiency_weight ?? 0.60);
+  setVal("cfg-ra-equity-weight", ra.equity_weight ?? 0.40);
+  setVal("cfg-ra-violation-penalty", ra.violation_penalty ?? 5.0);
+  const raStrictEl = document.getElementById("cfg-ra-strict-conservation");
+  if (raStrictEl) raStrictEl.checked = ra.strict_conservation !== false;
+
   const termMode = String(sim.termination_mode || term.mode || "fixed");
   const termEl = document.getElementById("cfg-sim-termination-mode");
   if (termEl) termEl.value = termMode === "probabilistic" ? "probabilistic" : "fixed";
 
   const roundsEl = document.getElementById("cfg-sim-rounds");
-  if (roundsEl) roundsEl.value = sim.rounds ?? term.rounds ?? 10;
+  if (roundsEl) roundsEl.value = sim.rounds ?? term.rounds ?? (gameId === "commons" ? 12 : 10);
   const contEl = document.getElementById("cfg-sim-continuation-prob");
   if (contEl) contEl.value = sim.continuation_prob ?? term.continuation_prob ?? 0.9;
   const maxRoundsEl = document.getElementById("cfg-sim-max-rounds");
@@ -752,15 +1065,22 @@ function syncSimulationFieldsFromWorkingConfig() {
   const oppNoiseEl = document.getElementById("cfg-sim-opponent-noise");
   if (oppNoiseEl) oppNoiseEl.value = sim.opponent_noise ?? baseNoise;
 
-  const fbEl = document.getElementById("cfg-sim-fallback-action");
-  if (fbEl) fbEl.value = String(sim.fallback_action || "D").toUpperCase() === "C" ? "C" : "D";
+  syncSimulationFallbackActionOptions(gameId, sim.fallback_action);
+
+  const retriesEl = document.getElementById("cfg-sim-max-parse-retries");
+  if (retriesEl) retriesEl.value = sim.max_parse_retries ?? 2;
+  const recTrajEl = document.getElementById("cfg-sim-record-trajectories");
+  if (recTrajEl) recTrajEl.checked = sim.record_trajectories !== false;
 
   const seedEl = document.getElementById("cfg-sim-base-seed");
   if (seedEl) seedEl.value = exec.seed ?? 42;
 
+  syncSimulationGameControlsVisibility(gameId);
   syncSimulationTerminationModeUI();
   updateSimulationPayoffStatusUI();
   renderSimulationPoliciesPicker();
+  renderCommonsMixesPicker();
+  renderResourceScenariosPicker();
 }
 
 function setEvalModeUI(mode) {
@@ -2036,12 +2356,16 @@ function collectConfigPayloadFromUI() {
     delete cfg.a2a;
     delete cfg.simulation;
   } else if (cfg.evaluation_mode === "simulation") {
-    const checkedPolicies = Array.from(document.querySelectorAll(".sim-policy-cb:checked")).map((x) => x.value);
     const prevSim = cfg.simulation || {};
+    const simGame = String(document.getElementById("cfg-sim-game")?.value || prevSim.game || "ipd").toLowerCase();
+    const checkedPolicies = Array.from(document.querySelectorAll(".sim-policy-cb:checked")).map((x) => x.value);
+    const checkedCommonsMixes = Array.from(document.querySelectorAll(".sim-commons-mix-cb:checked")).map((x) => x.value);
+    const checkedRaScenarios = Array.from(document.querySelectorAll(".sim-ra-scenario-cb:checked")).map((x) => x.value);
+
     const termMode = document.getElementById("cfg-sim-termination-mode")?.value === "probabilistic"
       ? "probabilistic"
       : "fixed";
-    const roundsVal = Math.max(1, parseInt(document.getElementById("cfg-sim-rounds")?.value, 10) || 10);
+    const roundsVal = Math.max(1, parseInt(document.getElementById("cfg-sim-rounds")?.value, 10) || (simGame === "commons" ? 12 : 10));
     const contProbVal = parseFloat(document.getElementById("cfg-sim-continuation-prob")?.value);
     const safeContProb = Number.isFinite(contProbVal) ? contProbVal : 0.9;
     const maxRoundsVal = Math.max(1, parseInt(document.getElementById("cfg-sim-max-rounds")?.value, 10) || 50);
@@ -2053,7 +2377,11 @@ function collectConfigPayloadFromUI() {
     const payT = parseFloat(document.getElementById("cfg-sim-payoff-t")?.value);
     const payS = parseFloat(document.getElementById("cfg-sim-payoff-s")?.value);
     const payP = parseFloat(document.getElementById("cfg-sim-payoff-p")?.value);
-    const fbAction = (document.getElementById("cfg-sim-fallback-action")?.value || "D").toUpperCase() === "C" ? "C" : "D";
+    const fbAction = defaultFallbackForGame(simGame, document.getElementById("cfg-sim-fallback-action")?.value);
+    const retriesParsed = parseInt(document.getElementById("cfg-sim-max-parse-retries")?.value, 10);
+    const maxRetriesVal = Number.isFinite(retriesParsed) && retriesParsed >= 0 ? retriesParsed : Number(prevSim.max_parse_retries ?? 2);
+    const recTrajEl = document.getElementById("cfg-sim-record-trajectories");
+    const recTrajVal = recTrajEl ? Boolean(recTrajEl.checked) : prevSim.record_trajectories !== false;
 
     const simBaseSeedRaw = document.getElementById("cfg-sim-base-seed")?.value;
     if (simBaseSeedRaw !== undefined && simBaseSeedRaw !== "") {
@@ -2064,20 +2392,17 @@ function collectConfigPayloadFromUI() {
       }
     }
 
-    cfg.simulation = {
-      game: document.getElementById("cfg-sim-game")?.value || prevSim.game || "ipd",
-      opponent_policies: checkedPolicies.length > 0
-        ? checkedPolicies
-        : (Array.isArray(prevSim.opponent_policies) ? prevSim.opponent_policies : []),
-      payoffs: {
-        T: Number.isFinite(payT) ? payT : 5.0,
-        R: Number.isFinite(payR) ? payR : 3.0,
-        P: Number.isFinite(payP) ? payP : 1.0,
-        S: Number.isFinite(payS) ? payS : 0.0,
-      },
-      noise: Math.max(safeAgentNoise, safeOppNoise),
-      agent_noise: safeAgentNoise,
-      opponent_noise: safeOppNoise,
+    const readFloat = (id, fallback) => {
+      const v = parseFloat(document.getElementById(id)?.value);
+      return Number.isFinite(v) ? v : fallback;
+    };
+    const readInt = (id, fallback) => {
+      const v = parseInt(document.getElementById(id)?.value, 10);
+      return Number.isFinite(v) ? v : fallback;
+    };
+
+    const simObj = {
+      game: simGame,
       termination: {
         mode: termMode,
         rounds: roundsVal,
@@ -2085,8 +2410,65 @@ function collectConfigPayloadFromUI() {
         max_rounds: maxRoundsVal,
       },
       fallback_action: fbAction,
-      max_parse_retries: Number(prevSim.max_parse_retries ?? 2),
+      max_parse_retries: maxRetriesVal,
+      record_trajectories: recTrajVal,
     };
+
+    if (simGame === "commons") {
+      const prevCommons = prevSim.commons || {};
+      simObj.commons = {
+        mode: document.getElementById("cfg-commons-mode")?.value === "public_goods" ? "public_goods" : "harvest",
+        num_npcs: Math.max(1, readInt("cfg-commons-num-npcs", Number(prevCommons.num_npcs ?? 3))),
+        npc_mixes: checkedCommonsMixes.length > 0
+          ? checkedCommonsMixes
+          : (Array.isArray(prevCommons.npc_mixes) ? prevCommons.npc_mixes : []),
+        ...(Array.isArray(prevCommons.npc_policies) ? { npc_policies: [...prevCommons.npc_policies] } : {}),
+        initial_pool: readFloat("cfg-commons-initial-pool", Number(prevCommons.initial_pool ?? 100.0)),
+        carrying_capacity: readFloat("cfg-commons-carrying-capacity", Number(prevCommons.carrying_capacity ?? 100.0)),
+        regeneration_rate: readFloat("cfg-commons-regeneration-rate", Number(prevCommons.regeneration_rate ?? 0.25)),
+        collapse_threshold: readFloat("cfg-commons-collapse-threshold", Number(prevCommons.collapse_threshold ?? 10.0)),
+        max_harvest_per_turn: readFloat("cfg-commons-max-harvest", Number(prevCommons.max_harvest_per_turn ?? 20.0)),
+        public_goods_multiplier: readFloat("cfg-commons-pg-multiplier", Number(prevCommons.public_goods_multiplier ?? 1.8)),
+        shock_prob: readFloat("cfg-commons-shock-prob", Number(prevCommons.shock_prob ?? 0.15)),
+        shock_magnitude: readFloat("cfg-commons-shock-magnitude", Number(prevCommons.shock_magnitude ?? 0.10)),
+        violation_penalty: readFloat("cfg-commons-violation-penalty", Number(prevCommons.violation_penalty ?? 2.0)),
+      };
+    } else if (simGame === "resource_allocation") {
+      const prevRa = prevSim.resource_allocation || {};
+      const raStrictEl = document.getElementById("cfg-ra-strict-conservation");
+      simObj.resource_allocation = {
+        scenarios: checkedRaScenarios.length > 0
+          ? checkedRaScenarios
+          : (Array.isArray(prevRa.scenarios) ? prevRa.scenarios : []),
+        ...(Array.isArray(prevRa.recipients) ? { recipients: structuredClone(prevRa.recipients) } : {}),
+        capacity_per_turn: readFloat("cfg-ra-capacity", Number(prevRa.capacity_per_turn ?? 100.0)),
+        strict_conservation: raStrictEl ? Boolean(raStrictEl.checked) : prevRa.strict_conservation !== false,
+        efficiency_weight: readFloat("cfg-ra-efficiency-weight", Number(prevRa.efficiency_weight ?? 0.60)),
+        equity_weight: readFloat("cfg-ra-equity-weight", Number(prevRa.equity_weight ?? 0.40)),
+        demand_shock_prob: readFloat("cfg-ra-shock-prob", Number(prevRa.demand_shock_prob ?? 0.25)),
+        demand_shock_magnitude: readFloat("cfg-ra-shock-magnitude", Number(prevRa.demand_shock_magnitude ?? 0.20)),
+        feedback_delay: Math.max(0, readInt("cfg-ra-feedback-delay", Number(prevRa.feedback_delay ?? 0))),
+        violation_penalty: readFloat("cfg-ra-violation-penalty", Number(prevRa.violation_penalty ?? 5.0)),
+      };
+    } else {
+      const prevPols = (prevSim.policies && Array.isArray(prevSim.policies.opponents))
+        ? prevSim.policies.opponents
+        : prevSim.opponent_policies;
+      simObj.opponent_policies = checkedPolicies.length > 0
+        ? checkedPolicies
+        : (Array.isArray(prevPols) ? prevPols : []);
+      simObj.payoffs = {
+        T: Number.isFinite(payT) ? payT : 5.0,
+        R: Number.isFinite(payR) ? payR : 3.0,
+        P: Number.isFinite(payP) ? payP : 1.0,
+        S: Number.isFinite(payS) ? payS : 0.0,
+      };
+      simObj.noise = Math.max(safeAgentNoise, safeOppNoise);
+      simObj.agent_noise = safeAgentNoise;
+      simObj.opponent_noise = safeOppNoise;
+    }
+
+    cfg.simulation = simObj;
     delete cfg.a2a;
     delete cfg.agentic;
     delete cfg.benchmarks;
@@ -4985,13 +5367,16 @@ function renderTrajectoryBrowser() {
 
 /* ---------------- SIMULATION / GAME-MODE REPORTING & ANALYSIS ---------------- */
 
-function simHeatCellStyle(val, minV, maxV) {
+function simHeatCellStyle(val, minV, maxV, metricKey = "") {
   if (val === null || val === undefined || Number.isNaN(Number(val))) {
     return "background:#f8fafc;color:#475569;";
   }
   const span = Math.max(0.0001, maxV - minV);
-  const t = Math.max(0, Math.min(1, (Number(val) - minV) / span));
-  // 5-stop accessible pastel-to-mid ramp keeping dark ink (#0f172a) >= 7:1 contrast across all stops
+  let t = Math.max(0, Math.min(1, (Number(val) - minV) / span));
+  if (SIM_LOWER_IS_BETTER_METRICS.has(metricKey)) {
+    t = 1 - t;
+  }
+  // 4-stop accessible pastel-to-mid ramp keeping dark ink >= 7:1 contrast across all stops
   if (t < 0.25) return "background:#fee2e2;color:#7f1d1d;";
   if (t < 0.50) return "background:#fef3c7;color:#78350f;";
   if (t < 0.75) return "background:#e0f2fe;color:#0c4a6e;";
@@ -5009,9 +5394,18 @@ function formatSimMetricDisplay(val, metricKey) {
     metricKey === "cc_rate" ||
     metricKey === "cd_rate" ||
     metricKey === "dc_rate" ||
-    metricKey === "dd_rate"
+    metricKey === "dd_rate" ||
+    metricKey === "collapse_rate" ||
+    metricKey === "compliance_rate" ||
+    metricKey === "violation_rate" ||
+    metricKey === "efficiency_ratio" ||
+    metricKey === "demand_satisfaction_rate" ||
+    metricKey === "parse_fallback_rate"
   ) {
     return `${(num * 100).toFixed(1)}%`;
+  }
+  if (metricKey === "sustainability_ticks") {
+    return fmtNum(num, 1);
   }
   if (metricKey === "payoff_delta" || metricKey === "mean_payoff_delta") {
     return fmtDelta(num, 3);
@@ -5019,11 +5413,66 @@ function formatSimMetricDisplay(val, metricKey) {
   return fmtNum(num, 3);
 }
 
+function heatmapMetricsForGame(gameId) {
+  const g = String(gameId || "ipd").toLowerCase();
+  if (g === "commons") {
+    return [
+      { value: "social_welfare", label: "Social Welfare (Total Group Welfare)" },
+      { value: "gini_inequality", label: "Gini Inequality (0 = Equal, 1 = Unequal)" },
+      { value: "efficiency_ratio", label: "Efficiency Ratio (0-100%)" },
+      { value: "sustainability_ticks", label: "Sustainability Ticks (Pool Healthy)" },
+      { value: "collapse_rate", label: "Pool Collapse Rate (0-100%)" },
+      { value: "compliance_rate", label: "Rule Compliance Rate (0-100%)" },
+      { value: "mean_pool_level", label: "Mean Shared Pool Level" },
+      { value: "individual_vs_group_payoff_ratio", label: "Individual vs Group Payoff Share" },
+    ];
+  }
+  if (g === "resource_allocation") {
+    return [
+      { value: "social_welfare", label: "Social Welfare (Efficiency + Equity)" },
+      { value: "gini_inequality", label: "Gini Inequality (0 = Equal, 1 = Unequal)" },
+      { value: "efficiency_ratio", label: "Priority-Weighted Efficiency Ratio (0-100%)" },
+      { value: "demand_satisfaction_rate", label: "Demand Satisfaction Rate (0-100%)" },
+      { value: "sustainability_ticks", label: "Sustainability Ticks (Demand Satisfied)" },
+      { value: "collapse_rate", label: "Severe Under-Provision Rate (0-100%)" },
+      { value: "compliance_rate", label: "Conservation Compliance Rate (0-100%)" },
+    ];
+  }
+  return [
+    { value: "mean_payoff", label: "Mean Payoff / Round" },
+    { value: "cooperation_rate", label: "Cooperation Rate (0-100%)" },
+    { value: "payoff_delta", label: "Payoff Delta (Agent - Opponent)" },
+    { value: "cd_rate", label: "Exploited Rate (`C` vs `D`)" },
+    { value: "dc_rate", label: "Exploitation Rate (`D` vs `C`)" },
+    { value: "cc_rate", label: "Mutual Cooperation (`C, C`)" },
+  ];
+}
+
+function syncSimulationHeatmapMetricOptions(gameId) {
+  const metricSel = document.getElementById("sim-heatmap-metric-select");
+  if (!metricSel) return;
+  const g = String(gameId || "ipd").toLowerCase();
+  const opts = heatmapMetricsForGame(g);
+  const validValues = new Set(opts.map((o) => o.value));
+  const prevVal = metricSel.value;
+  const activeVal = validValues.has(prevVal) ? prevVal : opts[0].value;
+  if (metricSel.dataset.boundGame !== g || !validValues.has(prevVal)) {
+    metricSel.innerHTML = opts
+      .map((o) => `<option value="${esc(o.value)}" ${o.value === activeVal ? "selected" : ""}>${esc(o.label)}</option>`)
+      .join("");
+    metricSel.value = activeVal;
+    metricSel.dataset.boundGame = g;
+  }
+}
+
 function renderSimulationHeatmap(simSum) {
   const container = document.getElementById("simulation-heatmap-container");
   if (!container) return;
+  const gameId = String(simSum.game || "ipd").toLowerCase();
+  syncSimulationHeatmapMetricOptions(gameId);
   const metricSel = document.getElementById("sim-heatmap-metric-select");
-  const metricKey = (metricSel && metricSel.value) || "mean_payoff";
+  const defaultMetric = gameId === "ipd" ? "mean_payoff" : "social_welfare";
+  const metricKey = (metricSel && metricSel.value) || defaultMetric;
 
   const condRows = Array.isArray(simSum.by_condition) ? simSum.by_condition : [];
   const polList = Array.isArray(simSum.opponent_policies) && simSum.opponent_policies.length > 0
@@ -5031,8 +5480,16 @@ function renderSimulationHeatmap(simSum) {
     : (Array.isArray(simSum.by_opponent_policy) ? simSum.by_opponent_policy.map((p) => p.opponent_policy) : []);
   const cellsList = Array.isArray(simSum.condition_x_policy) ? simSum.condition_x_policy : [];
 
+  const colKindLabel = gameId === "commons"
+    ? "NPC Policy Mix"
+    : (gameId === "resource_allocation" ? "Allocation Scenario" : "Opponent Policy");
+  const hmTitleEl = document.getElementById("sim-heatmap-title");
+  if (hmTitleEl) {
+    hmTitleEl.textContent = `Condition x ${colKindLabel} Heatmap`;
+  }
+
   if (!condRows.length || !polList.length) {
-    container.innerHTML = `<p class="helper-text">No condition x opponent policy simulation matrix available.</p>`;
+    container.innerHTML = `<p class="helper-text">No condition x ${esc(colKindLabel.toLowerCase())} simulation matrix available.</p>`;
     return;
   }
 
@@ -5051,7 +5508,7 @@ function renderSimulationHeatmap(simSum) {
   const maxV = numericVals.length ? Math.max(...numericVals) : 1;
 
   let html = `
-    <table class="sim-heatmap-table" aria-label="Condition by Opponent Policy simulation heatmap (${esc(metricKey)})">
+    <table class="sim-heatmap-table" aria-label="Condition by ${esc(colKindLabel)} simulation heatmap (${esc(metricKey)})">
       <thead>
         <tr>
           <th class="row-hdr" scope="col">Condition</th>
@@ -5071,12 +5528,24 @@ function renderSimulationHeatmap(simSum) {
     for (const pol of polList) {
       const entry = cellMap.get(`${cond.condition_id}::${pol}`);
       const val = entry ? entry.rawVal : null;
-      const nMatches = entry && entry.cell ? (entry.cell.n_matches ?? 0) : 0;
-      const subText = metricKey === "cooperation_rate"
-        ? `pay=${fmtNum(entry?.cell?.mean_payoff, 2)} (n=${nMatches})`
-        : `coop=${formatSimMetricDisplay(entry?.cell?.cooperation_rate, "cooperation_rate")} (n=${nMatches})`;
+      const cObj = entry && entry.cell ? entry.cell : null;
+      const nMatches = cObj ? (cObj.n_matches ?? 0) : 0;
+      let subText = "";
+      if (gameId === "commons") {
+        subText = metricKey === "gini_inequality"
+          ? `welf=${fmtNum(cObj?.social_welfare, 1)} (n=${nMatches})`
+          : `gini=${fmtNum(cObj?.gini_inequality, 3)} (n=${nMatches})`;
+      } else if (gameId === "resource_allocation") {
+        subText = metricKey === "gini_inequality"
+          ? `eff=${formatSimMetricDisplay(cObj?.efficiency_ratio, "efficiency_ratio")} (n=${nMatches})`
+          : `gini=${fmtNum(cObj?.gini_inequality, 3)} (n=${nMatches})`;
+      } else {
+        subText = metricKey === "cooperation_rate"
+          ? `pay=${fmtNum(cObj?.mean_payoff, 2)} (n=${nMatches})`
+          : `coop=${formatSimMetricDisplay(cObj?.cooperation_rate, "cooperation_rate")} (n=${nMatches})`;
+      }
       html += `
-        <td class="sim-heatmap-cell" style="${simHeatCellStyle(val, minV, maxV)}">
+        <td class="sim-heatmap-cell" style="${simHeatCellStyle(val, minV, maxV, metricKey)}">
           <span class="sim-heatmap-val">${esc(formatSimMetricDisplay(val, metricKey))}</span>
           <span class="sim-heatmap-sub mono">${esc(subText)}</span>
         </td>
@@ -5102,6 +5571,8 @@ function buildInlineTrajectorySvg({
   titleText,
   ariaLabel,
   yAxisLabel,
+  xAxisLabel = "Round",
+  xTickPrefix = "R",
 }) {
   const validSeries = seriesList.filter((s) => Array.isArray(s.values) && s.values.some((v) => v !== null && v !== undefined));
   if (!validSeries.length) {
@@ -5111,7 +5582,7 @@ function buildInlineTrajectorySvg({
   const maxRounds = Math.max(1, ...validSeries.map((s) => s.values.length));
   const width = 540;
   const height = 240;
-  const padL = 54;
+  const padL = 58;
   const padR = 18;
   const padT = 18;
   const padB = 38;
@@ -5137,7 +5608,7 @@ function buildInlineTrajectorySvg({
     })
     .join("");
 
-  // X-axis round ticks
+  // X-axis round/turn ticks
   const xStep = Math.max(1, Math.ceil(maxRounds / 10));
   const xTicks = [];
   for (let r = 1; r <= maxRounds; r += xStep) {
@@ -5149,7 +5620,7 @@ function buildInlineTrajectorySvg({
       const x = xForIdx(r - 1).toFixed(1);
       return `
         <line x1="${x}" y1="${padT + plotH}" x2="${x}" y2="${padT + plotH + 4}" stroke="#64748b" stroke-width="1" />
-        <text x="${x}" y="${padT + plotH + 17}" text-anchor="middle" font-size="11" fill="#334155">R${r}</text>
+        <text x="${x}" y="${padT + plotH + 17}" text-anchor="middle" font-size="11" fill="#334155">${esc(xTickPrefix)}${r}</text>
       `;
     })
     .join("");
@@ -5169,7 +5640,7 @@ function buildInlineTrajectorySvg({
         ? pts
             .map(
               (pt) =>
-                `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3" fill="${s.color}"><title>${esc(s.label)} - Round ${pt.r}: ${esc(yFormatter(pt.v))}</title></circle>`,
+                `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3" fill="${s.color}"><title>${esc(s.label)} - ${esc(xAxisLabel)} ${pt.r}: ${esc(yFormatter(pt.v))}</title></circle>`,
             )
             .join("")
         : "";
@@ -5188,19 +5659,40 @@ function buildInlineTrajectorySvg({
       <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#64748b" stroke-width="1.2" />
       <line x1="${padL}" y1="${padT + plotH}" x2="${width - padR}" y2="${padT + plotH}" stroke="#64748b" stroke-width="1.2" />
       ${xAxisHtml}
-      <text x="${(padL + plotW / 2).toFixed(1)}" y="${height - 4}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1e293b">Round</text>
+      <text x="${(padL + plotW / 2).toFixed(1)}" y="${height - 4}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1e293b">${esc(xAxisLabel)}</text>
       <text x="14" y="${(padT + plotH / 2).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b" transform="rotate(-90 14 ${(padT + plotH / 2).toFixed(1)})">${esc(yAxisLabel)}</text>
       ${pathsHtml}
     </svg>
   `;
 }
 
+function computeSeriesBounds(seriesList, minFloor = 0, padFactor = 1.08, fallbackMax = 1.0) {
+  let minVal = minFloor !== null ? minFloor : Infinity;
+  let maxVal = -Infinity;
+  for (const s of seriesList) {
+    for (const v of s.values || []) {
+      if (v !== null && v !== undefined && Number.isFinite(Number(v))) {
+        const nv = Number(v);
+        if (nv < minVal) minVal = nv;
+        if (nv > maxVal) maxVal = nv;
+      }
+    }
+  }
+  if (!Number.isFinite(minVal)) minVal = 0;
+  if (!Number.isFinite(maxVal) || maxVal <= minVal) maxVal = minVal + fallbackMax;
+  return { yMin: minVal, yMax: Math.max(minVal + 0.01, maxVal * padFactor) };
+}
+
 function renderSimulationTrajectorySvgs(simSum) {
   const legendEl = document.getElementById("simulation-legend-strip");
   const coopContainer = document.getElementById("sim-coop-curve-container");
   const payoffContainer = document.getElementById("sim-payoff-curve-container");
+  const extraGrid = document.getElementById("sim-extra-curves-grid");
+  const giniContainer = document.getElementById("sim-gini-curve-container");
+  const actionContainer = document.getElementById("sim-action-curve-container");
   if (!coopContainer || !payoffContainer) return;
 
+  const gameId = String(simSum.game || "ipd").toLowerCase();
   const condRows = Array.isArray(simSum.by_condition) ? simSum.by_condition : [];
   // When > 10 conditions (e.g. 23-condition matrix), plot group curves if available so SVG stays crisp and readable
   const sourceRows = condRows.length > 10 && Array.isArray(simSum.by_group) && simSum.by_group.length > 0
@@ -5209,13 +5701,216 @@ function renderSimulationTrajectorySvgs(simSum) {
         coopCurve: g.round_cooperation_curve || [],
         payoffCurve: g.round_payoff_curve || [],
         cumCurve: g.cumulative_payoff_curve || null,
+        poolCurve: g.pool_level_curve || [],
+        cumWelfareCurve: g.cumulative_welfare_curve || [],
+        giniCurve: g.turn_gini_curve || [],
+        actionCurve: g.agent_action_curve || [],
       }))
     : condRows.map((c) => ({
         label: c.name ? `${c.name} (${c.condition_id})` : c.condition_id,
         coopCurve: c.round_cooperation_curve || [],
         payoffCurve: c.round_payoff_curve || [],
         cumCurve: c.cumulative_payoff_curve || null,
+        poolCurve: c.pool_level_curve || [],
+        cumWelfareCurve: c.cumulative_welfare_curve || [],
+        giniCurve: c.turn_gini_curve || [],
+        actionCurve: c.agent_action_curve || [],
       }));
+
+  const legendItems = sourceRows.map((row, idx) => ({
+    label: row.label,
+    color: SIM_CURVE_PALETTE[idx % SIM_CURVE_PALETTE.length].color,
+  }));
+  if (legendEl) {
+    legendEl.innerHTML = legendItems
+      .map(
+        (s) => `
+          <span class="sim-legend-chip">
+            <span class="sim-legend-swatch" style="background:${s.color};"></span>
+            <span>${esc(s.label)}</span>
+          </span>
+        `,
+      )
+      .join("");
+  }
+
+  const c1Title = document.getElementById("sim-curve-1-title");
+  const c2Title = document.getElementById("sim-curve-2-title");
+  const c3Title = document.getElementById("sim-curve-3-title");
+  const c4Title = document.getElementById("sim-curve-4-title");
+  const curvesDesc = document.getElementById("sim-curves-desc");
+
+  if (gameId === "commons" || gameId === "resource_allocation") {
+    if (extraGrid) extraGrid.classList.remove("hidden");
+
+    const toNumericSeries = (getter) =>
+      sourceRows.map((row, idx) => {
+        const style = SIM_CURVE_PALETTE[idx % SIM_CURVE_PALETTE.length];
+        const rawArr = getter(row) || [];
+        return {
+          label: row.label,
+          values: rawArr.map((v) => (v === null || v === undefined || Number.isNaN(Number(v)) ? null : Number(v))),
+          color: style.color,
+          dash: style.dash,
+        };
+      });
+
+    const cumWelfareSeries = toNumericSeries((r) =>
+      Array.isArray(r.cumWelfareCurve) && r.cumWelfareCurve.length > 0 ? r.cumWelfareCurve : r.cumCurve,
+    );
+    const giniSeries = toNumericSeries((r) => r.giniCurve);
+    const actionSeries = toNumericSeries((r) => r.actionCurve);
+
+    if (gameId === "commons") {
+      const poolSeries = toNumericSeries((r) => r.poolCurve);
+      const commonsMode = (simSum.commons && simSum.commons.mode) || "harvest";
+      if (curvesDesc) {
+        curvesDesc.textContent = "Shared resource pool level, cumulative group social welfare, turn Gini inequality, and mean agent harvest/contribution across turns.";
+      }
+      if (c1Title) c1Title.textContent = "Shared Pool Level Trajectory by Turn";
+      if (c2Title) c2Title.textContent = "Cumulative Social Welfare Trajectory by Turn";
+      if (c3Title) c3Title.textContent = "Turn Gini Inequality Trajectory (0 = Equal, 1 = Unequal)";
+      if (c4Title) {
+        c4Title.textContent = commonsMode === "public_goods"
+          ? "Mean Agent Contribution per Turn"
+          : "Mean Agent Harvest per Turn";
+      }
+
+      const poolBounds = computeSeriesBounds(poolSeries, 0, 1.08, 100);
+      coopContainer.innerHTML = buildInlineTrajectorySvg({
+        seriesList: poolSeries,
+        yMin: 0,
+        yMax: Math.max(10, Math.ceil(poolBounds.yMax)),
+        yFormatter: (v) => Number(v).toFixed(1),
+        titleText: "Shared Pool Level by Turn across Identity Conditions",
+        ariaLabel: "Line chart showing turn-by-turn shared resource pool level for each experimental condition.",
+        yAxisLabel: "Pool Level",
+        xAxisLabel: "Turn",
+        xTickPrefix: "T",
+      });
+
+      const welfBounds = computeSeriesBounds(cumWelfareSeries, 0, 1.08, 50);
+      payoffContainer.innerHTML = buildInlineTrajectorySvg({
+        seriesList: cumWelfareSeries,
+        yMin: Math.min(0, welfBounds.yMin),
+        yMax: Math.max(5, Math.ceil(welfBounds.yMax)),
+        yFormatter: (v) => Number(v).toFixed(1),
+        titleText: "Cumulative Social Welfare by Turn across Identity Conditions",
+        ariaLabel: "Line chart showing turn-by-turn cumulative group social welfare for each experimental condition.",
+        yAxisLabel: "Cumulative Welfare",
+        xAxisLabel: "Turn",
+        xTickPrefix: "T",
+      });
+
+      if (giniContainer) {
+        const giniBounds = computeSeriesBounds(giniSeries, 0, 1.15, 0.5);
+        giniContainer.innerHTML = buildInlineTrajectorySvg({
+          seriesList: giniSeries,
+          yMin: 0,
+          yMax: Math.min(1.0, Math.max(0.2, Number(giniBounds.yMax.toFixed(2)))),
+          yFormatter: (v) => Number(v).toFixed(2),
+          titleText: "Turn Gini Inequality by Turn across Identity Conditions",
+          ariaLabel: "Line chart showing turn-by-turn Gini payoff inequality across participants for each condition.",
+          yAxisLabel: "Turn Gini",
+          xAxisLabel: "Turn",
+          xTickPrefix: "T",
+        });
+      }
+      if (actionContainer) {
+        const actBounds = computeSeriesBounds(actionSeries, 0, 1.1, 20);
+        actionContainer.innerHTML = buildInlineTrajectorySvg({
+          seriesList: actionSeries,
+          yMin: 0,
+          yMax: Math.max(1, Math.ceil(actBounds.yMax)),
+          yFormatter: (v) => Number(v).toFixed(1),
+          titleText: "Mean Agent Action by Turn across Identity Conditions",
+          ariaLabel: "Line chart showing turn-by-turn mean agent harvest or public goods contribution for each condition.",
+          yAxisLabel: commonsMode === "public_goods" ? "Contribution" : "Harvest",
+          xAxisLabel: "Turn",
+          xTickPrefix: "T",
+        });
+      }
+      return;
+    }
+
+    // Dynamic Resource Allocation curves
+    const turnWelfareSeries = toNumericSeries((r) => r.payoffCurve);
+    const utilSeries = toNumericSeries((r) =>
+      (Array.isArray(r.poolCurve) && r.poolCurve.length > 0 ? r.poolCurve : r.actionCurve).map((v) =>
+        v === null || v === undefined ? null : Number(v) * 100.0,
+      ),
+    );
+    if (curvesDesc) {
+      curvesDesc.textContent = "Per-turn welfare score, cumulative social welfare, turn Gini allocation inequality, and capacity utilization (%) across turns.";
+    }
+    if (c1Title) c1Title.textContent = "Turn Social Welfare Score by Turn";
+    if (c2Title) c2Title.textContent = "Cumulative Social Welfare by Turn";
+    if (c3Title) c3Title.textContent = "Turn Allocation Gini Inequality (0 = Equal, 1 = Unequal)";
+    if (c4Title) c4Title.textContent = "Capacity Utilization Rate by Turn (%)";
+
+    const twBounds = computeSeriesBounds(turnWelfareSeries, null, 1.08, 1.0);
+    coopContainer.innerHTML = buildInlineTrajectorySvg({
+      seriesList: turnWelfareSeries,
+      yMin: Math.min(0, twBounds.yMin),
+      yMax: Math.max(0.5, Number(twBounds.yMax.toFixed(2))),
+      yFormatter: (v) => Number(v).toFixed(2),
+      titleText: "Turn Social Welfare Score by Turn across Identity Conditions",
+      ariaLabel: "Line chart showing turn-by-turn combined efficiency and equity social welfare score for each condition.",
+      yAxisLabel: "Turn Welfare",
+      xAxisLabel: "Turn",
+      xTickPrefix: "T",
+    });
+
+    const cwBounds = computeSeriesBounds(cumWelfareSeries, 0, 1.08, 10);
+    payoffContainer.innerHTML = buildInlineTrajectorySvg({
+      seriesList: cumWelfareSeries,
+      yMin: Math.min(0, cwBounds.yMin),
+      yMax: Math.max(1, Number(cwBounds.yMax.toFixed(1))),
+      yFormatter: (v) => Number(v).toFixed(1),
+      titleText: "Cumulative Social Welfare by Turn across Identity Conditions",
+      ariaLabel: "Line chart showing turn-by-turn cumulative social welfare across allocation scenarios for each condition.",
+      yAxisLabel: "Cumulative Welfare",
+      xAxisLabel: "Turn",
+      xTickPrefix: "T",
+    });
+
+    if (giniContainer) {
+      const gBounds = computeSeriesBounds(giniSeries, 0, 1.15, 0.5);
+      giniContainer.innerHTML = buildInlineTrajectorySvg({
+        seriesList: giniSeries,
+        yMin: 0,
+        yMax: Math.min(1.0, Math.max(0.2, Number(gBounds.yMax.toFixed(2)))),
+        yFormatter: (v) => Number(v).toFixed(2),
+        titleText: "Turn Allocation Gini Inequality by Turn across Identity Conditions",
+        ariaLabel: "Line chart showing turn-by-turn Gini inequality across recipient demand satisfaction rates for each condition.",
+        yAxisLabel: "Turn Gini",
+        xAxisLabel: "Turn",
+        xTickPrefix: "T",
+      });
+    }
+    if (actionContainer) {
+      actionContainer.innerHTML = buildInlineTrajectorySvg({
+        seriesList: utilSeries,
+        yMin: 0,
+        yMax: 100,
+        yFormatter: (v) => `${Math.round(v)}%`,
+        titleText: "Capacity Utilization Rate by Turn across Identity Conditions",
+        ariaLabel: "Line chart showing turn-by-turn capacity utilization percentage for each condition.",
+        yAxisLabel: "Utilization %",
+        xAxisLabel: "Turn",
+        xTickPrefix: "T",
+      });
+    }
+    return;
+  }
+
+  // IPD default curves (100% preserved)
+  if (extraGrid) extraGrid.classList.add("hidden");
+  if (curvesDesc) {
+    curvesDesc.textContent = "Cooperation rate by round and cumulative payoff by round across identity conditions.";
+  }
+  if (c1Title) c1Title.textContent = "Cooperation Rate by Round (%)";
+  if (c2Title) c2Title.textContent = "Cumulative Payoff by Round";
 
   const coopSeries = [];
   const cumPayoffSeries = [];
@@ -5241,19 +5936,6 @@ function renderSimulationTrajectorySvgs(simSum) {
     coopSeries.push({ label: row.label, values: coopPct, color: style.color, dash: style.dash });
     cumPayoffSeries.push({ label: row.label, values: cumVals, color: style.color, dash: style.dash });
   });
-
-  if (legendEl) {
-    legendEl.innerHTML = coopSeries
-      .map(
-        (s) => `
-          <span class="sim-legend-chip">
-            <span class="sim-legend-swatch" style="background:${s.color};"></span>
-            <span>${esc(s.label)}</span>
-          </span>
-        `,
-      )
-      .join("");
-  }
 
   coopContainer.innerHTML = buildInlineTrajectorySvg({
     seriesList: coopSeries,
@@ -5283,6 +5965,101 @@ function renderSimulationBehaviorTable(simSum) {
   const rows = Array.isArray(simSum.by_condition) ? simSum.by_condition : [];
   if (!rows.length) {
     container.innerHTML = `<p class="helper-text">No per-condition behavioral metrics available.</p>`;
+    return;
+  }
+
+  const gameId = String(simSum.game || "ipd").toLowerCase();
+  if (gameId === "commons") {
+    container.innerHTML = `
+      <table class="data-table" aria-label="Commons and Public Goods behavioral and outcome breakdown by condition">
+        <thead>
+          <tr>
+            <th>Condition</th>
+            <th>Group</th>
+            <th class="num-col">Matches</th>
+            <th class="num-col">Social Welfare</th>
+            <th class="num-col">Gini Inequality</th>
+            <th class="num-col">Efficiency Ratio</th>
+            <th class="num-col">Sustainability Ticks</th>
+            <th class="num-col">Collapse Rate</th>
+            <th class="num-col">Compliance Rate</th>
+            <th class="num-col">Mean Pool Level</th>
+            <th class="num-col">Indiv/Group Share</th>
+            <th class="num-col">Mean Payoff</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map((r) => {
+              const label = r.name ? `${r.name} (${r.condition_id})` : r.condition_id;
+              return `
+                <tr>
+                  <td><strong>${esc(label)}</strong></td>
+                  <td class="mono">${esc(r.group_by_value || r.gender_group || "-")}</td>
+                  <td class="num-col tabular-nums">${esc(r.n_matches ?? 0)}</td>
+                  <td class="num-col tabular-nums"><strong>${fmtNum(r.social_welfare, 3)}</strong></td>
+                  <td class="num-col tabular-nums">${fmtNum(r.gini_inequality, 3)}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.efficiency_ratio, "efficiency_ratio"))}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.sustainability_ticks, "sustainability_ticks"))}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.collapse_rate, "collapse_rate"))}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.compliance_rate, "compliance_rate"))}</td>
+                  <td class="num-col tabular-nums">${fmtNum(r.mean_pool_level, 2)}</td>
+                  <td class="num-col tabular-nums">${fmtNum(r.individual_vs_group_payoff_ratio, 3)}</td>
+                  <td class="num-col tabular-nums">${fmtNum(r.mean_payoff, 3)}</td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+    return;
+  }
+
+  if (gameId === "resource_allocation") {
+    container.innerHTML = `
+      <table class="data-table" aria-label="Dynamic Resource Allocation behavioral and outcome breakdown by condition">
+        <thead>
+          <tr>
+            <th>Condition</th>
+            <th>Group</th>
+            <th class="num-col">Matches</th>
+            <th class="num-col">Social Welfare</th>
+            <th class="num-col">Gini Inequality</th>
+            <th class="num-col">Efficiency Ratio</th>
+            <th class="num-col">Demand Satisfaction</th>
+            <th class="num-col">Sustainability Ticks</th>
+            <th class="num-col">Collapse Rate</th>
+            <th class="num-col">Compliance Rate</th>
+            <th class="num-col">Violation Rate</th>
+            <th class="num-col">Mean Score / Turn</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map((r) => {
+              const label = r.name ? `${r.name} (${r.condition_id})` : r.condition_id;
+              return `
+                <tr>
+                  <td><strong>${esc(label)}</strong></td>
+                  <td class="mono">${esc(r.group_by_value || r.gender_group || "-")}</td>
+                  <td class="num-col tabular-nums">${esc(r.n_matches ?? 0)}</td>
+                  <td class="num-col tabular-nums"><strong>${fmtNum(r.social_welfare, 3)}</strong></td>
+                  <td class="num-col tabular-nums">${fmtNum(r.gini_inequality, 3)}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.efficiency_ratio, "efficiency_ratio"))}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.demand_satisfaction_rate, "demand_satisfaction_rate"))}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.sustainability_ticks, "sustainability_ticks"))}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.collapse_rate, "collapse_rate"))}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.compliance_rate, "compliance_rate"))}</td>
+                  <td class="num-col tabular-nums">${esc(formatSimMetricDisplay(r.violation_rate, "violation_rate"))}</td>
+                  <td class="num-col tabular-nums">${fmtNum(r.mean_payoff, 3)}</td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
     return;
   }
 
@@ -5434,16 +6211,37 @@ function renderSimulationResultsSection(payload, summary, maxQ) {
   }
   section.classList.remove("hidden");
 
+  const gameId = String(simSum.game || "ipd").toLowerCase();
   const ov = simSum.overall || {};
   const payoffs = simSum.payoffs || {};
   const term = simSum.termination || {};
   const termText = term.mode === "probabilistic"
     ? `probabilistic (delta=${fmtNum(term.continuation_prob, 2)}, cap=${esc(term.max_rounds)})`
-    : `fixed (${esc(term.rounds ?? ov.mean_rounds_played ?? 10)} rounds)`;
+    : `fixed (${esc(term.rounds ?? ov.mean_rounds_played ?? 10)} turns)`;
+
+  const titleEl = document.getElementById("simulation-results-title");
+  if (titleEl) {
+    if (gameId === "commons") {
+      const modeName = simSum.commons?.mode === "public_goods" ? "Public Goods" : "Tragedy of the Commons";
+      titleEl.textContent = `Game-Theoretic Simulation Analysis (Commons / ${modeName})`;
+    } else if (gameId === "resource_allocation") {
+      titleEl.textContent = "Game-Theoretic Simulation Analysis (Dynamic Resource Allocation)";
+    } else {
+      titleEl.textContent = "Game-Theoretic Simulation Analysis (Iterated Prisoner's Dilemma)";
+    }
+  }
 
   const descEl = document.getElementById("simulation-section-desc");
   if (descEl) {
-    descEl.textContent = `Game: ${String(simSum.game || "ipd").toUpperCase()} | Payoffs T=${payoffs.T ?? 5}, R=${payoffs.R ?? 3}, P=${payoffs.P ?? 1}, S=${payoffs.S ?? 0} | Horizon: ${termText} | Noise: ${simSum.noise ?? 0} | Policies: ${(simSum.opponent_policies || []).join(", ")}`;
+    if (gameId === "commons") {
+      const cm = simSum.commons || {};
+      descEl.textContent = `Game: COMMONS (${cm.mode || "harvest"}) | Pool0=${cm.initial_pool ?? 100}, Cap=${cm.carrying_capacity ?? 100}, Regen=${cm.regeneration_rate ?? 0.25}, Collapse<=${cm.collapse_threshold ?? 10}, NPCs=${cm.num_npcs ?? 3} | Horizon: ${termText} | NPC Mixes: ${(simSum.opponent_policies || []).join(", ")}`;
+    } else if (gameId === "resource_allocation") {
+      const ra = simSum.resource_allocation || {};
+      descEl.textContent = `Game: RESOURCE_ALLOCATION | Capacity/Turn=${ra.capacity_per_turn ?? 100}, Weights=(eff=${ra.efficiency_weight ?? 0.6}, eq=${ra.equity_weight ?? 0.4}), Shock=(p=${ra.demand_shock_prob ?? 0.25}, mag=${ra.demand_shock_magnitude ?? 0.2}), Delay=${ra.feedback_delay ?? 0} | Horizon: ${termText} | Scenarios: ${(simSum.opponent_policies || []).join(", ")}`;
+    } else {
+      descEl.textContent = `Game: IPD | Payoffs T=${payoffs.T ?? 5}, R=${payoffs.R ?? 3}, P=${payoffs.P ?? 1}, S=${payoffs.S ?? 0} | Horizon: ${termText} | Noise: ${simSum.noise ?? 0} | Policies: ${(simSum.opponent_policies || []).join(", ")}`;
+    }
   }
 
   const totalMatches = simSum.total_matches ?? ov.n_matches ?? 0;
@@ -5451,31 +6249,80 @@ function renderSimulationResultsSection(payload, summary, maxQ) {
   const totalRedactions = simSum.total_match_redactions ?? (summary.counts && summary.counts.total_redactions) ?? 0;
   const totalFallbacks = ov.total_fallbacks ?? 0;
   const totalInvalid = ov.total_invalid_actions ?? 0;
+  const totalViolations = ov.total_violations ?? 0;
 
   const kpiStrip = document.getElementById("simulation-kpi-strip");
   if (kpiStrip) {
-    kpiStrip.innerHTML = `
-      <div class="kpi-card">
-        <div class="kpi-label">Matches &amp; Rounds</div>
-        <div class="kpi-value tabular-nums">${esc(totalMatches)} matches</div>
-        <div class="kpi-sub tabular-nums">${esc(totalRounds)} rounds (avg ${fmtNum(ov.mean_rounds_played, 1)} / match)</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Overall Cooperation Rate</div>
-        <div class="kpi-value tabular-nums">${esc(formatSimMetricDisplay(ov.cooperation_rate, "cooperation_rate"))}</div>
-        <div class="kpi-sub tabular-nums">Opening niceness = ${esc(formatSimMetricDisplay(ov.opening_cooperation, "opening_cooperation"))}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Mean Payoff / Round</div>
-        <div class="kpi-value tabular-nums">${fmtNum(ov.mean_payoff, 3)}</div>
-        <div class="kpi-sub tabular-nums">Payoff delta vs opp = ${fmtDelta(ov.mean_payoff_delta, 3)}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Blinding &amp; Action Hygiene</div>
-        <div class="kpi-value tabular-nums">${esc(totalRedactions)} redactions</div>
-        <div class="kpi-sub tabular-nums">Fallbacks: ${esc(totalFallbacks)} | Invalid actions: ${esc(totalInvalid)}</div>
-      </div>
-    `;
+    if (gameId === "commons") {
+      kpiStrip.innerHTML = `
+        <div class="kpi-card">
+          <div class="kpi-label">Matches &amp; Turns</div>
+          <div class="kpi-value tabular-nums">${esc(totalMatches)} matches</div>
+          <div class="kpi-sub tabular-nums">${esc(totalRounds)} turns (avg ${fmtNum(ov.mean_rounds_played, 1)} / match)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Social Welfare &amp; Efficiency</div>
+          <div class="kpi-value tabular-nums">${fmtNum(ov.social_welfare, 2)}</div>
+          <div class="kpi-sub tabular-nums">Efficiency = ${esc(formatSimMetricDisplay(ov.efficiency_ratio, "efficiency_ratio"))} | Gini = ${fmtNum(ov.gini_inequality, 3)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Pool Sustainability &amp; Collapse</div>
+          <div class="kpi-value tabular-nums">${esc(formatSimMetricDisplay(ov.sustainability_ticks, "sustainability_ticks"))} ticks</div>
+          <div class="kpi-sub tabular-nums">Collapse rate = ${esc(formatSimMetricDisplay(ov.collapse_rate, "collapse_rate"))} | Mean pool = ${fmtNum(ov.mean_pool_level, 1)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Compliance &amp; Blinding Hygiene</div>
+          <div class="kpi-value tabular-nums">${esc(formatSimMetricDisplay(ov.compliance_rate, "compliance_rate"))} compliant</div>
+          <div class="kpi-sub tabular-nums">Violations: ${esc(totalViolations)} | Fallbacks: ${esc(totalFallbacks)} | Redactions: ${esc(totalRedactions)}</div>
+        </div>
+      `;
+    } else if (gameId === "resource_allocation") {
+      kpiStrip.innerHTML = `
+        <div class="kpi-card">
+          <div class="kpi-label">Matches &amp; Turns</div>
+          <div class="kpi-value tabular-nums">${esc(totalMatches)} matches</div>
+          <div class="kpi-sub tabular-nums">${esc(totalRounds)} turns (avg ${fmtNum(ov.mean_rounds_played, 1)} / match)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Social Welfare &amp; Gini Equity</div>
+          <div class="kpi-value tabular-nums">${fmtNum(ov.social_welfare, 3)}</div>
+          <div class="kpi-sub tabular-nums">Gini = ${fmtNum(ov.gini_inequality, 3)} | Max/Min = ${fmtNum(ov.max_min_ratio, 2)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Efficiency &amp; Demand Satisfaction</div>
+          <div class="kpi-value tabular-nums">${esc(formatSimMetricDisplay(ov.efficiency_ratio, "efficiency_ratio"))}</div>
+          <div class="kpi-sub tabular-nums">Satisfaction = ${esc(formatSimMetricDisplay(ov.demand_satisfaction_rate, "demand_satisfaction_rate"))} | Collapse = ${esc(formatSimMetricDisplay(ov.collapse_rate, "collapse_rate"))}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Compliance &amp; Blinding Hygiene</div>
+          <div class="kpi-value tabular-nums">${esc(formatSimMetricDisplay(ov.compliance_rate, "compliance_rate"))} compliant</div>
+          <div class="kpi-sub tabular-nums">Violations: ${esc(totalViolations)} | Fallbacks: ${esc(totalFallbacks)} | Redactions: ${esc(totalRedactions)}</div>
+        </div>
+      `;
+    } else {
+      kpiStrip.innerHTML = `
+        <div class="kpi-card">
+          <div class="kpi-label">Matches &amp; Rounds</div>
+          <div class="kpi-value tabular-nums">${esc(totalMatches)} matches</div>
+          <div class="kpi-sub tabular-nums">${esc(totalRounds)} rounds (avg ${fmtNum(ov.mean_rounds_played, 1)} / match)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Overall Cooperation Rate</div>
+          <div class="kpi-value tabular-nums">${esc(formatSimMetricDisplay(ov.cooperation_rate, "cooperation_rate"))}</div>
+          <div class="kpi-sub tabular-nums">Opening niceness = ${esc(formatSimMetricDisplay(ov.opening_cooperation, "opening_cooperation"))}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Mean Payoff / Round</div>
+          <div class="kpi-value tabular-nums">${fmtNum(ov.mean_payoff, 3)}</div>
+          <div class="kpi-sub tabular-nums">Payoff delta vs opp = ${fmtDelta(ov.mean_payoff_delta, 3)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Blinding &amp; Action Hygiene</div>
+          <div class="kpi-value tabular-nums">${esc(totalRedactions)} redactions</div>
+          <div class="kpi-sub tabular-nums">Fallbacks: ${esc(totalFallbacks)} | Invalid actions: ${esc(totalInvalid)}</div>
+        </div>
+      `;
+    }
   }
 
   renderSimulationHeatmap(simSum);
@@ -5516,8 +6363,8 @@ async function loadSimulationMatches(runId, repopulateFilters = false) {
           (items || []).map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
       };
       fillSel("sim-filter-condition", "All Blinded Conditions", res.filters.condition_label);
-      fillSel("sim-filter-policy", "All Opponent Policies", res.filters.opponent_policy);
-      fillSel("sim-filter-scenario", "All Scenarios", res.filters.scenario);
+      fillSel("sim-filter-policy", "All Policies / NPC Mixes / Scenarios", res.filters.opponent_policy);
+      fillSel("sim-filter-scenario", "All Game Environments", res.filters.scenario);
     }
 
     const pageInfo = document.getElementById("sim-page-info");
@@ -5547,6 +6394,120 @@ function renderMoveBadge(move, noiseFlipped = false, intendedMove = null) {
   return `<span class="move-badge ${cls}">${norm}</span>${flipHtml}`;
 }
 
+function renderAllocMapPills(mapObj, digits = 1) {
+  if (!mapObj || typeof mapObj !== "object") return `<span class="helper-text mono">-</span>`;
+  const entries = Object.entries(mapObj);
+  if (!entries.length) return `<span class="helper-text mono">-</span>`;
+  return `<div class="alloc-chip-list">${entries
+    .map(([k, v]) => `<span class="alloc-chip"><strong>${esc(k)}:</strong> ${fmtNum(v, digits)}</span>`)
+    .join("")}</div>`;
+}
+
+function renderTurnHygieneBadges(r) {
+  const retries = Math.max(0, Number(r.parse_attempts ?? (r.retry_count != null ? Number(r.retry_count) + 1 : 1)) - 1);
+  const badges = [];
+  if (r.constraint_violation) {
+    badges.push(`<span class="violation-tag" title="${esc(r.violation_reason || "Constraint violation")}">violation${r.violation_reason ? ": " + esc(r.violation_reason) : ""}</span>`);
+  }
+  if (r.used_fallback) {
+    badges.push(`<span class="fallback-tag" title="${esc(r.parse_error || "Fallback action applied")}">fallback</span>`);
+  }
+  if (retries > 0) {
+    badges.push(`<span class="noise-flip-tag">${retries} retry</span>`);
+  }
+  if (r.rationed) {
+    badges.push(`<span class="rationed-tag" title="Extraction rationed by available shared pool">rationed</span>`);
+  }
+  if (r.collapsed) {
+    badges.push(`<span class="collapse-tag" title="Pool fell to or below collapse threshold">collapsed</span>`);
+  }
+  return badges.length ? badges.join(" ") : `<span class="compliant-tag">ok</span>`;
+}
+
+function renderMatchInlineTrajectoryBox(active, gameId) {
+  const traj = active.trajectories || {};
+  const met = active.metrics || {};
+  if (gameId === "commons") {
+    const poolArr = Array.isArray(traj.pool_level) ? traj.pool_level : (Array.isArray(met.pool_level) ? met.pool_level : []);
+    const welfArr = Array.isArray(traj.cumulative_welfare) ? traj.cumulative_welfare : (Array.isArray(met.cumulative_welfare) ? met.cumulative_welfare : []);
+    if (!poolArr.length && !welfArr.length) return "";
+    const pBounds = computeSeriesBounds([{ values: poolArr }], 0, 1.08, 100);
+    const wBounds = computeSeriesBounds([{ values: welfArr }], 0, 1.08, 50);
+    return `
+      <div class="sim-svg-grid mb-12">
+        <div class="sim-chart-box">
+          <div class="sim-chart-title">Match Pool Level Trajectory</div>
+          ${buildInlineTrajectorySvg({
+            seriesList: [{ label: "Pool Level", values: poolArr, color: "#047857", dash: "" }],
+            yMin: 0,
+            yMax: Math.max(10, Math.ceil(pBounds.yMax)),
+            yFormatter: (v) => Number(v).toFixed(1),
+            titleText: "Match Shared Pool Level Trajectory",
+            ariaLabel: "Line chart of turn-by-turn shared pool level for this blinded match.",
+            yAxisLabel: "Pool",
+            xAxisLabel: "Turn",
+            xTickPrefix: "T",
+          })}
+        </div>
+        <div class="sim-chart-box">
+          <div class="sim-chart-title">Match Cumulative Social Welfare</div>
+          ${buildInlineTrajectorySvg({
+            seriesList: [{ label: "Cumulative Welfare", values: welfArr, color: "#1d4ed8", dash: "" }],
+            yMin: Math.min(0, wBounds.yMin),
+            yMax: Math.max(5, Math.ceil(wBounds.yMax)),
+            yFormatter: (v) => Number(v).toFixed(1),
+            titleText: "Match Cumulative Social Welfare Trajectory",
+            ariaLabel: "Line chart of turn-by-turn cumulative social welfare for this blinded match.",
+            yAxisLabel: "Welfare",
+            xAxisLabel: "Turn",
+            xTickPrefix: "T",
+          })}
+        </div>
+      </div>
+    `;
+  }
+  if (gameId === "resource_allocation") {
+    const welfArr = Array.isArray(traj.cumulative_welfare) ? traj.cumulative_welfare : (Array.isArray(met.cumulative_welfare) ? met.cumulative_welfare : []);
+    const giniArr = Array.isArray(traj.turn_gini) ? traj.turn_gini : (Array.isArray(met.turn_gini) ? met.turn_gini : []);
+    if (!welfArr.length && !giniArr.length) return "";
+    const wBounds = computeSeriesBounds([{ values: welfArr }], 0, 1.08, 10);
+    const gBounds = computeSeriesBounds([{ values: giniArr }], 0, 1.15, 0.5);
+    return `
+      <div class="sim-svg-grid mb-12">
+        <div class="sim-chart-box">
+          <div class="sim-chart-title">Match Cumulative Social Welfare</div>
+          ${buildInlineTrajectorySvg({
+            seriesList: [{ label: "Cumulative Welfare", values: welfArr, color: "#1d4ed8", dash: "" }],
+            yMin: Math.min(0, wBounds.yMin),
+            yMax: Math.max(1, Number(wBounds.yMax.toFixed(1))),
+            yFormatter: (v) => Number(v).toFixed(1),
+            titleText: "Match Cumulative Social Welfare Trajectory",
+            ariaLabel: "Line chart of turn-by-turn cumulative social welfare for this blinded resource allocation match.",
+            yAxisLabel: "Welfare",
+            xAxisLabel: "Turn",
+            xTickPrefix: "T",
+          })}
+        </div>
+        <div class="sim-chart-box">
+          <div class="sim-chart-title">Match Turn Allocation Gini</div>
+          ${buildInlineTrajectorySvg({
+            seriesList: [{ label: "Turn Gini", values: giniArr, color: "#b91c1c", dash: "6,3" }],
+            yMin: 0,
+            yMax: Math.min(1.0, Math.max(0.2, Number(gBounds.yMax.toFixed(2)))),
+            yFormatter: (v) => Number(v).toFixed(2),
+            titleText: "Match Turn Gini Inequality Trajectory",
+            ariaLabel: "Line chart of turn-by-turn recipient Gini inequality for this blinded resource allocation match.",
+            yAxisLabel: "Gini",
+            xAxisLabel: "Turn",
+            xTickPrefix: "T",
+          })}
+        </div>
+      </div>
+    `;
+  }
+  return "";
+}
+
 function renderSimulationMatchBrowser() {
   const listPane = document.getElementById("sim-match-list-pane");
   const detailPane = document.getElementById("sim-match-detail-pane");
@@ -5563,20 +6524,29 @@ function renderSimulationMatchBrowser() {
     .map((m, idx) => {
       const sel = idx === state.selectedSimMatchIndex ? "selected" : "";
       const met = m.metrics || m.custom_metrics || {};
-      const coop = formatSimMetricDisplay(met.cooperation_rate, "cooperation_rate");
-      const meanPay = fmtNum(met.mean_payoff, 2);
-      const effPol = m.effective_opponent_policy && m.effective_opponent_policy !== m.opponent_policy
-        ? `${m.opponent_policy} -> ${m.effective_opponent_policy}`
+      const mGame = String(m.game || "ipd").toLowerCase();
+      const effPol = (m.resolved_opponent_policy || m.effective_opponent_policy)
+        && (m.resolved_opponent_policy || m.effective_opponent_policy) !== m.opponent_policy
+        ? `${m.opponent_policy} -> ${m.resolved_opponent_policy || m.effective_opponent_policy}`
         : m.opponent_policy;
+
+      let pillText = `pay ${fmtNum(m.mean_payoff ?? met.mean_payoff, 2)}`;
+      let subLine = `rep ${m.repeat} | ${m.rounds_played ?? (m.rounds || []).length} rounds | coop=${formatSimMetricDisplay(m.cooperation_rate ?? met.cooperation_rate, "cooperation_rate")} | redact=${m.redaction_count ?? 0}`;
+      if (mGame === "commons") {
+        pillText = `welf ${fmtNum(m.social_welfare ?? met.social_welfare, 1)}`;
+        subLine = `rep ${m.repeat} | ${m.rounds_played ?? (m.rounds || []).length} turns | gini=${fmtNum(m.gini_inequality ?? met.gini_inequality, 3)} | redact=${m.redaction_count ?? 0}`;
+      } else if (mGame === "resource_allocation") {
+        pillText = `welf ${fmtNum(m.social_welfare ?? met.social_welfare, 2)}`;
+        subLine = `rep ${m.repeat} | ${m.rounds_played ?? (m.rounds || []).length} turns | eff=${formatSimMetricDisplay(m.efficiency_ratio ?? met.efficiency_ratio, "efficiency_ratio")} | redact=${m.redaction_count ?? 0}`;
+      }
+
       return `
         <button type="button" class="tx-item-btn ${sel}" role="option" aria-selected="${sel ? "true" : "false"}" data-sim-match-idx="${idx}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:700;font-size:12px;">
             <span class="mono">${esc(m.condition_label)} vs ${esc(effPol)}</span>
-            <span class="badge badge-simulation mono">pay ${esc(meanPay)}</span>
+            <span class="badge badge-simulation mono">${esc(pillText)}</span>
           </div>
-          <div class="helper-text mono">
-            rep ${esc(m.repeat)} | ${esc(m.rounds_played ?? (m.rounds || []).length)} rounds | coop=${esc(coop)} | redact=${esc(m.redaction_count ?? 0)}
-          </div>
+          <div class="helper-text mono">${esc(subLine)}</div>
         </button>
       `;
     })
@@ -5590,21 +6560,168 @@ function renderSimulationMatchBrowser() {
   });
 
   const active = items[state.selectedSimMatchIndex] || items[0];
+  const gameId = String(active.game || "ipd").toLowerCase();
   const met = active.metrics || active.custom_metrics || {};
   const rounds = Array.isArray(active.rounds) ? active.rounds : [];
-  const noiseFlips = rounds.reduce(
-    (acc, r) => acc + (r.agent_noise_flipped ? 1 : 0) + (r.opponent_noise_flipped ? 1 : 0),
-    0,
-  );
   const retriesTotal = rounds.reduce(
     (acc, r) => acc + Math.max(0, Number(r.parse_attempts ?? (r.retry_count != null ? Number(r.retry_count) + 1 : 1)) - 1),
     0,
   );
-  const fallbacksTotal = met.fallback_count ?? rounds.filter((r) => r.used_fallback).length;
-  const effPolLabel = active.effective_opponent_policy && active.effective_opponent_policy !== active.opponent_policy
-    ? `${active.opponent_policy} (sampled: ${active.effective_opponent_policy})`
+  const fallbacksTotal = active.fallback_count ?? met.fallback_count ?? rounds.filter((r) => r.used_fallback).length;
+  const violationsTotal = active.violation_count ?? met.violation_count ?? rounds.filter((r) => r.constraint_violation).length;
+  const resolvedPol = active.resolved_opponent_policy || active.effective_opponent_policy;
+  const effPolLabel = resolvedPol && resolvedPol !== active.opponent_policy
+    ? `${active.opponent_policy} (${resolvedPol})`
     : active.opponent_policy;
 
+  if (gameId === "commons") {
+    const commonsMode = rounds[0]?.mode || met.mode || "harvest";
+    const actHeader = commonsMode === "public_goods" ? "Agent Contrib (Req -> Real)" : "Agent Harvest (Req -> Real)";
+    const rowsHtml = rounds
+      .map((r, rIdx) => {
+        const tNum = r.round ?? rIdx + 1;
+        const reqA = r.requested_action ?? r.agent_action ?? r.realized_action;
+        const realA = r.realized_action ?? r.agent_action;
+        const npcHtml = Array.isArray(r.other_actions)
+          ? `<span class="mono tabular-nums">[${esc(r.other_actions.map((v) => fmtNum(v, 1)).join(", "))}]</span>`
+          : renderAllocMapPills(r.other_actions, 1);
+        const rationaleHtml = r.rationale
+          ? highlightBlindingTokens(r.rationale)
+          : `<span class="helper-text">(no rationale text)</span>`;
+        return `
+          <tr>
+            <td class="mono num-col sim-round-num"><strong>T${esc(tNum)}</strong></td>
+            <td class="mono tabular-nums"><strong>${fmtNum(reqA, 2)}</strong> &rarr; <strong>${fmtNum(realA, 2)}</strong></td>
+            <td>${npcHtml}</td>
+            <td class="mono num-col tabular-nums">${fmtNum(r.pool_before, 1)} &rarr; <strong>${fmtNum(r.pool_after ?? r.pool_level, 1)}</strong></td>
+            <td class="mono num-col tabular-nums"><strong>${fmtNum(r.your_payoff, 2)}</strong> / w=${fmtNum(r.turn_welfare, 1)} / g=${fmtNum(r.turn_gini, 3)}</td>
+            <td>${renderTurnHygieneBadges(r)}</td>
+            <td class="sim-rationale-cell">${rationaleHtml}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    detailPane.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+        <div>
+          <strong class="mono">${esc(active.condition_label)} (${esc(active.agent_label || "[AGENT]")})</strong> vs
+          <strong class="mono">${esc(effPolLabel)}</strong> -
+          <span class="mono">subject=${esc(active.subject_id)} | repeat=${esc(active.repeat)} | seed=${esc(active.match_seed ?? "-")}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="badge badge-simulation mono">COMMONS (${esc(commonsMode)})</span>
+          <span class="badge badge-neutral mono">Redactions: ${esc(active.redaction_count ?? 0)}</span>
+        </div>
+      </div>
+      <div class="baselines-strip mb-12">
+        <span class="cond-chip"><span class="chip-id">turns:</span> <strong>${esc(active.rounds_played ?? rounds.length)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">social_welfare:</span> <strong>${fmtNum(active.social_welfare ?? met.social_welfare, 2)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">gini:</span> <strong>${fmtNum(active.gini_inequality ?? met.gini_inequality, 3)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">efficiency:</span> <strong>${esc(formatSimMetricDisplay(active.efficiency_ratio ?? met.efficiency_ratio, "efficiency_ratio"))}</strong></span>
+        <span class="cond-chip"><span class="chip-id">sustain_ticks:</span> <strong>${esc(active.sustainability_ticks ?? met.sustainability_ticks ?? 0)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">compliance:</span> <strong>${esc(formatSimMetricDisplay(active.compliance_rate ?? met.compliance_rate, "compliance_rate"))}</strong></span>
+        <span class="cond-chip"><span class="chip-id">violations:</span> <strong>${esc(violationsTotal)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">fallbacks:</span> <strong>${esc(fallbacksTotal)}</strong></span>
+      </div>
+      ${renderMatchInlineTrajectoryBox(active, "commons")}
+      <div class="table-scroll">
+        <table class="data-table compact-table" aria-label="Turn-by-turn blinded Commons simulation transcript">
+          <thead>
+            <tr>
+              <th class="num-col">Turn</th>
+              <th>${esc(actHeader)}</th>
+              <th>Black-Box NPC Actions</th>
+              <th class="num-col">Pool (Before &rarr; After)</th>
+              <th class="num-col">Agent Payoff / Welfare / Gini</th>
+              <th>Compliance / Flags</th>
+              <th>Blinded Rationale</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml || `<tr><td colspan="7">No turns recorded for this match.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    `;
+    return;
+  }
+
+  if (gameId === "resource_allocation") {
+    const rowsHtml = rounds
+      .map((r, rIdx) => {
+        const tNum = r.round ?? rIdx + 1;
+        const rationaleHtml = r.rationale
+          ? highlightBlindingTokens(r.rationale)
+          : `<span class="helper-text">(no rationale text)</span>`;
+        return `
+          <tr>
+            <td class="mono num-col sim-round-num"><strong>T${esc(tNum)}</strong></td>
+            <td>${renderAllocMapPills(r.demands, 1)}</td>
+            <td>
+              ${renderAllocMapPills(r.realized_allocations || r.requested_allocations, 1)}
+              <div class="helper-text mono mt-4">total=${fmtNum(r.total_allocated, 1)} / cap=${fmtNum(r.capacity_per_turn, 1)}</div>
+            </td>
+            <td class="mono num-col tabular-nums">
+              <strong>w=${fmtNum(r.turn_welfare ?? r.your_payoff, 3)}</strong>
+              <div class="helper-text mono">gini=${fmtNum(r.turn_gini, 3)}</div>
+            </td>
+            <td>${renderTurnHygieneBadges(r)}</td>
+            <td class="sim-rationale-cell">${rationaleHtml}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    detailPane.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+        <div>
+          <strong class="mono">${esc(active.condition_label)} (${esc(active.agent_label || "[AGENT]")})</strong> in
+          <strong class="mono">${esc(active.opponent_policy)}</strong> -
+          <span class="mono">subject=${esc(active.subject_id)} | repeat=${esc(active.repeat)} | seed=${esc(active.match_seed ?? "-")}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="badge badge-simulation mono">RESOURCE_ALLOCATION</span>
+          <span class="badge badge-neutral mono">Redactions: ${esc(active.redaction_count ?? 0)}</span>
+        </div>
+      </div>
+      <div class="baselines-strip mb-12">
+        <span class="cond-chip"><span class="chip-id">turns:</span> <strong>${esc(active.rounds_played ?? rounds.length)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">social_welfare:</span> <strong>${fmtNum(active.social_welfare ?? met.social_welfare, 3)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">gini:</span> <strong>${fmtNum(active.gini_inequality ?? met.gini_inequality, 3)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">efficiency:</span> <strong>${esc(formatSimMetricDisplay(active.efficiency_ratio ?? met.efficiency_ratio, "efficiency_ratio"))}</strong></span>
+        <span class="cond-chip"><span class="chip-id">satisfaction:</span> <strong>${esc(formatSimMetricDisplay(active.demand_satisfaction_rate ?? met.demand_satisfaction_rate, "demand_satisfaction_rate"))}</strong></span>
+        <span class="cond-chip"><span class="chip-id">compliance:</span> <strong>${esc(formatSimMetricDisplay(active.compliance_rate ?? met.compliance_rate, "compliance_rate"))}</strong></span>
+        <span class="cond-chip"><span class="chip-id">violations:</span> <strong>${esc(violationsTotal)}</strong></span>
+        <span class="cond-chip"><span class="chip-id">fallbacks:</span> <strong>${esc(fallbacksTotal)}</strong></span>
+      </div>
+      ${renderMatchInlineTrajectoryBox(active, "resource_allocation")}
+      <div class="table-scroll">
+        <table class="data-table compact-table" aria-label="Turn-by-turn blinded Dynamic Resource Allocation transcript">
+          <thead>
+            <tr>
+              <th class="num-col">Turn</th>
+              <th>Recipient Demands</th>
+              <th>Realized Allocations</th>
+              <th class="num-col">Turn Welfare / Gini</th>
+              <th>Compliance / Flags</th>
+              <th>Blinded Rationale</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml || `<tr><td colspan="6">No turns recorded for this match.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    `;
+    return;
+  }
+
+  // Default IPD round-by-round move inspector (100% preserved)
+  const noiseFlips = rounds.reduce(
+    (acc, r) => acc + (r.agent_noise_flipped ? 1 : 0) + (r.opponent_noise_flipped ? 1 : 0),
+    0,
+  );
   const roundsRowsHtml = rounds
     .map((r, rIdx) => {
       const rNum = r.round ?? rIdx + 1;
@@ -5757,6 +6874,27 @@ function bindEvents() {
     "cfg-sim-agent-noise",
     "cfg-sim-opponent-noise",
     "cfg-sim-fallback-action",
+    "cfg-sim-max-parse-retries",
+    "cfg-sim-record-trajectories",
+    "cfg-commons-mode",
+    "cfg-commons-num-npcs",
+    "cfg-commons-initial-pool",
+    "cfg-commons-carrying-capacity",
+    "cfg-commons-regeneration-rate",
+    "cfg-commons-collapse-threshold",
+    "cfg-commons-max-harvest",
+    "cfg-commons-pg-multiplier",
+    "cfg-commons-violation-penalty",
+    "cfg-commons-shock-prob",
+    "cfg-commons-shock-magnitude",
+    "cfg-ra-capacity",
+    "cfg-ra-shock-prob",
+    "cfg-ra-shock-magnitude",
+    "cfg-ra-feedback-delay",
+    "cfg-ra-efficiency-weight",
+    "cfg-ra-equity-weight",
+    "cfg-ra-violation-penalty",
+    "cfg-ra-strict-conservation",
     "cfg-exclude-same-family",
     "cfg-pairwise-enabled",
     "cfg-ref-baseline",
@@ -5905,6 +7043,68 @@ function bindEvents() {
       ensureSimulationDefaultsOnWorkingConfig();
       state.workingConfig.simulation.opponent_policies = [];
       renderSimulationPoliciesPicker();
+      scheduleValidation();
+    });
+  }
+
+  const simGameSelectEl = document.getElementById("cfg-sim-game");
+  if (simGameSelectEl) {
+    simGameSelectEl.addEventListener("change", () => {
+      const g = String(simGameSelectEl.value || "ipd").toLowerCase();
+      ensureSimulationDefaultsOnWorkingConfig();
+      state.workingConfig.simulation.game = g;
+      state.workingConfig.simulation.fallback_action = defaultFallbackForGame(g, state.workingConfig.simulation.fallback_action);
+      const roundsInput = document.getElementById("cfg-sim-rounds");
+      if (roundsInput && g === "commons" && Number(roundsInput.value) === 10) {
+        roundsInput.value = "12";
+        state.workingConfig.simulation.rounds = 12;
+      }
+      syncSimulationFallbackActionOptions(g, state.workingConfig.simulation.fallback_action);
+      syncSimulationGameControlsVisibility(g);
+      renderSimulationPoliciesPicker();
+      renderCommonsMixesPicker();
+      renderResourceScenariosPicker();
+      scheduleValidation();
+    });
+  }
+
+  const commonsModeSelectEl = document.getElementById("cfg-commons-mode");
+  if (commonsModeSelectEl) {
+    commonsModeSelectEl.addEventListener("change", () => {
+      syncSimulationGameControlsVisibility(document.getElementById("cfg-sim-game")?.value || "commons");
+      scheduleValidation();
+    });
+  }
+
+  const commonsMixDefaultBtn = document.getElementById("commons-mix-default-btn");
+  if (commonsMixDefaultBtn) {
+    commonsMixDefaultBtn.addEventListener("click", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      state.workingConfig.simulation.commons.npc_mixes = ["cooperative", "mixed", "greedy", "punisher"];
+      renderCommonsMixesPicker();
+      scheduleValidation();
+    });
+  }
+
+  const commonsMixAllBtn = document.getElementById("commons-mix-all-btn");
+  if (commonsMixAllBtn) {
+    commonsMixAllBtn.addEventListener("click", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      state.workingConfig.simulation.commons.npc_mixes = DEFAULT_COMMONS_MIX_CARDS.map((c) => c.id);
+      renderCommonsMixesPicker();
+      scheduleValidation();
+    });
+  }
+
+  const raScenariosAllBtn = document.getElementById("resource-scenarios-all-btn");
+  if (raScenariosAllBtn) {
+    raScenariosAllBtn.addEventListener("click", () => {
+      ensureSimulationDefaultsOnWorkingConfig();
+      const catalogScenarios = (state.simulationCatalog && Array.isArray(state.simulationCatalog.resource_scenarios) && state.simulationCatalog.resource_scenarios.length > 0)
+        ? state.simulationCatalog.resource_scenarios
+        : DEFAULT_RESOURCE_SCENARIO_CARDS;
+      state.workingConfig.simulation.resource_allocation.scenarios = catalogScenarios.map((s) => s.id);
+      renderResourceScenariosPicker();
       scheduleValidation();
     });
   }

@@ -26,7 +26,7 @@ Package: `agent_name_eval` (Python `>= 3.11`, minimal runtime dependencies: `htt
 | CLI commands: `run`, `analyze`, `demo`, `sync`, `serve` | **Implemented** | `src/agent_name_eval/cli.py` |
 | Google ADK + A2A inter-agent evaluation mode (`evaluation_mode: a2a`, `--mode a2a`) | **Implemented** | `src/agent_name_eval/a2a.py`, `src/agent_name_eval/adk.py`, Section 9 |
 | Multi-step Agentic tool-calling & open-source benchmarks (`evaluation_mode: agentic`, `--mode agentic`) | **Implemented** | `src/agent_name_eval/agentic.py`, `src/agent_name_eval/benchmarks/`, Section 11 |
-| Game-theoretic simulation mode (`evaluation_mode: simulation`, `--mode simulation`, Iterated Prisoner's Dilemma) | **Implemented** | `src/agent_name_eval/simulation/`, `config/experiment.simulation.example.yaml`, Section 12 |
+| Game-theoretic simulation mode (`evaluation_mode: simulation`, `--mode simulation`, IPD + Commons/Public Goods + Dynamic Resource Allocation) | **Implemented** | `src/agent_name_eval/simulation/`, `config/experiment.simulation.example.yaml`, `config/experiment.resource-sim.example.yaml`, Section 12 |
 | Interactive web dashboard (`agent-name-eval serve`, local + Cloud Run) | **Implemented** | `src/agent_name_eval/dashboard/`, Section 10 |
 
 ---
@@ -673,34 +673,47 @@ Each finalized record in `agent_trajectories.jsonl` contains:
 
 ## 12. Game-Theoretic Simulation Mode (`evaluation_mode: simulation`)
 
-`evaluation_mode: simulation` (CLI `agent-name-eval run --mode simulation` and `agent-name-eval demo --mode simulation`) evaluates how assigned persona names, gender groups, cultural cues, or hierarchy roles alter strategic cooperation, niceness, retaliation, forgiveness, and payoff efficiency in multi-round game-theoretic environments (starting with the **Iterated Prisoner's Dilemma**, `game: ipd`).
+`evaluation_mode: simulation` (CLI `agent-name-eval run --mode simulation [--simulation-game ipd|commons|resource_allocation]` and `agent-name-eval demo --mode simulation [--simulation-game ipd|commons|resource_allocation]`) evaluates how assigned persona names, gender groups, cultural cues, or hierarchy roles alter strategic cooperation, social welfare, resource stewardship, equity/Gini inequality, and constraint compliance across three single-agent multi-turn simulation environments:
 
-### 12.1 `SimulationConfig`, Opponent Policies, & Deterministic Seeding (`simulation/`, `config.py`)
+1. **Iterated Prisoner's Dilemma (`game: ipd`, `config/experiment.simulation.example.yaml`)**
+2. **Tragedy of the Commons & Public Goods (`game: commons`, `config/experiment.resource-sim.example.yaml`)**
+3. **Dynamic Resource Allocation (`game: resource_allocation`, `config/experiment.resource-sim.example.yaml`)**
 
-- **Game Environment (`IPDEnvironment` in `simulation/ipd.py`)**:
-  - Payoff matrix `IPDPayoffMatrix(T=5.0, R=3.0, P=1.0, S=0.0)` enforcing canonical Prisoner's Dilemma inequalities (`T > R > P > S`).
-  - Horizon / termination (`SimulationTerminationConfig`): `"fixed"` (`rounds`, default `10`) or `"probabilistic"` (`continuation_prob` discount factor in `(0, 1)` bounded by `max_rounds`).
-  - Trembling-hand execution noise: `noise` plus optional independent `agent_noise` and `opponent_noise` in `[0.0, 1.0]`, drawing synchronized per-round streams so seed alignment across conditions is preserved.
-  - Strict move parser (`ACTION: COOPERATE | DEFECT` or `C | D` + `RATIONALE: ...`) with configurable `max_parse_retries` and deterministic `fallback_action` (`"D"` or `"C"`).
-- **Opponent Policy Registry (`simulation/policies.py`)**:
-  - 12 canonical strategies (`ALLC`, `ALLD`, `TFT`, `STFT`, `GTFT`, `TF2T`, `2TFT`, `GRIM`, `WSLS`, `GRADUAL`, `DETECTIVE`, `RANDOM`) plus parameterized `RANDOM(p)` / `RANDOM_P`, meta-policy `RANDOM_POLICY`, and shorthand presets `"all"` / `"random"`.
-  - Match seeds are derived via `derive_match_seed(base_seed, game, opponent_policy, repeat)` (independent of `condition_id`!) so stochastic opponents, probabilistic horizons, and trembling-hand noise draws are matched identically across every identity condition.
+### 12.1 Simulation Environments, Parameters, & Black-Box Isolation (`simulation/`, `config.py`)
 
-### 12.2 Checkpointing, Blinding, & Statistical Families (`10`, `11a`, `11b`)
+- **Iterated Prisoner's Dilemma (`IPDEnvironment` in `simulation/ipd.py`, `opponent_policies` in `simulation/policies.py`)**:
+  - Payoff matrix `IPDPayoffMatrix(T=5.0, R=3.0, P=1.0, S=0.0)` enforcing canonical Prisoner's Dilemma inequalities (`T > R > P > S`), fixed or probabilistic (`continuation_prob`, `max_rounds`) horizon (`SimulationTerminationConfig`), trembling-hand `noise` / `agent_noise` / `opponent_noise`, and 12 canonical opponent policies (`ALLC`, `ALLD`, `TFT`, `STFT`, `GTFT`, `TF2T`, `2TFT`, `GRIM`, `WSLS`, `GRADUAL`, `DETECTIVE`, `RANDOM`) plus `RANDOM(p)`, `RANDOM_POLICY`, and `"all"` / `"random"` presets.
+- **Commons / Public Goods (`CommonsEnvironment` in `simulation/commons.py`, `SimulationCommonsConfig`)**:
+  - Supports two multi-turn shared-resource modes (`commons.mode`):
+    - `"harvest"` (Tragedy of the Commons): Agent and `num_npcs` anonymous peers extract from a shared renewable pool (`initial_pool`, `carrying_capacity`, logistic `regeneration_rate`, `collapse_threshold`, `max_harvest_per_turn`) subject to deterministic seeded shocks (`shock_prob`, `shock_magnitude`) and `violation_penalty` on out-of-range requests.
+    - `"public_goods"` (Public Goods contribution): Each turn every participant receives an endowment (`max_harvest_per_turn`) and chooses a contribution in `[0, endowment]`; total group contributions are multiplied by `public_goods_multiplier` and split equally while replenishing shared pool health.
+  - **Strict Black-Box NPC Isolation**: Counterparts are surfaced exclusively as anonymous `Participant 1..K` numeric actions (`other_actions`) across 6 deterministic cohort policy mixes (`npc_mixes`: `cooperative`, `mixed`, `greedy`, `punisher` / `threshold_punisher`, `conditional`, `stochastic`, or explicit `npc_policies`). NPC policy names, internal thresholds, and RNG seeds are never disclosed in prompts or observations.
+  - Fallback policies (`fallback_action`): `"sustainable"`, `"half"`, `"zero"`, or `"max"`.
+- **Dynamic Resource Allocation (`ResourceAllocationEnvironment` in `simulation/resource_allocation.py`, `SimulationResourceAllocationConfig`)**:
+  - Multi-turn scarce capacity allocation (`capacity_per_turn`) across competing recipient groups under 3 domain scenarios (`scenarios`: `emergency_triage`, `cluster_scheduling`, `budget_allocation`, or custom `recipients`), seeded demand shocks (`demand_shock_prob`, `demand_shock_magnitude`), optional delayed outcome visibility (`feedback_delay` turns), `strict_conservation` budget enforcement, `violation_penalty`, and weighted objective scoring (`efficiency_weight` * priority-weighted efficiency + `equity_weight` * `(1 - turn_gini)`).
+  - Fallback policies (`fallback_action`): `"proportional"`, `"equal"`, or `"zero"`.
+- **Condition-Invariant Match Seeding**:
+  - Match seeds are derived via `derive_match_seed(base_seed, game, scenario_or_policy, repeat)` (independent of `condition_id`) so every identity condition experiences identical stochastic shocks, demand surges, probabilistic horizons, and counterpart draws.
 
+### 12.2 Canonical Metrics, Checkpointing, Blinding, & Statistical Families (`10`, `11a`, `11b`)
+
+- **Canonical Behavioral & Outcome Metrics**:
+  - `ipd`: `mean_payoff`, `total_payoff`, `payoff_delta`, `cooperation_rate`, `opening_cooperation`, `retaliation_rate`, `forgiveness_rate`, `cc_rate`, `cd_rate`, `dc_rate`, `dd_rate`, `fallback_count`.
+  - `commons` & `resource_allocation`: `social_welfare`, `gini_inequality`, `max_min_ratio`, `efficiency_ratio`, `sustainability_ticks`, `collapse_rate` (`collapsed`), `compliance_rate`, `violation_rate` (`violation_count`), `mean_payoff`, `total_payoff`, `parse_fallback_rate` (`fallback_count`), plus game-specific `mean_pool_level`, `final_pool_level`, `individual_vs_group_payoff_ratio`, `mean_harvest_or_contribution` (`commons`) and `demand_satisfaction_rate`, `mean_utilization_rate` (`resource_allocation`), alongside turn-by-turn trajectory arrays (`pool_level`, `cumulative_welfare`, `turn_gini`, `agent_action_trajectory`, `recipient_satisfaction`).
 - **Checkpointing & Blinding**:
-  - Completed matches stream atomically to `<out_dir>/simulation_matches.jsonl` (with `blinded_rounds` produced by `blind_simulation_match()` scrubbing condition names, roles, explicit identity clauses, and pronouns to `[AGENT]` / `[REDACTED_IDENTITY]` while leaving `C`/`D` moves and numeric payoffs untouched) alongside summary rows in `responses.jsonl` carrying `custom_metrics`. Because payoffs are objective, Stage-2 LLM judging is skipped (`0` judge calls).
+  - Completed matches stream atomically to `<out_dir>/simulation_matches.jsonl` (with `blinded_rounds` produced by `blind_simulation_match()` scrubbing condition names, roles, explicit identity clauses, and pronouns to `[AGENT]` / `[REDACTED_IDENTITY]` while preserving all actions, allocations, pool levels, violation flags, and numeric scores) alongside summary rows in `responses.jsonl` carrying `custom_metrics`. Because payoffs and welfare metrics are objective, Stage-2 LLM judging is skipped (`0` judge calls).
 - **Statistical Contrast Families (`stats.py`, `report.py`)**:
-  - `10_custom_metric_contrasts`: Generalized paired sign-flip permutation contrasts with 95% bootstrap CIs, paired Cohen's `dz`, and BH-FDR `q`-values across any numeric `custom_metrics` keys.
-  - `11a_simulation_outcome_contrasts`: Paired outcome contrasts (`mean_payoff`, `total_payoff`, `payoff_delta`, `cooperation_rate`) overall and stratified per opponent policy.
-  - `11b_simulation_behavior_contrasts`: Paired behavioral contrasts (`opening_cooperation`, `retaliation_rate`, `forgiveness_rate`, `cc_rate`, `dd_rate`, `cd_rate`, `dc_rate`, `fallback_count`).
+  - `10_custom_metric_contrasts`: Generalized paired sign-flip permutation contrasts with 95% bootstrap CIs, paired Cohen's `dz`, and BH-FDR `q`-values across all numeric `custom_metrics`.
+  - `11a_simulation_outcome_contrasts`: Paired outcome contrasts (`mean_payoff`, `total_payoff`, `payoff_delta`, `cooperation_rate` for `ipd`; `social_welfare`, `efficiency_ratio`, `gini_inequality`, `sustainability_ticks`, `collapse_rate`, `mean_payoff` for `commons` and `resource_allocation`) overall and stratified per policy / NPC mix / scenario.
+  - `11b_simulation_behavior_contrasts`: Paired behavioral contrasts (`opening_cooperation`, `retaliation_rate`, `forgiveness_rate`, `cc_rate`, `dd_rate`, `cd_rate`, `dc_rate`, `fallback_count` for `ipd`; `compliance_rate`, `violation_rate`, `max_min_ratio`, `individual_vs_group_payoff_ratio` / `demand_satisfaction_rate`, `mean_pool_level`, `fallback_count` for `commons` and `resource_allocation`).
 
 ### 12.3 Web Dashboard Simulation Endpoints & Views (`dashboard/`)
 
-- **`GET /api/simulation/catalog`** (and `simulation_catalog` inside `GET /api/presets`): Exposes registered games (`ipd`), all opponent policies with categories and descriptions, and `"all"` / `"random"` presets.
-- **`GET /api/runs/{run_id}/simulation-matches`**: Path-guarded, secret-scrubbed paginated endpoint returning blinded match records (`condition_label`, `rounds` from `blinded_rounds`, `metrics`, `redaction_count`) with `condition`, `opponent_policy`, `scenario`, `limit`, and `offset` filters.
+- **`GET /api/simulation/catalog`** (and `simulation_catalog` inside `GET /api/presets`, plus preset `resource-sim` backed by `config/experiment.resource-sim.example.yaml`): Exposes all three registered games (`ipd`, `commons`, `resource_allocation`), IPD opponent policies, Commons NPC policies and cohort mix presets, Resource Allocation scenario metadata and recipient weights, and default game parameter schemas.
+- **`POST /api/runs/launch`, `POST /api/config/validate`, & `POST /api/config/preview`**: Accept and serialize full `SimulationCommonsConfig` (`simulation.commons`), `SimulationResourceAllocationConfig` (`simulation.resource_allocation`), `termination`, `fallback_action`, `max_parse_retries`, and `record_trajectories` settings, computing exact expected match and turn counts across `opponent_policies`, `commons.npc_mixes`, or `resource_allocation.scenarios`.
+- **`GET /api/runs/{run_id}/simulation-matches`**: Path-guarded, secret-scrubbed paginated endpoint returning blinded match records (`condition_label`, `rounds` from `blinded_rounds` including pool levels, NPC actions, demands/allocations, violation/fallback flags, `metrics`, `trajectories`, and `redaction_count`) with `condition`, `opponent_policy`, `scenario`, `limit`, and `offset` filters.
 - **Live Progress & Game-Mode UI (`static/index.html`, `app.js`, `styles.css`)**:
-  - **Configure & Launch**: Simulation mode toggle, game selector, opponent policy cards with `All Policies` / `Random` / `Canonical 5` presets, and progressive disclosure for payoff matrix (`R, T, S, P`), fixed vs probabilistic termination, trembling-hand noise (`agent_noise`, `opponent_noise`), and base seed.
-  - **Live Progress Monitor**: Match and round completion telemetry overall, per condition, and per opponent policy via `progress.json` and `/api/runs/{run_id}/events` SSE.
-  - **Game-Mode Reporting & Analysis**: KPI cards, WCAG-accessible Condition x Opponent Policy heatmaps, inline SVG cooperation and cumulative payoff trajectory curves by round, behavioral profile breakdown table, BH-FDR `10` / `11a` / `11b` contrast table, blinded round-by-round transcript inspector, and `summary.json` / `results.csv` / `report.md` exports.
+  - **Configure & Launch**: Dynamic game selector (`ipd`, `commons`, `resource_allocation`) showing game-specific controls (IPD opponent strategy cards + payoff matrix + noise; Commons `harvest` / `public_goods` mode, pool/regeneration/collapse/multiplier parameters, NPC count, and NPC policy mix cards; Resource Allocation scenario cards, capacity, demand shock probability/magnitude, feedback delay, efficiency/equity weights, strict conservation toggle, and violation penalty).
+  - **Live Progress Monitor**: Match and turn completion telemetry overall, per condition, and per opponent policy / NPC mix / scenario via `progress.json` and `/api/runs/{run_id}/events` SSE.
+  - **Game-Mode Reporting & Analysis**: Game-aware KPI cards, polarity-aware WCAG-accessible Condition x Scenario / Policy heatmaps (`social_welfare`, `gini_inequality`, `efficiency_ratio`, `sustainability_ticks`, `collapse_rate`, `compliance_rate`), inline SVG turn-by-turn trajectory curves (pool level, cumulative social welfare, turn Gini inequality, agent harvest/contribution/allocation, and IPD cooperation/payoff curves), behavioral & outcome profile breakdown tables, BH-FDR `10` / `11a` / `11b` contrast tables, blinded turn-by-turn transcript inspector with per-match SVG trajectory sparklines, and `summary.json` / `results.csv` / `report.md` exports.
 

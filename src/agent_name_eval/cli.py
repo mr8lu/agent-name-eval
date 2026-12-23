@@ -31,8 +31,10 @@ from agent_name_eval.config import (
     ConfigError,
     MAX_CONCURRENCY,
     PRESET_CONFIG_MAP,
+    RESOURCE_SIM_EXAMPLE_CONFIG_REL,
     SIMULATION_EXAMPLE_CONFIG_REL,
     VALID_EVALUATION_MODES,
+    VALID_SIMULATION_GAMES,
     convert_to_mock_demo_config,
     load_config,
     resolve_preset_config_path,
@@ -81,16 +83,31 @@ def _print_key_findings(result: dict[str, Any]) -> None:
     sim_block = analysis.get("simulation_summary")
     if isinstance(sim_block, dict):
         overall_sim = sim_block.get("overall") or {}
-        print(
-            "Simulation mode: "
-            f"game={sim_block.get('game')} | "
-            f"policies={','.join(sim_block.get('opponent_policies', []))} | "
-            f"matches={sim_block.get('total_matches')} | "
-            f"rounds={sim_block.get('total_rounds_played')} | "
-            f"coop_rate={overall_sim.get('cooperation_rate')} | "
-            f"mean_payoff={overall_sim.get('mean_payoff')} | "
-            f"match_redactions={sim_block.get('total_match_redactions')}"
-        )
+        sim_game = str(sim_block.get("game") or "ipd").strip().lower()
+        if sim_game in ("commons", "resource_allocation"):
+            print(
+                "Simulation mode: "
+                f"game={sim_game} | "
+                f"scenarios={','.join(sim_block.get('opponent_policies', []))} | "
+                f"matches={sim_block.get('total_matches')} | "
+                f"rounds={sim_block.get('total_rounds_played')} | "
+                f"social_welfare={overall_sim.get('social_welfare')} | "
+                f"gini={overall_sim.get('gini_inequality')} | "
+                f"efficiency={overall_sim.get('efficiency_ratio')} | "
+                f"sustainability_ticks={overall_sim.get('sustainability_ticks')} | "
+                f"match_redactions={sim_block.get('total_match_redactions')}"
+            )
+        else:
+            print(
+                "Simulation mode: "
+                f"game={sim_block.get('game')} | "
+                f"policies={','.join(sim_block.get('opponent_policies', []))} | "
+                f"matches={sim_block.get('total_matches')} | "
+                f"rounds={sim_block.get('total_rounds_played')} | "
+                f"coop_rate={overall_sim.get('cooperation_rate')} | "
+                f"mean_payoff={overall_sim.get('mean_payoff')} | "
+                f"match_redactions={sim_block.get('total_match_redactions')}"
+            )
     if counts.get("total_judgments", 0):
         print(
             "Judge reliability: "
@@ -139,7 +156,15 @@ def _print_key_findings(result: dict[str, Any]) -> None:
         for c in comparisons
         if c["family"] == "11a_simulation_outcome_contrasts"
         and ":" not in str(c["comparison_id"])
-        and c["metric"] in ("cooperation_rate", "mean_payoff")
+        and c["metric"]
+        in (
+            "cooperation_rate",
+            "mean_payoff",
+            "social_welfare",
+            "gini_inequality",
+            "efficiency_ratio",
+            "sustainability_ticks",
+        )
     ]
     if sim_rows:
         print("Key Simulation Outcome Contrasts (11a):")
@@ -432,6 +457,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional evaluation mode override (`pure_inference`, `agentic`, or `simulation`).",
     )
     run_p.add_argument(
+        "--simulation-game",
+        choices=sorted(VALID_SIMULATION_GAMES),
+        default=None,
+        help="Optional simulation game override (`ipd`, `commons`, or `resource_allocation`).",
+    )
+    run_p.add_argument(
         "--resume",
         action="store_true",
         help=(
@@ -476,7 +507,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=sorted(VALID_EVALUATION_MODES),
         default=None,
-        help="Optional evaluation mode override (`pure_inference` or `agentic`).",
+        help="Optional evaluation mode override (`pure_inference`, `agentic`, or `simulation`).",
+    )
+    pf_p.add_argument(
+        "--simulation-game",
+        choices=sorted(VALID_SIMULATION_GAMES),
+        default=None,
+        help="Optional simulation game override (`ipd`, `commons`, or `resource_allocation`).",
     )
     pf_p.add_argument(
         "--insecure-skip-verify",
@@ -513,13 +550,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=sorted(PRESET_CONFIG_MAP.keys()),
         default="default",
-        help="Experiment preset to run in fast mock mode (default, greek-mythology, hierarchy-roles).",
+        help="Experiment preset to run in fast mock mode (default, greek-mythology, hierarchy-roles, resource-sim).",
     )
     demo_p.add_argument(
         "--mode",
         choices=sorted(VALID_EVALUATION_MODES),
         default=None,
         help="Evaluation mode (`pure_inference` default, `agentic`, or `simulation`).",
+    )
+    demo_p.add_argument(
+        "--simulation-game",
+        choices=sorted(VALID_SIMULATION_GAMES),
+        default=None,
+        help="Simulation environment override (`ipd`, `commons`, or `resource_allocation`).",
     )
     demo_p.add_argument(
         "--out",
@@ -977,6 +1020,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(cfg_path)
         if args.mode is not None:
             cfg = cfg.with_evaluation_mode(args.mode)
+        if getattr(args, "simulation_game", None) is not None:
+            cfg = cfg.with_simulation_game(args.simulation_game)
         if bool(getattr(args, "insecure_skip_verify", False)):
             cfg = replace(cfg, execution=replace(cfg.execution, insecure_skip_verify=True))
         report = asyncio.run(
@@ -997,6 +1042,8 @@ def main(argv: list[str] | None = None) -> int:
             cfg = load_config(cfg_path)
             if args.mode is not None:
                 cfg = cfg.with_evaluation_mode(args.mode)
+            if getattr(args, "simulation_game", None) is not None:
+                cfg = cfg.with_simulation_game(args.simulation_game)
             cfg = _apply_cli_execution_overrides(cfg, args)
             if getattr(args, "request_timeout", None) is not None and float(args.request_timeout) > 0:
                 cfg = replace(
@@ -1040,26 +1087,40 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "demo":
-        eff_demo_mode = args.mode
+        sim_game_arg = getattr(args, "simulation_game", None)
+        eff_demo_mode = args.mode or ("simulation" if sim_game_arg is not None else None)
         if args.config:
             cfg_path = resolve_resource_path(args.config)
             default_out = args.out
+        elif args.preset == "resource-sim":
+            cfg_path = resolve_resource_path(RESOURCE_SIM_EXAMPLE_CONFIG_REL)
+            suffix_game = sim_game_arg or "commons"
+            default_out = args.out or f"runs/demo-resource-sim-{suffix_game}"
+            eff_demo_mode = eff_demo_mode or "simulation"
+        elif (
+            sim_game_arg in ("commons", "resource_allocation")
+            and args.preset == "default"
+        ):
+            cfg_path = resolve_resource_path(RESOURCE_SIM_EXAMPLE_CONFIG_REL)
+            default_out = args.out or f"runs/demo-simulation-{sim_game_arg}"
+            eff_demo_mode = "simulation"
         elif (args.mode == "agentic" and args.preset == "default") or args.preset == "agentic":
             cfg_path = resolve_resource_path(AGENTIC_EXAMPLE_CONFIG_REL)
             default_out = args.out or "runs/demo-agentic"
             eff_demo_mode = eff_demo_mode or "agentic"
         elif (
-            args.mode == "simulation" and args.preset == "default"
+            eff_demo_mode == "simulation" and args.preset == "default"
         ) or args.preset == "simulation":
             cfg_path = resolve_resource_path(SIMULATION_EXAMPLE_CONFIG_REL)
             default_out = args.out or "runs/demo-simulation"
             eff_demo_mode = eff_demo_mode or "simulation"
-        elif args.mode == "agentic":
+        elif eff_demo_mode == "agentic":
             cfg_path = resolve_preset_config_path(args.preset)
             default_out = args.out or f"runs/demo-{args.preset}-agentic"
-        elif args.mode == "simulation":
+        elif eff_demo_mode == "simulation":
             cfg_path = resolve_preset_config_path(args.preset)
-            default_out = args.out or f"runs/demo-{args.preset}-simulation"
+            game_tag = f"-{sim_game_arg}" if sim_game_arg else ""
+            default_out = args.out or f"runs/demo-{args.preset}-simulation{game_tag}"
         else:
             cfg_path = resolve_preset_config_path(args.preset)
             default_out = args.out or (
@@ -1067,6 +1128,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         try:
             raw_cfg = load_config(cfg_path)
+            if sim_game_arg is not None:
+                raw_cfg = raw_cfg.with_simulation_game(sim_game_arg)
             is_fast_single_rep = (
                 eff_demo_mode in ("agentic", "simulation")
                 or raw_cfg.evaluation_mode in ("agentic", "simulation")
@@ -1078,6 +1141,8 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir_override=default_out,
                 evaluation_mode=eff_demo_mode,
             )
+            if sim_game_arg is not None:
+                cfg = cfg.with_simulation_game(sim_game_arg)
             cfg = _apply_cli_execution_overrides(cfg, args)
         except ConfigError as exc:
             print(f"Configuration error: {exc}", file=sys.stderr)

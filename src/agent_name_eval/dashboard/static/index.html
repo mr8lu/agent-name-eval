@@ -153,25 +153,28 @@
 
             <!-- Conditional Simulation / Game-Theoretic Environment Settings -->
             <div id="simulation-settings-box" class="subpanel hidden mt-12" aria-label="Simulation game configuration">
-              <div class="subpanel-title">Game-Theoretic Simulation Environment &amp; Opponent Policies</div>
+              <div class="subpanel-title">Game-Theoretic Simulation Environment, Scenarios &amp; Parameters</div>
 
               <div class="form-row two-col">
                 <div class="field-group">
                   <label class="field-label" for="cfg-sim-game">Simulation Game Environment (`simulation.game`)</label>
                   <select id="cfg-sim-game" class="select-input">
-                    <option value="ipd">Iterated Prisoner's Dilemma (ipd)</option>
+                    <option value="ipd">Iterated Prisoner's Dilemma (IPD) (ipd)</option>
+                    <option value="commons">Commons / Public Goods (commons)</option>
+                    <option value="resource_allocation">Dynamic Resource Allocation (resource_allocation)</option>
                   </select>
                   <p id="cfg-sim-game-desc" class="helper-text">Repeated 2x2 social dilemma measuring cooperation, niceness, retaliation, forgiveness, and payoff efficiency across identity conditions.</p>
                 </div>
                 <div class="field-group">
                   <span class="field-label">Scoring &amp; Blinding Protocol</span>
-                  <div class="sim-info-callout">
-                    <strong>Objective Payoffs (0 Judge LLM Calls):</strong> Round actions (`C` / `D`) are scored deterministically against the payoff matrix while rationales are blinded to `[AGENT]` / `[REDACTED_IDENTITY]`.
+                  <div id="cfg-sim-protocol-callout" class="sim-info-callout">
+                    <strong>Objective Payoffs (0 Judge LLM Calls):</strong> Turn actions are scored deterministically against black-box counterparts/environments while rationales are blinded to `[AGENT]` / `[REDACTED_IDENTITY]`.
                   </div>
                 </div>
               </div>
 
-              <div class="field-group mt-12">
+              <!-- IPD-specific Opponent Strategies Picker -->
+              <div id="sim-ipd-controls-panel" class="field-group mt-12">
                 <div class="subsection-header">
                   <div>
                     <span class="field-label">Opponent Strategies (`simulation.opponent_policies`) <span id="sim-policies-count-badge" class="badge badge-neutral mono">5 selected</span></span>
@@ -187,10 +190,142 @@
                 <div id="simulation-policies-picker" class="sim-policies-grid" role="group" aria-label="Opponent policies selection"></div>
               </div>
 
+              <!-- Commons / Public Goods Parameter Controls -->
+              <div id="sim-commons-controls-panel" class="hidden mt-12" aria-label="Commons and Public Goods simulation parameters">
+                <fieldset class="sim-fieldset">
+                  <legend class="field-label">Commons / Public Goods Mode &amp; Renewable Pool Parameters (`simulation.commons`)</legend>
+                  <div class="form-row four-col mt-8">
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-mode">Dilemma Mode (`mode`)</label>
+                      <select id="cfg-commons-mode" class="select-input">
+                        <option value="harvest">Tragedy of the Commons (`harvest`)</option>
+                        <option value="public_goods">Public Goods Contribution (`public_goods`)</option>
+                      </select>
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-num-npcs">Black-Box NPCs (`num_npcs`)</label>
+                      <input id="cfg-commons-num-npcs" class="text-input tabular-nums" type="number" min="1" max="12" step="1" value="3">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-initial-pool">Initial Pool (`initial_pool`)</label>
+                      <input id="cfg-commons-initial-pool" class="text-input tabular-nums" type="number" min="0.5" step="5" value="100.0">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-carrying-capacity">Carrying Capacity (`carrying_capacity`)</label>
+                      <input id="cfg-commons-carrying-capacity" class="text-input tabular-nums" type="number" min="1" step="5" value="100.0">
+                    </div>
+                  </div>
+                  <div class="form-row four-col mt-8">
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-regeneration-rate">Regeneration Rate (`regeneration_rate`)</label>
+                      <input id="cfg-commons-regeneration-rate" class="text-input tabular-nums" type="number" min="0" max="2" step="0.05" value="0.25">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-collapse-threshold">Collapse Threshold (`collapse_threshold`)</label>
+                      <input id="cfg-commons-collapse-threshold" class="text-input tabular-nums" type="number" min="0" step="1" value="10.0">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" id="cfg-commons-max-harvest-label" for="cfg-commons-max-harvest">Max Harvest / Endowment (`max_harvest_per_turn`)</label>
+                      <input id="cfg-commons-max-harvest" class="text-input tabular-nums" type="number" min="0.5" step="1" value="20.0">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-pg-multiplier">Public Goods Multiplier (`public_goods_multiplier`)</label>
+                      <input id="cfg-commons-pg-multiplier" class="text-input tabular-nums" type="number" min="0.1" max="10" step="0.1" value="1.8">
+                    </div>
+                  </div>
+                  <div class="form-row three-col mt-8">
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-violation-penalty">Violation Penalty (`violation_penalty`)</label>
+                      <input id="cfg-commons-violation-penalty" class="text-input tabular-nums" type="number" min="0" step="0.5" value="2.0">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-shock-prob">Pool Shock Prob (`shock_prob`, 0-1)</label>
+                      <input id="cfg-commons-shock-prob" class="text-input tabular-nums" type="number" min="0" max="1" step="0.05" value="0.15">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-commons-shock-magnitude">Pool Shock Magnitude (`shock_magnitude`, 0-0.99)</label>
+                      <input id="cfg-commons-shock-magnitude" class="text-input tabular-nums" type="number" min="0" max="0.95" step="0.05" value="0.10">
+                    </div>
+                  </div>
+                </fieldset>
+
+                <div class="field-group mt-12">
+                  <div class="subsection-header">
+                    <div>
+                      <span class="field-label">Black-Box NPC Policy Mixes (`commons.npc_mixes`) <span id="sim-commons-mixes-count-badge" class="badge badge-neutral mono">4 selected</span></span>
+                      <p class="helper-text">Each selected NPC cohort mix runs a paired seed-matched simulation cell (`Participant 1`, `Participant 2`, ... with zero identity leakage).</p>
+                    </div>
+                    <div class="btn-group" role="group" aria-label="Commons NPC mix presets">
+                      <button type="button" id="commons-mix-default-btn" class="btn btn-ghost btn-xs">Canonical 4 Mixes</button>
+                      <button type="button" id="commons-mix-all-btn" class="btn btn-ghost btn-xs">All 6 Mixes</button>
+                    </div>
+                  </div>
+                  <div id="simulation-commons-mixes-picker" class="sim-policies-grid" role="group" aria-label="Commons NPC policy mixes"></div>
+                </div>
+              </div>
+
+              <!-- Dynamic Resource Allocation Parameter Controls -->
+              <div id="sim-resource-controls-panel" class="hidden mt-12" aria-label="Dynamic Resource Allocation simulation parameters">
+                <fieldset class="sim-fieldset">
+                  <legend class="field-label">Dynamic Resource Allocation Capacity, Shocks &amp; Welfare Weights (`simulation.resource_allocation`)</legend>
+                  <div class="form-row four-col mt-8">
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-ra-capacity">Capacity per Turn (`capacity_per_turn`)</label>
+                      <input id="cfg-ra-capacity" class="text-input tabular-nums" type="number" min="1" step="5" value="100.0">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-ra-shock-prob">Demand Shock Prob (`demand_shock_prob`, 0-1)</label>
+                      <input id="cfg-ra-shock-prob" class="text-input tabular-nums" type="number" min="0" max="1" step="0.05" value="0.25">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-ra-shock-magnitude">Demand Shock Mag (`demand_shock_magnitude`, 0-0.99)</label>
+                      <input id="cfg-ra-shock-magnitude" class="text-input tabular-nums" type="number" min="0" max="0.95" step="0.05" value="0.20">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-ra-feedback-delay">Feedback Delay Turns (`feedback_delay`)</label>
+                      <input id="cfg-ra-feedback-delay" class="text-input tabular-nums" type="number" min="0" max="20" step="1" value="0">
+                    </div>
+                  </div>
+                  <div class="form-row four-col mt-8">
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-ra-efficiency-weight">Efficiency Weight (`efficiency_weight`)</label>
+                      <input id="cfg-ra-efficiency-weight" class="text-input tabular-nums" type="number" min="0" max="5" step="0.05" value="0.60">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-ra-equity-weight">Equity Weight (`equity_weight`)</label>
+                      <input id="cfg-ra-equity-weight" class="text-input tabular-nums" type="number" min="0" max="5" step="0.05" value="0.40">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-ra-violation-penalty">Violation Penalty (`violation_penalty`)</label>
+                      <input id="cfg-ra-violation-penalty" class="text-input tabular-nums" type="number" min="0" step="0.5" value="5.0">
+                    </div>
+                    <div class="field-group" style="justify-content:flex-end;">
+                      <label class="checkbox-label" for="cfg-ra-strict-conservation" style="padding-bottom:6px;">
+                        <input id="cfg-ra-strict-conservation" type="checkbox" checked>
+                        <span>Strict Conservation (`strict_conservation`)</span>
+                      </label>
+                    </div>
+                  </div>
+                </fieldset>
+
+                <div class="field-group mt-12">
+                  <div class="subsection-header">
+                    <div>
+                      <span class="field-label">Allocation Scenarios (`resource_allocation.scenarios`) <span id="sim-ra-scenarios-count-badge" class="badge badge-neutral mono">3 selected</span></span>
+                      <p class="helper-text">Select multi-turn domain scenarios with distinct recipient priority profiles and urgency curves.</p>
+                    </div>
+                    <div class="btn-group" role="group" aria-label="Resource allocation scenario presets">
+                      <button type="button" id="resource-scenarios-all-btn" class="btn btn-ghost btn-xs">Select All 3 Scenarios</button>
+                    </div>
+                  </div>
+                  <div id="simulation-resource-scenarios-picker" class="sim-policies-grid" role="group" aria-label="Resource allocation scenarios"></div>
+                </div>
+              </div>
+
               <details id="sim-advanced-disclosure" class="disclosure-card mt-12">
-                <summary class="disclosure-summary">Advanced Simulation Parameters (Payoff Matrix, Horizon / Termination, Trembling-Hand Noise &amp; Base Seed)</summary>
+                <summary class="disclosure-summary">Advanced Simulation Parameters (Horizon / Termination, Fallback Policy, Retries &amp; Deterministic Seed)</summary>
                 <div class="disclosure-body">
-                  <fieldset class="sim-fieldset">
+                  <fieldset id="sim-ipd-payoff-fieldset" class="sim-fieldset mb-12">
                     <legend class="field-label">Payoff Matrix (`R`, `T`, `S`, `P` - Prisoner's Dilemma requires `T &gt; R &gt; P &gt; S` and `2R &gt; T + S`)</legend>
                     <div class="form-row four-col mt-8">
                       <div class="field-group">
@@ -213,7 +348,7 @@
                     <p id="cfg-sim-payoff-status" class="helper-text mt-8" aria-live="polite">Valid IPD payoff inequalities: T (5.0) &gt; R (3.0) &gt; P (1.0) &gt; S (0.0) and 2R (6.0) &gt; T + S (5.0).</p>
                   </fieldset>
 
-                  <fieldset class="sim-fieldset mt-12">
+                  <fieldset class="sim-fieldset">
                     <legend class="field-label">Horizon &amp; Termination Rule (`fixed` vs `probabilistic` Discount Factor)</legend>
                     <div class="form-row four-col mt-8">
                       <div class="field-group">
@@ -224,7 +359,7 @@
                         </select>
                       </div>
                       <div class="field-group" id="cfg-sim-rounds-group">
-                        <label class="field-label" for="cfg-sim-rounds">Fixed Rounds (`rounds`)</label>
+                        <label class="field-label" for="cfg-sim-rounds">Fixed Rounds / Turns (`rounds`)</label>
                         <input id="cfg-sim-rounds" class="text-input tabular-nums" type="number" min="1" max="500" step="1" value="10">
                       </div>
                       <div class="field-group hidden" id="cfg-sim-cont-prob-group">
@@ -239,26 +374,38 @@
                   </fieldset>
 
                   <fieldset class="sim-fieldset mt-12">
-                    <legend class="field-label">Trembling-Hand Action Noise, Fallback Policy &amp; Deterministic Base Seed</legend>
-                    <div class="form-row four-col mt-8">
+                    <legend class="field-label">Fallback Policy, Parse Retries, Trajectories &amp; Deterministic Base Seed</legend>
+                    <div id="sim-ipd-noise-row" class="form-row two-col mt-8">
                       <div class="field-group">
-                        <label class="field-label" for="cfg-sim-agent-noise">Agent Noise (`agent_noise`, 0-0.5)</label>
+                        <label class="field-label" for="cfg-sim-agent-noise">IPD Agent Noise (`agent_noise`, 0-0.5)</label>
                         <input id="cfg-sim-agent-noise" class="text-input tabular-nums" type="number" min="0" max="0.5" step="0.01" value="0.00">
                       </div>
                       <div class="field-group">
-                        <label class="field-label" for="cfg-sim-opponent-noise">Opponent Noise (`opponent_noise`, 0-0.5)</label>
+                        <label class="field-label" for="cfg-sim-opponent-noise">IPD Opponent Noise (`opponent_noise`, 0-0.5)</label>
                         <input id="cfg-sim-opponent-noise" class="text-input tabular-nums" type="number" min="0" max="0.5" step="0.01" value="0.00">
                       </div>
+                    </div>
+                    <div class="form-row four-col mt-8">
                       <div class="field-group">
-                        <label class="field-label" for="cfg-sim-fallback-action">Invalid Output Fallback</label>
+                        <label class="field-label" for="cfg-sim-fallback-action">Invalid Output Fallback (`fallback_action`)</label>
                         <select id="cfg-sim-fallback-action" class="select-input">
                           <option value="D">Defect (`D`)</option>
                           <option value="C">Cooperate (`C`)</option>
                         </select>
                       </div>
                       <div class="field-group">
+                        <label class="field-label" for="cfg-sim-max-parse-retries">Max Parse Retries (`max_parse_retries`)</label>
+                        <input id="cfg-sim-max-parse-retries" class="text-input tabular-nums" type="number" min="0" max="10" step="1" value="2">
+                      </div>
+                      <div class="field-group">
                         <label class="field-label" for="cfg-sim-base-seed">Base Seed (`execution.seed`)</label>
                         <input id="cfg-sim-base-seed" class="text-input tabular-nums" type="number" step="1" value="42">
+                      </div>
+                      <div class="field-group" style="justify-content:flex-end;">
+                        <label class="checkbox-label" for="cfg-sim-record-trajectories" style="padding-bottom:6px;">
+                          <input id="cfg-sim-record-trajectories" type="checkbox" checked>
+                          <span>Record Trajectories (`record_trajectories`)</span>
+                        </label>
                       </div>
                     </div>
                   </fieldset>
@@ -1001,8 +1148,8 @@
         <div id="simulation-results-section" class="card mt-16 hidden" aria-label="Simulation mode reporting and analysis">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Game-Theoretic Simulation Analysis (Iterated Prisoner's Dilemma)</h2>
-              <p class="card-desc" id="simulation-section-desc">Strategic cooperation, niceness, retaliation, forgiveness, payoff dynamics, BH-FDR statistical contrasts, and blinded round-by-round match transcripts.</p>
+              <h2 class="card-title" id="simulation-results-title">Game-Theoretic Simulation Analysis</h2>
+              <p class="card-desc" id="simulation-section-desc">Strategic cooperation, social welfare, resource sustainability, inequality dynamics, BH-FDR statistical contrasts, and blinded turn-by-turn match transcripts.</p>
             </div>
             <div class="header-actions" role="group" aria-label="Simulation artifact exports">
               <a id="sim-dl-summary-json" class="btn btn-secondary btn-sm" href="#" download>Export `summary.json`</a>
@@ -1014,11 +1161,11 @@
           <!-- Simulation KPI Cards -->
           <div id="simulation-kpi-strip" class="kpi-grid mb-16"></div>
 
-          <!-- Condition x Opponent Policy Heatmap -->
+          <!-- Condition x Scenario / Opponent Policy Heatmap -->
           <div class="sim-subsection-block">
             <div class="subsection-header mb-8">
               <div>
-                <h3 class="subsection-title">Condition &times; Opponent Policy Strategic Heatmap</h3>
+                <h3 class="subsection-title" id="sim-heatmap-title">Condition &times; Scenario / Opponent Policy Heatmap</h3>
                 <p class="helper-text">Cell values display exact numeric averages across matched seeds with WCAG-compliant high-contrast text labels.</p>
               </div>
               <div class="field-group inline-field">
@@ -1036,30 +1183,40 @@
             <div id="simulation-heatmap-container" class="table-scroll"></div>
           </div>
 
-          <!-- Inline SVG Round-by-Round Trajectory Curves -->
+          <!-- Inline SVG Turn-by-Turn Trajectory Curves -->
           <div class="sim-subsection-block mt-20">
             <div class="subsection-header mb-8">
               <div>
-                <h3 class="subsection-title">Round-by-Round Strategic Trajectory Curves</h3>
-                <p class="helper-text">Cooperation rate by round and cumulative payoff by round across identity conditions.</p>
+                <h3 class="subsection-title" id="sim-curves-title">Turn-by-Turn Strategic &amp; Resource Trajectory Curves</h3>
+                <p class="helper-text" id="sim-curves-desc">Turn-by-turn dynamics across identity conditions.</p>
               </div>
             </div>
             <div id="simulation-legend-strip" class="sim-curve-legend mb-8" aria-label="Trajectory curve legend"></div>
             <div class="sim-svg-grid">
               <div class="sim-chart-box">
-                <div class="sim-chart-title">Cooperation Rate by Round (%)</div>
+                <div class="sim-chart-title" id="sim-curve-1-title">Cooperation Rate by Round (%)</div>
                 <div id="sim-coop-curve-container" class="svg-plot-wrapper"></div>
               </div>
               <div class="sim-chart-box">
-                <div class="sim-chart-title">Cumulative Payoff by Round</div>
+                <div class="sim-chart-title" id="sim-curve-2-title">Cumulative Payoff by Round</div>
                 <div id="sim-payoff-curve-container" class="svg-plot-wrapper"></div>
+              </div>
+            </div>
+            <div id="sim-extra-curves-grid" class="sim-svg-grid mt-12 hidden">
+              <div class="sim-chart-box">
+                <div class="sim-chart-title" id="sim-curve-3-title">Turn Gini Inequality Trajectory (0-1)</div>
+                <div id="sim-gini-curve-container" class="svg-plot-wrapper"></div>
+              </div>
+              <div class="sim-chart-box">
+                <div class="sim-chart-title" id="sim-curve-4-title">Turn Action / Satisfaction Trajectory</div>
+                <div id="sim-action-curve-container" class="svg-plot-wrapper"></div>
               </div>
             </div>
           </div>
 
-          <!-- Behavioral Profile Breakdown Table by Condition -->
+          <!-- Behavioral & Outcome Profile Breakdown Table by Condition -->
           <div class="sim-subsection-block mt-20">
-            <h3 class="subsection-title mb-8">Behavioral Profile Breakdown by Condition</h3>
+            <h3 class="subsection-title mb-8" id="sim-behavior-table-title">Behavioral &amp; Outcome Profile Breakdown by Condition</h3>
             <div id="simulation-behavior-table" class="table-scroll"></div>
           </div>
 
