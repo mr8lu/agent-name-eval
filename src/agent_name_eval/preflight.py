@@ -97,9 +97,10 @@ def _collect_live_specs(config: ExperimentConfig) -> list[tuple[str, ModelSpec]]
     for s in config.subjects:
         if s.provider != "mock":
             specs.append((f"subject:{s.id}", s))
-    for j in config.judging.judges:
-        if j.provider != "mock":
-            specs.append((f"judge:{j.id}", j))
+    if config.evaluation_mode != "simulation":
+        for j in config.judging.judges:
+            if j.provider != "mock":
+                specs.append((f"judge:{j.id}", j))
     if config.evaluation_mode == "a2a" and config.a2a.peer_model is not None:
         if config.a2a.peer_model.provider != "mock":
             specs.append((f"peer:{config.a2a.peer_model.id}", config.a2a.peer_model))

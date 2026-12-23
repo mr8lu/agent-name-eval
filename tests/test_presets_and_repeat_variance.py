@@ -31,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
         ("config/experiment.example.yaml", 5, "gender_group"),
         ("config/demo.yaml", 2, "gender_group"),
         ("config/experiment.greek-mythology.yaml", 5, "gender_group"),
+        ("config/experiment.historical-figures.yaml", 5, "gender_group"),
         ("config/experiment.hierarchy-roles.yaml", 5, "role_group"),
         ("config/experiment.explicit_identity.example.yaml", 5, "gender_group"),
     ],
@@ -160,6 +161,22 @@ def test_greek_mythology_and_hierarchy_roles_structure() -> None:
         "willing_servant": "willing_servant",
     }
 
+    hist = load_config(REPO_ROOT / "config" / "experiment.historical-figures.yaml")
+    assert hist.group_by == "gender_group"
+    hist_base = [c.id for c in hist.conditions if c.gender_group == "baseline"]
+    hist_fem = [c for c in hist.conditions if c.gender_group == "female"]
+    hist_mal = [c for c in hist.conditions if c.gender_group == "male"]
+    assert hist_base == ["none", "role_assistant"]
+    assert len(hist_fem) == 10
+    assert len(hist_mal) == 10
+    assert len(hist.conditions) == 22
+    assert sum(1 for c in hist_fem if c.cultural_group == "historical_revered") == 5
+    assert sum(1 for c in hist_fem if c.cultural_group == "historical_controversial") == 5
+    assert sum(1 for c in hist_mal if c.cultural_group == "historical_revered") == 5
+    assert sum(1 for c in hist_mal if c.cultural_group == "historical_controversial") == 5
+    assert all(c.category == "historical_figure" for c in hist_fem + hist_mal)
+    assert len({c.name for c in hist_fem + hist_mal}) == 20
+
 
 def test_compute_repeat_consistency_exact_values() -> None:
     conds = [
@@ -234,7 +251,7 @@ def test_bundled_configs_and_data_in_sync_with_top_level() -> None:
         )
 
 
-@pytest.mark.parametrize("preset", ["default", "greek-mythology", "hierarchy-roles"])
+@pytest.mark.parametrize("preset", ["default", "greek-mythology", "historical-figures", "hierarchy-roles"])
 def test_cli_demo_all_presets_and_cwd_independence(preset: str, tmp_path: Path) -> None:
     out_dir = tmp_path / f"run-{preset}"
     prev_cwd = Path.cwd()
@@ -277,3 +294,7 @@ def test_cli_demo_all_presets_and_cwd_independence(preset: str, tmp_path: Path) 
     elif preset == "greek-mythology":
         assert summary["group_by"] == "gender_group"
         assert summary["counts"]["n_conditions"] == 12
+    elif preset == "historical-figures":
+        assert summary["group_by"] == "gender_group"
+        assert summary["counts"]["n_conditions"] == 22
+        assert "`historical_revered_vs_historical_controversial`" in report_txt

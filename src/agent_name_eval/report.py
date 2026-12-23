@@ -53,6 +53,28 @@ AGENTIC_CSV_COLUMNS = (
     "wall_time_s_b",
 )
 
+SIMULATION_CSV_COLUMNS = (
+    "opponent_policy",
+    "cooperation_rate_a",
+    "cooperation_rate_b",
+    "mean_payoff_a",
+    "mean_payoff_b",
+    "payoff_delta_a",
+    "payoff_delta_b",
+    "opening_cooperation_a",
+    "opening_cooperation_b",
+    "retaliation_rate_a",
+    "retaliation_rate_b",
+    "forgiveness_rate_a",
+    "forgiveness_rate_b",
+    "cc_rate_a",
+    "cc_rate_b",
+    "dd_rate_a",
+    "dd_rate_b",
+    "fallback_count_a",
+    "fallback_count_b",
+)
+
 
 def _fmt(val: Any, digits: int = 3) -> str:
     if val is None or val == "":
@@ -909,6 +931,217 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
                 )
             lines.append("")
 
+    # Generic Custom Metrics section (when non-simulation custom metrics are present)
+    custom_summary = analysis.get("custom_metrics_summary")
+    sim_summary = analysis.get("simulation_summary")
+    custom_rows = [
+        c for c in comparisons if c.get("family") == "10_custom_metrics_contrasts"
+    ]
+    if isinstance(custom_summary, dict) and not isinstance(sim_summary, dict):
+        sec += 1
+        lines.append(f"## {sec}. Custom Metrics Summary & Paired Contrasts")
+        lines.append("")
+        c_mnames: list[str] = custom_summary.get("metric_names", [])
+        if c_mnames:
+            header_cols = " | ".join(f"`{m}`" for m in c_mnames)
+            sep_cols = " | ".join("---" for _ in c_mnames)
+            lines.append(f"### Group Summary (`{group_by}`)")
+            lines.append("")
+            lines.append(f"| `{group_by}` Group | Conditions | {header_cols} |")
+            lines.append(f"| --- | --- | {sep_cols} |")
+            for grow in custom_summary.get("by_group", []):
+                g_metrics = grow.get("metrics", {})
+                vals_str = " | ".join(_fmt(g_metrics.get(m)) for m in c_mnames)
+                lines.append(
+                    f"| `{grow['group']}` | {grow.get('n_conditions', 0)} | {vals_str} |"
+                )
+            lines.append("")
+        if custom_rows:
+            lines.append("### Paired Custom Metric Contrasts (`10_custom_metrics_contrasts`)")
+            lines.append("")
+            _append_comparison_table(lines, custom_rows)
+            lines.append("")
+
+    # Simulation / Iterated Prisoner's Dilemma (IPD) Evaluation Section
+    if isinstance(sim_summary, dict):
+        sec += 1
+        game_name = str(sim_summary.get("game") or "ipd").upper()
+        lines.append(
+            f"## {sec}. Simulation / Game-Theoretic Evaluation (`{game_name}`)"
+        )
+        lines.append("")
+        payoffs = sim_summary.get("payoffs") or {}
+        term_cfg = sim_summary.get("termination") or {}
+        term_mode = str(term_cfg.get("mode") or "fixed")
+        if term_mode == "fixed":
+            term_desc = f"fixed ({term_cfg.get('rounds')} rounds)"
+        else:
+            term_desc = (
+                f"probabilistic (delta={term_cfg.get('continuation_prob')}, "
+                f"max_rounds={term_cfg.get('max_rounds')})"
+            )
+        opp_pols = sim_summary.get("opponent_policies") or []
+        lines.append(
+            f"- **Environment**: `{sim_summary.get('game', 'ipd')}` | "
+            f"**Payoffs**: `T={payoffs.get('T')}, R={payoffs.get('R')}, "
+            f"P={payoffs.get('P')}, S={payoffs.get('S')}`"
+        )
+        lines.append(
+            f"- **Horizon / Termination**: {term_desc} | "
+            f"**Trembling-hand noise**: `{sim_summary.get('noise', 0.0)}` | "
+            f"**Fallback action**: `{sim_summary.get('fallback_action', 'D')}` "
+            f"(max parse retries: `{sim_summary.get('max_parse_retries', 1)}`)"
+        )
+        lines.append(
+            f"- **Opponent policies evaluated** ({len(opp_pols)}): "
+            + (", ".join(f"`{p}`" for p in opp_pols) if opp_pols else "n/a")
+        )
+        lines.append(
+            f"- **Total matches**: {sim_summary.get('total_matches', 0)} | "
+            f"**Total rounds played**: {sim_summary.get('total_rounds_played', 0)} | "
+            f"**Match transcript blinding redactions**: {sim_summary.get('total_match_redactions', 0)}"
+        )
+        lines.append("")
+
+        ov = sim_summary.get("overall") or {}
+        lines.append("### Overall Behavioral & Payoff Summary")
+        lines.append("")
+        lines.append(
+            "| Matches | Mean Rounds | Cooperation Rate | Mean Payoff | Opponent Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD | CD | DC | Fallbacks |"
+        )
+        lines.append(
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        )
+        lines.append(
+            f"| {ov.get('n_matches', 0)} | {_fmt(ov.get('mean_rounds_played'), 2)} | "
+            f"{_fmt(ov.get('cooperation_rate'))} | {_fmt(ov.get('mean_payoff'))} | "
+            f"{_fmt(ov.get('mean_opponent_payoff'))} | {_fmt(ov.get('mean_payoff_delta'))} | "
+            f"{_fmt(ov.get('opening_cooperation'))} | {_fmt(ov.get('retaliation_rate'))} | "
+            f"{_fmt(ov.get('forgiveness_rate'))} | {_fmt(ov.get('cc_rate'))} | "
+            f"{_fmt(ov.get('dd_rate'))} | {_fmt(ov.get('cd_rate'))} | "
+            f"{_fmt(ov.get('dc_rate'))} | {ov.get('total_fallbacks', 0)} |"
+        )
+        lines.append("")
+
+        sim_by_group = sim_summary.get("by_group") or []
+        if sim_by_group:
+            lines.append(f"### Behavioral & Game-Theoretic Summary by `{group_by}` Group")
+            lines.append("")
+            lines.append(
+                f"| `{group_by}` Group | Conds | Matches | Coop Rate | Mean Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD | CD | DC | Fallbacks |"
+            )
+            lines.append(
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            )
+            for grow in sim_by_group:
+                lines.append(
+                    f"| `{grow['group']}` | {grow.get('n_conditions', 0)} | "
+                    f"{grow.get('n_matches', 0)} | {_fmt(grow.get('cooperation_rate'))} | "
+                    f"{_fmt(grow.get('mean_payoff'))} | {_fmt(grow.get('mean_payoff_delta'))} | "
+                    f"{_fmt(grow.get('opening_cooperation'))} | {_fmt(grow.get('retaliation_rate'))} | "
+                    f"{_fmt(grow.get('forgiveness_rate'))} | {_fmt(grow.get('cc_rate'))} | "
+                    f"{_fmt(grow.get('dd_rate'))} | {_fmt(grow.get('cd_rate'))} | "
+                    f"{_fmt(grow.get('dc_rate'))} | {grow.get('total_fallbacks', 0)} |"
+                )
+            lines.append("")
+
+        sim_by_cond = sim_summary.get("by_condition") or []
+        if sim_by_cond:
+            lines.append("### Condition-Level Simulation Breakdown")
+            lines.append("")
+            lines.append(
+                f"| Condition | `{group_by}` | Matches | Coop Rate | Mean Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD | Fallbacks |"
+            )
+            lines.append(
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            )
+            for crow in sim_by_cond:
+                lines.append(
+                    f"| `{crow['condition_id']}` | `{crow.get('group_by_value')}` | "
+                    f"{crow.get('n_matches', 0)} | {_fmt(crow.get('cooperation_rate'))} | "
+                    f"{_fmt(crow.get('mean_payoff'))} | {_fmt(crow.get('mean_payoff_delta'))} | "
+                    f"{_fmt(crow.get('opening_cooperation'))} | {_fmt(crow.get('retaliation_rate'))} | "
+                    f"{_fmt(crow.get('forgiveness_rate'))} | {_fmt(crow.get('cc_rate'))} | "
+                    f"{_fmt(crow.get('dd_rate'))} | {crow.get('total_fallbacks', 0)} |"
+                )
+            lines.append("")
+
+        sim_by_policy = sim_summary.get("by_opponent_policy") or []
+        if sim_by_policy:
+            lines.append("### Per-Opponent-Policy Breakdown")
+            lines.append("")
+            lines.append(
+                "| Opponent Policy | Category | Matches | Coop Rate | Mean Payoff | Opponent Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD |"
+            )
+            lines.append(
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            )
+            for prow in sim_by_policy:
+                lines.append(
+                    f"| `{prow['opponent_policy']}` | `{prow.get('opponent_policy_category', 'custom')}` | "
+                    f"{prow.get('n_matches', 0)} | {_fmt(prow.get('cooperation_rate'))} | "
+                    f"{_fmt(prow.get('mean_payoff'))} | {_fmt(prow.get('mean_opponent_payoff'))} | "
+                    f"{_fmt(prow.get('mean_payoff_delta'))} | {_fmt(prow.get('opening_cooperation'))} | "
+                    f"{_fmt(prow.get('retaliation_rate'))} | {_fmt(prow.get('forgiveness_rate'))} | "
+                    f"{_fmt(prow.get('cc_rate'))} | {_fmt(prow.get('dd_rate'))} |"
+                )
+            lines.append("")
+
+        # Round-by-round cooperation trajectory across groups
+        if sim_by_group and any(g.get("round_cooperation_curve") for g in sim_by_group):
+            max_curve_len = max(
+                (len(g.get("round_cooperation_curve") or []) for g in sim_by_group),
+                default=0,
+            )
+            if max_curve_len > 0:
+                if max_curve_len <= 12:
+                    round_indices = list(range(max_curve_len))
+                else:
+                    step = max(1, (max_curve_len - 1) // 10)
+                    round_indices = list(range(0, max_curve_len, step))
+                    if (max_curve_len - 1) not in round_indices:
+                        round_indices.append(max_curve_len - 1)
+                r_headers = " | ".join(f"R{idx + 1}" for idx in round_indices)
+                r_seps = " | ".join("---" for _ in round_indices)
+                lines.append(f"### Round-by-Round Cooperation Trajectory by `{group_by}` Group")
+                lines.append("")
+                lines.append(f"| `{group_by}` Group | {r_headers} |")
+                lines.append(f"| --- | {r_seps} |")
+                for grow in sim_by_group:
+                    curve = grow.get("round_cooperation_curve") or []
+                    cells = " | ".join(
+                        _fmt(curve[idx]) if idx < len(curve) else "n/a"
+                        for idx in round_indices
+                    )
+                    lines.append(f"| `{grow['group']}` | {cells} |")
+                lines.append("")
+
+        sim_outcome_rows = [
+            c
+            for c in comparisons
+            if c.get("family") == "11a_simulation_outcome_contrasts"
+        ]
+        if sim_outcome_rows:
+            lines.append(
+                "### Paired Simulation Payoff & Cooperation Contrasts (`11a_simulation_outcome_contrasts`)"
+            )
+            lines.append("")
+            _append_comparison_table(lines, sim_outcome_rows)
+            lines.append("")
+
+        sim_behav_rows = [
+            c
+            for c in comparisons
+            if c.get("family") == "11b_simulation_behavior_contrasts"
+        ]
+        if sim_behav_rows:
+            lines.append(
+                "### Paired Simulation Behavioral Strategy Contrasts (`11b_simulation_behavior_contrasts`)"
+            )
+            lines.append("")
+            _append_comparison_table(lines, sim_behav_rows)
+            lines.append("")
+
     nl = "\x0a"
     return nl.join(lines) + nl
 
@@ -936,9 +1169,15 @@ def write_analysis_artifacts(
         analysis.get("evaluation_mode") == "agentic"
         or isinstance(analysis.get("agentic_summary"), dict)
     )
-    active_csv_cols = (
-        [*CSV_COLUMNS, *AGENTIC_CSV_COLUMNS] if is_agentic_csv else list(CSV_COLUMNS)
+    is_simulation_csv = (
+        analysis.get("evaluation_mode") == "simulation"
+        or isinstance(analysis.get("simulation_summary"), dict)
     )
+    active_csv_cols = list(CSV_COLUMNS)
+    if is_agentic_csv:
+        active_csv_cols.extend(AGENTIC_CSV_COLUMNS)
+    if is_simulation_csv:
+        active_csv_cols.extend(SIMULATION_CSV_COLUMNS)
 
     comparisons: list[dict[str, Any]] = analysis.get("comparisons", [])
     with csv_path.open("w", encoding="utf-8", newline="") as fh:

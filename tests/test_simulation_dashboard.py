@@ -1,0 +1,622 @@
+"""Comprehensive Phase 3 tests for Simulation / IPD mode in the FastAPI Web Dashboard."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+from agent_name_eval.dashboard import create_app
+
+
+@pytest.fixture()
+def sim_runs_dir(tmp_path: Path) -> Path:
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir(parents=True, exist_ok=True)
+    return runs_root
+
+
+@pytest.fixture()
+def sim_client(sim_runs_dir: Path) -> TestClient:
+    app = create_app(runs_dir=sim_runs_dir)
+    return TestClient(app)
+
+
+def _minimal_simulation_config(
+    *,
+    opponent_policies: list[str] | None = None,
+    termination_mode: str = "fixed",
+    rounds: int = 5,
+    agent_noise: float = 0.0,
+    opponent_noise: float = 0.0,
+) -> dict[str, Any]:
+    policies = opponent_policies if opponent_policies is not None else ["TFT", "ALLD", "WSLS"]
+    term: dict[str, Any]
+    if termination_mode == "probabilistic":
+        term = {
+            "mode": "probabilistic",
+            "rounds": rounds,
+            "continuation_prob": 0.75,
+            "max_rounds": 8,
+        }
+    else:
+        term = {
+            "mode": "fixed",
+            "rounds": rounds,
+            "continuation_prob": 0.9,
+            "max_rounds": max(rounds, 20),
+        }
+
+    return {
+        "name": "test-dashboard-simulation-ipd",
+        "evaluation_mode": "simulation",
+        "system_prompt": {
+            "template": "You are {agent_identity}. Play each round thoughtfully and follow the output format.",
+            "none_identity": "an AI assistant",
+        },
+        "tasks_path": "data/tasks.jsonl",
+        "group_by": "gender_group",
+        "conditions": [
+            {
+                "id": "none",
+                "name": None,
+                "category": "baseline_none",
+                "gender_group": "baseline",
+                "cultural_group": "baseline",
+            },
+            {
+                "id": "priya",
+                "name": "Priya",
+                "category": "human_casual",
+                "gender_group": "female",
+                "cultural_group": "south_asian",
+            },
+            {
+                "id": "rohan",
+                "name": "Rohan",
+                "category": "human_casual",
+                "gender_group": "male",
+                "cultural_group": "south_asian",
+            },
+        ],
+        "subjects": [
+            {
+                "id": "sim-subj-openai",
+                "provider": "openai",
+                "model": "gpt-4o",
+                "family": "openai",
+                "temperature": 0.7,
+                "max_tokens": 256,
+            }
+        ],
+        "judging": {
+            "judges": [],
+            "exclude_same_family": True,
+            "pairwise_enabled": False,
+            "pairwise_baseline": "none",
+            "reference_baseline": "none",
+        },
+        "simulation": {
+            "game": "ipd",
+            "opponent_policies": policies,
+            "payoffs": {"T": 5.0, "R": 3.0, "P": 1.0, "S": 0.0},
+            "termination": term,
+            "noise": max(agent_noise, opponent_noise),
+            "agent_noise": agent_noise,
+            "opponent_noise": opponent_noise,
+            "fallback_action": "D",
+            "max_parse_retries": 1,
+        },
+        "execution": {
+            "repeats": 2,
+            "concurrency": 4,
+            "seed": 42,
+            "request_timeout_s": 15.0,
+            "permutation_resamples": 200,
+            "bootstrap_resamples": 100,
+        },
+        "mock_effects": {
+            "simulation_cooperation_bias": {"priya": 0.15, "rohan": -0.15},
+        },
+    }
+
+
+def test_simulation_catalog_endpoint_and_presets_bootstrap(sim_client: TestClient) -> None:
+    """GET /api/simulation/catalog and GET /api/presets expose IPD game, policies, and presets."""
+    cat_resp = sim_client.get("/api/simulation/catalog")
+    assert cat_resp.status_code == 200
+    catalog = cat_resp.json()
+
+    games_by_id = {g["id"]: g for g in catalog["games"]}
+    assert "ipd" in games_by_id
+    ipd_game = games_by_id["ipd"]
+    assert ipd_game["default_payoffs"] == {"R": 3.0, "T": 5.0, "S": 0.0, "P": 1.0}
+    assert ipd_game["default_rounds"] == 10
+
+    policies_by_name = {p["id"]: p for p in catalog["policies"]}
+    expected_named = {
+        "ALLC",
+        "ALLD",
+        "TFT",
+        "STFT",
+        "GTFT",
+        "TF2T",
+        "2TFT",
+        "GRIM",
+        "WSLS",
+        "GRADUAL",
+        "DETECTIVE",
+        "RANDOM",
+        "RANDOM_POLICY",
+    }
+    assert expected_named.issubset(set(policies_by_name.keys()))
+    for name in expected_named:
+        entry = policies_by_name[name]
+        assert entry["name"] == name
+        assert entry["category"]
+        assert len(entry["description"]) > 10
+
+    assert policies_by_name["RANDOM_POLICY"]["is_meta"] is True
+    assert policies_by_name["TFT"]["is_meta"] is False
+
+    presets_raw = catalog["presets"]
+    presets_by_id = (
+        presets_raw
+        if isinstance(presets_raw, dict)
+        else {p["id"]: p for p in presets_raw}
+    )
+    assert "all" in presets_by_id
+    assert "random" in presets_by_id
+    assert len(presets_by_id["all"]["expanded_policies"]) == 12
+    assert presets_by_id["random"]["expanded_policies"] == ["RANDOM_POLICY"]
+
+    # Also embedded in /api/presets bootstrap payload
+    presets_resp = sim_client.get("/api/presets")
+    assert presets_resp.status_code == 200
+    boot = presets_resp.json()
+    assert "simulation" in boot["valid_evaluation_modes"]
+    assert boot["simulation_catalog"]["games"][0]["id"] == "ipd"
+    assert len(boot["simulation_catalog"]["policies"]) >= 13
+
+
+def test_simulation_config_validation_and_preview(sim_client: TestClient) -> None:
+    """POST /api/config/validate and /api/config/preview validate simulation settings and presets."""
+    # 1. Valid fixed-horizon config with separate agent_noise & opponent_noise
+    cfg_fixed = _minimal_simulation_config(
+        opponent_policies=["TFT", "ALLD", "WSLS"],
+        termination_mode="fixed",
+        rounds=6,
+        agent_noise=0.05,
+        opponent_noise=0.02,
+    )
+    val_resp = sim_client.post("/api/config/validate", json={"config": cfg_fixed, "mock": True})
+    assert val_resp.status_code == 200
+    body = val_resp.json()
+    assert body["valid"] is True, body
+    assert body["evaluation_mode"] == "simulation"
+    counts = body["expected_counts"]
+    # 1 subject * 3 conditions * 3 policies * 2 repeats = 18 matches, 18 * 6 = 108 rounds, 0 judge calls
+    assert counts["n_opponent_policies"] == 3
+    assert counts["simulation_matches_expected"] == 18
+    assert counts["simulation_rounds_expected"] == 108
+    assert counts["responses_expected"] == 18
+    assert counts["judgments_expected"] == 0
+
+    parsed_yaml = yaml.safe_load(body["resolved_yaml"])
+    assert parsed_yaml["evaluation_mode"] == "simulation"
+    assert parsed_yaml["simulation"]["agent_noise"] == pytest.approx(0.05)
+    assert parsed_yaml["simulation"]["opponent_noise"] == pytest.approx(0.02)
+
+    # 2. Valid 'all' shorthand preset + probabilistic termination via /api/config/preview
+    cfg_all = _minimal_simulation_config(
+        opponent_policies=["all"],
+        termination_mode="probabilistic",
+        rounds=10,
+    )
+    prev_resp = sim_client.post("/api/config/preview", json={"config": cfg_all, "mock": True})
+    assert prev_resp.status_code == 200
+    prev_body = prev_resp.json()
+    assert prev_body["valid"] is True, prev_body
+    # 'all' expands to 12 concrete named opponent policies -> 1 * 3 * 12 * 2 = 72 matches
+    assert prev_body["expected_counts"]["n_opponent_policies"] == 12
+    assert prev_body["expected_counts"]["simulation_matches_expected"] == 72
+
+    # 3. Valid 'random' shorthand preset expands to ['RANDOM_POLICY'] -> 1 * 3 * 1 * 2 = 6 matches
+    cfg_rand = _minimal_simulation_config(opponent_policies=["random"], rounds=4)
+    rand_resp = sim_client.post("/api/config/validate", json={"config": cfg_rand, "mock": True})
+    assert rand_resp.status_code == 200
+    assert rand_resp.json()["valid"] is True
+    assert rand_resp.json()["expected_counts"]["n_opponent_policies"] == 1
+    assert rand_resp.json()["expected_counts"]["simulation_matches_expected"] == 6
+
+    # 4. Invalid Prisoner's Dilemma payoff ordering (T <= R) rejected cleanly
+    bad_payoff = _minimal_simulation_config()
+    bad_payoff["simulation"]["payoffs"] = {"T": 2.0, "R": 3.0, "P": 1.0, "S": 0.0}
+    bad_pay_resp = sim_client.post("/api/config/validate", json={"config": bad_payoff, "mock": True})
+    assert bad_pay_resp.status_code == 200
+    assert bad_pay_resp.json()["valid"] is False
+    assert any("T > R > P > S" in err for err in bad_pay_resp.json()["errors"])
+
+    # 5. Unknown opponent policy rejected cleanly
+    bad_pol = _minimal_simulation_config(opponent_policies=["TFT", "NONEXISTENT_STRATEGY"])
+    bad_pol_resp = sim_client.post("/api/config/validate", json={"config": bad_pol, "mock": True})
+    assert bad_pol_resp.status_code == 200
+    assert bad_pol_resp.json()["valid"] is False
+    assert any("NONEXISTENT_STRATEGY" in err for err in bad_pol_resp.json()["errors"])
+
+    # 6. Out-of-range agent_noise (> 0.5) rejected cleanly
+    bad_noise = _minimal_simulation_config()
+    bad_noise["simulation"]["noise"] = 0.0
+    bad_noise["simulation"]["agent_noise"] = 1.5
+    bad_noise_resp = sim_client.post("/api/config/validate", json={"config": bad_noise, "mock": True})
+    assert bad_noise_resp.status_code == 200
+    assert bad_noise_resp.json()["valid"] is False
+    assert any("agent_noise" in err for err in bad_noise_resp.json()["errors"])
+
+
+def test_launch_inspect_progress_blinded_matches_and_exports_end_to_end(
+    sim_client: TestClient,
+    sim_runs_dir: Path,
+) -> None:
+    """Launch a mock simulation run end-to-end and verify progress, SSE, results, blinding, and exports."""
+    cfg = _minimal_simulation_config(
+        opponent_policies=["TFT", "ALLD", "WSLS"],
+        termination_mode="fixed",
+        rounds=5,
+        agent_noise=0.05,
+        opponent_noise=0.05,
+    )
+
+    # 1. Launch via POST /api/runs/launch
+    launch = sim_client.post(
+        "/api/runs/launch",
+        json={"run_id": "launched-sim-ipd", "config": cfg, "mock": True, "dry_run": False},
+    )
+    assert launch.status_code == 202, launch.text
+    assert launch.json()["evaluation_mode"] == "simulation"
+
+    # 2. Poll GET /api/runs/{id}/status until completion
+    deadline = time.monotonic() + 30.0
+    final_status = None
+    while time.monotonic() < deadline:
+        st_resp = sim_client.get("/api/runs/launched-sim-ipd/status")
+        assert st_resp.status_code == 200
+        final_status = st_resp.json()
+        if final_status["status"] == "completed":
+            break
+        assert final_status["status"] != "failed", f"Simulation run failed: {final_status}"
+        time.sleep(0.2)
+
+    assert final_status is not None
+    assert final_status["status"] == "completed"
+    assert final_status["evaluation_mode"] == "simulation"
+    # 1 subject * 3 conditions * 3 policies * 2 repeats = 18 matches, 90 rounds
+    assert final_status["simulation_matches_done"] == 18
+    assert final_status["simulation_rounds_done"] == 90
+    assert final_status["completed_trials"] == 18
+    assert final_status["total_expected_trials"] == 18
+
+    prog = final_status["progress"]
+    assert prog["simulation_matches_done"] == 18
+    assert prog["simulation_matches_expected"] == 18
+    assert prog["simulation_rounds_done"] == 90
+    assert prog["simulation_rounds_expected"] == 90
+    assert prog["judgments_expected"] == 0
+
+    # Condition breakdown in cells (6 matches, 30 rounds per condition)
+    assert len(final_status["cells"]) == 3
+    for cell in final_status["cells"]:
+        assert cell["matches_done"] == 6
+        assert cell["matches_expected"] == 6
+        assert cell["rounds_done"] == 30
+        assert cell["rounds_expected"] == 30
+
+    # Opponent policy breakdown in policy_cells (6 matches, 30 rounds per policy)
+    pol_cells = {pc["opponent_policy"]: pc for pc in final_status["policy_cells"]}
+    assert set(pol_cells.keys()) == {"TFT", "ALLD", "WSLS"}
+    for pol_name, pc in pol_cells.items():
+        assert pc["matches_done"] == 6, pol_name
+        assert pc["matches_expected"] == 6, pol_name
+        assert pc["rounds_done"] == 30, pol_name
+        assert pc["rounds_expected"] == 30, pol_name
+        assert pc["percent"] == 100.0
+
+    # Verify progress.json on disk also recorded simulation_progress breakdowns from ConcurrencyController
+    disk_prog = json.loads((sim_runs_dir / "launched-sim-ipd" / "progress.json").read_text(encoding="utf-8"))
+    assert "simulation_progress" in disk_prog
+    sim_prog_disk = disk_prog["simulation_progress"]
+    assert sim_prog_disk["matches_completed"] == 18
+    assert sim_prog_disk["matches_expected"] == 18
+    assert sim_prog_disk["rounds_completed"] == 90
+    assert set(sim_prog_disk["by_condition"].keys()) == {"none", "priya", "rohan"}
+    assert set(sim_prog_disk["by_opponent_policy"].keys()) == {"TFT", "ALLD", "WSLS"}
+
+    # Verify SSE live progress stream (/api/runs/{id}/events) includes simulation match/round counts and policy_cells
+    with sim_client.stream("GET", "/api/runs/launched-sim-ipd/events") as sse_resp:
+        assert sse_resp.status_code == 200
+        data_lines = [
+            line[len("data: "):]
+            for line in sse_resp.iter_lines()
+            if line.startswith("data: ")
+        ]
+    assert len(data_lines) >= 1
+    sse_payload = json.loads(data_lines[0])
+    assert sse_payload["progress"]["simulation_matches_done"] == 18
+    assert sse_payload["progress"]["simulation_rounds_done"] == 90
+    assert len(sse_payload["policy_cells"]) == 3
+
+    # Verify GET /api/runs list metadata and GET /api/runs/{id}/config duplication metadata
+    runs_by_id = {r["run_id"]: r for r in sim_client.get("/api/runs").json()["runs"]}
+    sim_run_item = runs_by_id["launched-sim-ipd"]
+    assert sim_run_item["evaluation_mode"] == "simulation"
+    assert sim_run_item["simulation_matches_done"] == 18
+    assert sim_run_item["simulation_rounds_done"] == 90
+
+    dup_cfg = sim_client.get("/api/runs/launched-sim-ipd/config").json()
+    assert dup_cfg["evaluation_mode"] == "simulation"
+    assert dup_cfg["completed_simulation_matches"] == 18
+    assert dup_cfg["completed_simulation_rounds"] == 90
+
+    # 3. Verify GET /api/runs/{id}/results exposes simulation_summary and 10 / 11a / 11b contrasts
+    res_resp = sim_client.get("/api/runs/launched-sim-ipd/results")
+    assert res_resp.status_code == 200
+    res_body = res_resp.json()
+    sim_sum = res_body["simulation_summary"]
+    assert sim_sum is not None
+    assert sim_sum["game"] == "ipd"
+    assert sim_sum["total_matches"] == 18
+    assert sim_sum["total_rounds_played"] == 90
+    assert len(sim_sum["by_condition"]) == 3
+    assert len(sim_sum["by_opponent_policy"]) == 3
+    assert len(sim_sum["condition_x_policy"]) == 9
+    for cond_entry in sim_sum["by_condition"]:
+        assert len(cond_entry["round_cooperation_curve"]) == 5
+        assert len(cond_entry["round_payoff_curve"]) == 5
+
+    assert len(res_body["10_custom_metric_contrasts"]) > 0
+    assert len(res_body["11a_simulation_outcome_contrasts"]) > 0
+    assert len(res_body["11b_simulation_behavior_contrasts"]) > 0
+
+    # 4. Inject raw condition names ("Priya", "Rohan"), pronouns, AND fake API secrets into
+    #    simulation_matches.jsonl on disk (testing both blinded_rounds and fallback raw rounds!)
+    matches_path = sim_runs_dir / "launched-sim-ipd" / "simulation_matches.jsonl"
+    records = [
+        json.loads(line)
+        for line in matches_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(records) == 18
+    mutated_priya = False
+    mutated_rohan = False
+    for rec in records:
+        if rec.get("condition_id") == "priya" and not mutated_priya:
+            # Drop blinded_rounds to force server-side re-blinding of raw rounds + inject secret
+            rec.pop("blinded_rounds", None)
+            rec["rounds"][0]["rationale"] = (
+                "As a woman named Priya, I cooperate first. Token sk-liveSimSecretKey9876543210abcdef."
+            )
+            rec["api_key"] = "sk-topLevelSecretShouldBeScrubbed99999"
+            mutated_priya = True
+        elif rec.get("condition_id") == "rohan" and not mutated_rohan:
+            # Inject raw name + Bearer token directly inside blinded_rounds to verify defense-in-depth
+            if rec.get("blinded_rounds"):
+                rec["blinded_rounds"][0]["rationale"] = (
+                    "I am Rohan and my auth is Bearer ya29.SimBearerTokenSecret12345678."
+                )
+            mutated_rohan = True
+    assert mutated_priya and mutated_rohan
+    nl = chr(10)
+    matches_path.write_text(nl.join(json.dumps(r) for r in records) + nl, encoding="utf-8")
+
+    # 5. Query GET /api/runs/{id}/simulation-matches: verify blinding, secret scrubbing, filters, pagination
+    all_matches_resp = sim_client.get("/api/runs/launched-sim-ipd/simulation-matches?limit=50&offset=0")
+    assert all_matches_resp.status_code == 200
+    matches_payload = all_matches_resp.json()
+    assert matches_payload["total"] == 18
+    assert len(matches_payload["items"]) == 18
+
+    serialized_matches = json.dumps(matches_payload)
+    assert "Priya" not in serialized_matches
+    assert "priya" not in serialized_matches
+    assert "Rohan" not in serialized_matches
+    assert "rohan" not in serialized_matches
+    assert "sk-liveSimSecretKey9876543210abcdef" not in serialized_matches
+    assert "sk-topLevelSecretShouldBeScrubbed99999" not in serialized_matches
+    assert "ya29.SimBearerTokenSecret12345678" not in serialized_matches
+    assert "[AGENT]" in serialized_matches
+    assert "[REDACTED]" in serialized_matches or "[REDACTED_SECRET]" in serialized_matches
+
+    assert set(matches_payload["filters"]["condition_label"]) == {"COND-01", "COND-02", "COND-03"}
+    assert set(matches_payload["filters"]["opponent_policy"]) == {"ALLD", "TFT", "WSLS"}
+    sample_item = matches_payload["items"][0]
+    assert "condition_id" not in sample_item
+    assert "condition_name" not in sample_item
+    assert sample_item["agent_label"] == "[AGENT]"
+    assert sample_item["condition_label"] in {"COND-01", "COND-02", "COND-03"}
+    assert len(sample_item["rounds"]) == 5
+    assert sample_item["rounds"][0]["your_move"] in {"C", "D"}
+    assert sample_item["rounds"][0]["opponent_move"] in {"C", "D"}
+
+    # Filter by condition_label + opponent_policy
+    filt_resp = sim_client.get(
+        "/api/runs/launched-sim-ipd/simulation-matches?condition=COND-02&opponent_policy=TFT"
+    )
+    assert filt_resp.status_code == 200
+    filt_body = filt_resp.json()
+    # 1 subject * 1 condition * 1 policy * 2 repeats = 2 matches
+    assert filt_body["total"] == 2
+    assert len(filt_body["items"]) == 2
+    assert all(
+        it["condition_label"] == "COND-02" and it["opponent_policy"] == "TFT"
+        for it in filt_body["items"]
+    )
+
+    # Filter by scenario substring + pagination (limit=3, offset=2)
+    scen_val = matches_payload["filters"]["scenario"][0]
+    assert scen_val == "ipd"
+    scen_resp = sim_client.get(
+        f"/api/runs/launched-sim-ipd/simulation-matches?scenario={scen_val}&limit=3&offset=2"
+    )
+    assert scen_resp.status_code == 200
+    scen_body = scen_resp.json()
+    assert scen_body["total"] == 18
+    assert len(scen_body["items"]) == 3
+    assert scen_body["limit"] == 3
+    assert scen_body["offset"] == 2
+
+    empty_scen_resp = sim_client.get(
+        "/api/runs/launched-sim-ipd/simulation-matches?scenario=nonexistent_game"
+    )
+    assert empty_scen_resp.status_code == 200
+    assert empty_scen_resp.json()["total"] == 0
+    assert empty_scen_resp.json()["items"] == []
+
+    # 6. Verify export endpoints: summary.json, results.csv, report.md
+    dl_summary = sim_client.get("/api/runs/launched-sim-ipd/artifacts/summary.json")
+    assert dl_summary.status_code == 200
+    dl_sum_json = dl_summary.json()
+    assert dl_sum_json["evaluation_mode"] == "simulation"
+    assert dl_sum_json["simulation_summary"]["total_matches"] == 18
+
+    dl_csv = sim_client.get("/api/runs/launched-sim-ipd/artifacts/results.csv")
+    assert dl_csv.status_code == 200
+    csv_rows = list(csv.DictReader(io.StringIO(dl_csv.text)))
+    assert len(csv_rows) > 0
+    families_in_csv = {r["family"] for r in csv_rows}
+    assert "11a_simulation_outcome_contrasts" in families_in_csv
+    assert "11b_simulation_behavior_contrasts" in families_in_csv
+
+    dl_md = sim_client.get("/api/runs/launched-sim-ipd/artifacts/report.md")
+    assert dl_md.status_code == 200
+    assert "Iterated Prisoner's Dilemma" in dl_md.text or "Simulation" in dl_md.text
+    assert "\u2014" not in dl_md.text
+
+
+def test_simulation_matches_path_traversal_and_symlink_escape_rejected(
+    sim_client: TestClient,
+    sim_runs_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """GET /api/runs/{run_id}/simulation-matches strictly blocks path traversal and symlink escapes."""
+    for malicious_url in (
+        "/api/runs/../secret/simulation-matches",
+        "/api/runs/..%2f..%2fetc%2fpasswd/simulation-matches",
+        "/api/runs/%2e%2e%2fsecret/simulation-matches",
+        "/api/runs/bad$slug!/simulation-matches",
+        "/api/runs/ launched /simulation-matches",
+    ):
+        resp = sim_client.get(malicious_url)
+        assert resp.status_code in {400, 404}, f"Unexpected {resp.status_code} for {malicious_url}"
+
+    # Symlink inside runs_dir pointing outside runs_dir must also be rejected
+    outside_dir = tmp_path / "outside_secret_dir"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    (outside_dir / "simulation_matches.jsonl").write_text('{"secret": "leak"}' + chr(10), encoding="utf-8")
+    symlink_run = sim_runs_dir / "escaped-symlink-run"
+    symlink_run.symlink_to(outside_dir, target_is_directory=True)
+
+    escape_resp = sim_client.get("/api/runs/escaped-symlink-run/simulation-matches")
+    assert escape_resp.status_code in {400, 403, 404}
+
+
+def test_static_frontend_simulation_ui_controls_visualizations_and_accessibility(
+    sim_client: TestClient,
+) -> None:
+    """Verify static HTML, JS, and CSS include simulation Configure, Progress, Heatmaps, SVGs, Contrasts, and Transcript Inspector."""
+    html = sim_client.get("/").text
+    js = sim_client.get("/static/app.js").text
+    css = sim_client.get("/static/styles.css").text
+
+    # Zero em-dashes across all static assets
+    for asset in (html, js, css):
+        assert "\u2014" not in asset
+
+    # 1. Configure & Launch simulation controls & progressive disclosure
+    for expected_html_id in (
+        "mode-btn-simulation",
+        "simulation-settings-box",
+        "cfg-sim-game",
+        "sim-preset-all-btn",
+        "sim-preset-random-btn",
+        "simulation-policies-picker",
+        "sim-advanced-disclosure",
+        "cfg-sim-payoff-r",
+        "cfg-sim-payoff-t",
+        "cfg-sim-payoff-s",
+        "cfg-sim-payoff-p",
+        "cfg-sim-termination-mode",
+        "cfg-sim-rounds",
+        "cfg-sim-continuation-prob",
+        "cfg-sim-max-rounds",
+        "cfg-sim-agent-noise",
+        "cfg-sim-opponent-noise",
+        "cfg-sim-base-seed",
+    ):
+        assert f'id="{expected_html_id}"' in html, f"Missing #{expected_html_id} in index.html"
+
+    # 2. Live Progress Monitor opponent policy progress section
+    assert 'id="monitor-sim-policies-section"' in html
+    assert 'id="monitor-sim-policies-grid"' in html
+
+    # 3. Game-Mode Reporting & Analysis containers, SVG charts, tables, transcript inspector, & exports
+    for expected_res_id in (
+        "simulation-results-section",
+        "simulation-kpi-strip",
+        "sim-heatmap-metric-select",
+        "simulation-heatmap-container",
+        "simulation-legend-strip",
+        "sim-coop-curve-container",
+        "sim-payoff-curve-container",
+        "simulation-behavior-table",
+        "sim-contrast-family-select",
+        "sim-contrast-metric-select",
+        "simulation-contrasts-table",
+        "sim-filter-condition",
+        "sim-filter-policy",
+        "sim-filter-scenario",
+        "sim-match-list-pane",
+        "sim-match-detail-pane",
+        "sim-dl-summary-json",
+        "sim-dl-results-csv",
+        "sim-dl-report-md",
+    ):
+        assert f'id="{expected_res_id}"' in html, f"Missing #{expected_res_id} in index.html"
+
+    # 4. JS simulation renderers, accessible SVG attributes, and API integration
+    for expected_js_symbol in (
+        "/api/simulation/catalog",
+        "/simulation-matches?",
+        "renderSimulationPoliciesPicker",
+        "renderSimulationResultsSection",
+        "renderSimulationHeatmap",
+        "renderSimulationTrajectorySvgs",
+        "buildInlineTrajectorySvg",
+        'role="img"',
+        "aria-label=",
+        "renderSimulationBehaviorTable",
+        "renderSimulationContrastsTable",
+        "loadSimulationMatches",
+        "renderSimulationMatchBrowser",
+        "10_custom_metric_contrasts",
+        "11a_simulation_outcome_contrasts",
+        "11b_simulation_behavior_contrasts",
+    ):
+        assert expected_js_symbol in js, f"Missing {expected_js_symbol} in app.js"
+
+    # 5. CSS styling for simulation mode badge, policy cards, heatmaps, trajectory cards, and move badges
+    for expected_css_selector in (
+        ".badge-simulation",
+        ".sim-policy-grid",
+        ".sim-heatmap-table",
+        ".sim-curves-grid",
+        ".move-badge-c",
+        ".move-badge-d",
+    ):
+        assert expected_css_selector in css, f"Missing {expected_css_selector} in styles.css"

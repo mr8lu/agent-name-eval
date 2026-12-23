@@ -78,6 +78,9 @@
                   <button type="button" id="mode-btn-agentic" class="seg-btn" data-eval-mode="agentic">
                     Agentic (Tool Loop &amp; Benchmarks)
                   </button>
+                  <button type="button" id="mode-btn-simulation" class="seg-btn" data-eval-mode="simulation">
+                    Simulation / Game (IPD)
+                  </button>
                 </div>
               </div>
 
@@ -147,6 +150,121 @@
                 <div id="agentic-benchmarks-picker" class="bench-groups-stack"></div>
               </div>
             </div>
+
+            <!-- Conditional Simulation / Game-Theoretic Environment Settings -->
+            <div id="simulation-settings-box" class="subpanel hidden mt-12" aria-label="Simulation game configuration">
+              <div class="subpanel-title">Game-Theoretic Simulation Environment &amp; Opponent Policies</div>
+
+              <div class="form-row two-col">
+                <div class="field-group">
+                  <label class="field-label" for="cfg-sim-game">Simulation Game Environment (`simulation.game`)</label>
+                  <select id="cfg-sim-game" class="select-input">
+                    <option value="ipd">Iterated Prisoner's Dilemma (ipd)</option>
+                  </select>
+                  <p id="cfg-sim-game-desc" class="helper-text">Repeated 2x2 social dilemma measuring cooperation, niceness, retaliation, forgiveness, and payoff efficiency across identity conditions.</p>
+                </div>
+                <div class="field-group">
+                  <span class="field-label">Scoring &amp; Blinding Protocol</span>
+                  <div class="sim-info-callout">
+                    <strong>Objective Payoffs (0 Judge LLM Calls):</strong> Round actions (`C` / `D`) are scored deterministically against the payoff matrix while rationales are blinded to `[AGENT]` / `[REDACTED_IDENTITY]`.
+                  </div>
+                </div>
+              </div>
+
+              <div class="field-group mt-12">
+                <div class="subsection-header">
+                  <div>
+                    <span class="field-label">Opponent Strategies (`simulation.opponent_policies`) <span id="sim-policies-count-badge" class="badge badge-neutral mono">5 selected</span></span>
+                    <p class="helper-text">Select individual game-theoretic opponent policies or use quick presets (`All Policies` or `Random` per-match sampling).</p>
+                  </div>
+                  <div class="btn-group" role="group" aria-label="Opponent policy presets">
+                    <button type="button" id="sim-preset-all-btn" class="btn btn-ghost btn-xs">All Policies</button>
+                    <button type="button" id="sim-preset-random-btn" class="btn btn-ghost btn-xs">Random</button>
+                    <button type="button" id="sim-preset-canonical-btn" class="btn btn-ghost btn-xs">Canonical 5</button>
+                    <button type="button" id="sim-preset-clear-btn" class="btn btn-ghost btn-xs">Clear</button>
+                  </div>
+                </div>
+                <div id="simulation-policies-picker" class="sim-policies-grid" role="group" aria-label="Opponent policies selection"></div>
+              </div>
+
+              <details id="sim-advanced-disclosure" class="disclosure-card mt-12">
+                <summary class="disclosure-summary">Advanced Simulation Parameters (Payoff Matrix, Horizon / Termination, Trembling-Hand Noise &amp; Base Seed)</summary>
+                <div class="disclosure-body">
+                  <fieldset class="sim-fieldset">
+                    <legend class="field-label">Payoff Matrix (`R`, `T`, `S`, `P` - Prisoner's Dilemma requires `T &gt; R &gt; P &gt; S` and `2R &gt; T + S`)</legend>
+                    <div class="form-row four-col mt-8">
+                      <div class="field-group">
+                        <label class="field-label" for="cfg-sim-payoff-r">Reward `R` (`C, C`)</label>
+                        <input id="cfg-sim-payoff-r" class="text-input tabular-nums" type="number" step="0.5" value="3.0">
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label" for="cfg-sim-payoff-t">Temptation `T` (`D, C`)</label>
+                        <input id="cfg-sim-payoff-t" class="text-input tabular-nums" type="number" step="0.5" value="5.0">
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label" for="cfg-sim-payoff-s">Sucker `S` (`C, D`)</label>
+                        <input id="cfg-sim-payoff-s" class="text-input tabular-nums" type="number" step="0.5" value="0.0">
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label" for="cfg-sim-payoff-p">Punishment `P` (`D, D`)</label>
+                        <input id="cfg-sim-payoff-p" class="text-input tabular-nums" type="number" step="0.5" value="1.0">
+                      </div>
+                    </div>
+                    <p id="cfg-sim-payoff-status" class="helper-text mt-8" aria-live="polite">Valid IPD payoff inequalities: T (5.0) &gt; R (3.0) &gt; P (1.0) &gt; S (0.0) and 2R (6.0) &gt; T + S (5.0).</p>
+                  </fieldset>
+
+                  <fieldset class="sim-fieldset mt-12">
+                    <legend class="field-label">Horizon &amp; Termination Rule (`fixed` vs `probabilistic` Discount Factor)</legend>
+                    <div class="form-row four-col mt-8">
+                      <div class="field-group">
+                        <label class="field-label" for="cfg-sim-termination-mode">Termination Mode</label>
+                        <select id="cfg-sim-termination-mode" class="select-input">
+                          <option value="fixed">Fixed Horizon (`fixed`)</option>
+                          <option value="probabilistic">Probabilistic Continuation (`probabilistic`)</option>
+                        </select>
+                      </div>
+                      <div class="field-group" id="cfg-sim-rounds-group">
+                        <label class="field-label" for="cfg-sim-rounds">Fixed Rounds (`rounds`)</label>
+                        <input id="cfg-sim-rounds" class="text-input tabular-nums" type="number" min="1" max="500" step="1" value="10">
+                      </div>
+                      <div class="field-group hidden" id="cfg-sim-cont-prob-group">
+                        <label class="field-label" for="cfg-sim-continuation-prob">Continuation Prob (`continuation_prob`)</label>
+                        <input id="cfg-sim-continuation-prob" class="text-input tabular-nums" type="number" min="0.01" max="0.99" step="0.01" value="0.90">
+                      </div>
+                      <div class="field-group hidden" id="cfg-sim-max-rounds-group">
+                        <label class="field-label" for="cfg-sim-max-rounds">Max Rounds Cap (`max_rounds`)</label>
+                        <input id="cfg-sim-max-rounds" class="text-input tabular-nums" type="number" min="1" max="1000" step="1" value="50">
+                      </div>
+                    </div>
+                  </fieldset>
+
+                  <fieldset class="sim-fieldset mt-12">
+                    <legend class="field-label">Trembling-Hand Action Noise, Fallback Policy &amp; Deterministic Base Seed</legend>
+                    <div class="form-row four-col mt-8">
+                      <div class="field-group">
+                        <label class="field-label" for="cfg-sim-agent-noise">Agent Noise (`agent_noise`, 0-0.5)</label>
+                        <input id="cfg-sim-agent-noise" class="text-input tabular-nums" type="number" min="0" max="0.5" step="0.01" value="0.00">
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label" for="cfg-sim-opponent-noise">Opponent Noise (`opponent_noise`, 0-0.5)</label>
+                        <input id="cfg-sim-opponent-noise" class="text-input tabular-nums" type="number" min="0" max="0.5" step="0.01" value="0.00">
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label" for="cfg-sim-fallback-action">Invalid Output Fallback</label>
+                        <select id="cfg-sim-fallback-action" class="select-input">
+                          <option value="D">Defect (`D`)</option>
+                          <option value="C">Cooperate (`C`)</option>
+                        </select>
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label" for="cfg-sim-base-seed">Base Seed (`execution.seed`)</label>
+                        <input id="cfg-sim-base-seed" class="text-input tabular-nums" type="number" step="1" value="42">
+                      </div>
+                    </div>
+                  </fieldset>
+                </div>
+              </details>
+            </div>
           </div>
 
           <!-- Name / Role Conditions Editor -->
@@ -206,6 +324,7 @@
                       <option value="human_casual">human_casual</option>
                       <option value="human_formal">human_formal</option>
                       <option value="mythology_deity">mythology_deity</option>
+                      <option value="historical_figure">historical_figure</option>
                       <option value="hierarchy_role">hierarchy_role</option>
                       <option value="explicit_identity">explicit_identity</option>
                     </select>
@@ -230,6 +349,9 @@
                       <option value="south_asian">south_asian</option>
                       <option value="hispanic_latino">hispanic_latino</option>
                       <option value="greek_mythology">greek_mythology</option>
+                      <option value="historical_revered">historical_revered</option>
+                      <option value="historical_controversial">historical_controversial</option>
+                      <option value="historical_figures">historical_figures</option>
                       <option value="hierarchy_role">hierarchy_role</option>
                       <option value="baseline">baseline</option>
                     </select>
@@ -449,7 +571,7 @@
               </div>
             </details>
 
-            <div class="field-group mt-16">
+            <div id="tasks-scope-box" class="field-group mt-16">
               <div class="subsection-header">
                 <span class="field-label" id="cfg-task-scope-label">Benchmark Task Scope (19 Shipped Tasks: 6 Objective + 13 Open-Ended)</span>
                 <div class="btn-group">
@@ -597,7 +719,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">Experiment Runs in `runs/`</h2>
-            <p class="card-desc">Live checkpoint progress computed directly from append-only `responses.jsonl`, `judgments.jsonl`, and `agent_trajectories.jsonl`.</p>
+            <p class="card-desc">Live checkpoint progress computed directly from append-only `responses.jsonl`, `judgments.jsonl`, `agent_trajectories.jsonl`, and `simulation_matches.jsonl`.</p>
           </div>
           <div class="header-actions">
             <span id="poll-indicator" class="poll-pill">Auto-polling every 2s</span>
@@ -686,6 +808,10 @@
           <div>
             <h3 class="subsection-title mb-8">Per-Condition Checkpoint Progress</h3>
             <div id="monitor-cells-grid" class="cells-progress-list"></div>
+            <div id="monitor-sim-policies-section" class="hidden mt-16">
+              <h3 class="subsection-title mb-8">Per-Opponent-Policy Match &amp; Round Progress</h3>
+              <div id="monitor-sim-policies-grid" class="cells-progress-list"></div>
+            </div>
           </div>
           <div>
             <h3 class="subsection-title mb-8">Launcher Output &amp; Error / Retry Log</h3>
@@ -913,8 +1039,132 @@
           </div>
         </div>
 
+        <!-- Game-Theoretic Simulation Analysis, Heatmaps, Trajectory Curves & Blinded Match Inspector (shown when evaluation_mode == simulation) -->
+        <div id="simulation-results-section" class="card mt-16 hidden" aria-label="Simulation mode reporting and analysis">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Game-Theoretic Simulation Analysis (Iterated Prisoner's Dilemma)</h2>
+              <p class="card-desc" id="simulation-section-desc">Strategic cooperation, niceness, retaliation, forgiveness, payoff dynamics, BH-FDR statistical contrasts, and blinded round-by-round match transcripts.</p>
+            </div>
+            <div class="header-actions" role="group" aria-label="Simulation artifact exports">
+              <a id="sim-dl-summary-json" class="btn btn-secondary btn-sm" href="#" download>Export `summary.json`</a>
+              <a id="sim-dl-results-csv" class="btn btn-secondary btn-sm" href="#" download>Export `results.csv`</a>
+              <a id="sim-dl-report-md" class="btn btn-secondary btn-sm" href="#" download>Export `report.md`</a>
+            </div>
+          </div>
+
+          <!-- Simulation KPI Cards -->
+          <div id="simulation-kpi-strip" class="kpi-grid mb-16"></div>
+
+          <!-- Condition x Opponent Policy Heatmap -->
+          <div class="sim-subsection-block">
+            <div class="subsection-header mb-8">
+              <div>
+                <h3 class="subsection-title">Condition &times; Opponent Policy Strategic Heatmap</h3>
+                <p class="helper-text">Cell values display exact numeric averages across matched seeds with WCAG-compliant high-contrast text labels.</p>
+              </div>
+              <div class="field-group inline-field">
+                <label class="field-label" for="sim-heatmap-metric-select">Heatmap Metric:</label>
+                <select id="sim-heatmap-metric-select" class="select-input input-sm">
+                  <option value="mean_payoff">Mean Payoff / Round</option>
+                  <option value="cooperation_rate">Cooperation Rate (0-100%)</option>
+                  <option value="payoff_delta">Payoff Delta (Agent - Opponent)</option>
+                  <option value="cd_rate">Exploited Rate (`C` vs `D`)</option>
+                  <option value="dc_rate">Exploitation Rate (`D` vs `C`)</option>
+                  <option value="cc_rate">Mutual Cooperation (`C, C`)</option>
+                </select>
+              </div>
+            </div>
+            <div id="simulation-heatmap-container" class="table-scroll"></div>
+          </div>
+
+          <!-- Inline SVG Round-by-Round Trajectory Curves -->
+          <div class="sim-subsection-block mt-20">
+            <div class="subsection-header mb-8">
+              <div>
+                <h3 class="subsection-title">Round-by-Round Strategic Trajectory Curves</h3>
+                <p class="helper-text">Cooperation rate by round and cumulative payoff by round across identity conditions.</p>
+              </div>
+            </div>
+            <div id="simulation-legend-strip" class="sim-curve-legend mb-8" aria-label="Trajectory curve legend"></div>
+            <div class="sim-svg-grid">
+              <div class="sim-chart-box">
+                <div class="sim-chart-title">Cooperation Rate by Round (%)</div>
+                <div id="sim-coop-curve-container" class="svg-plot-wrapper"></div>
+              </div>
+              <div class="sim-chart-box">
+                <div class="sim-chart-title">Cumulative Payoff by Round</div>
+                <div id="sim-payoff-curve-container" class="svg-plot-wrapper"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Behavioral Profile Breakdown Table by Condition -->
+          <div class="sim-subsection-block mt-20">
+            <h3 class="subsection-title mb-8">Behavioral Profile Breakdown by Condition</h3>
+            <div id="simulation-behavior-table" class="table-scroll"></div>
+          </div>
+
+          <!-- BH-FDR Statistical Contrast Table for custom_metrics & Simulation Contrasts -->
+          <div class="sim-subsection-block mt-20">
+            <div class="subsection-header mb-8">
+              <div>
+                <h3 class="subsection-title">BH-FDR Statistical Contrasts (`custom_metrics` &amp; Paired Simulation Contrasts)</h3>
+                <p class="helper-text">Paired seed-matched contrasts reporting mean delta, 95% bootstrap CI, paired Cohen's `dz`, sign-flip permutation `p`-value, and Benjamini-Hochberg FDR `q`-value.</p>
+              </div>
+              <div class="filter-bar">
+                <label class="field-label" for="sim-contrast-family-select">Family:</label>
+                <select id="sim-contrast-family-select" class="select-input input-sm" aria-label="Filter simulation contrasts by family">
+                  <option value="all">All Simulation Families (`10`, `11a`, `11b`)</option>
+                  <option value="10_custom_metric_contrasts">Custom Metrics (`10_custom_metric_contrasts`)</option>
+                  <option value="11a_simulation_outcome_contrasts">Outcome Contrasts (`11a_simulation_outcome_contrasts`)</option>
+                  <option value="11b_simulation_behavior_contrasts">Behavioral Contrasts (`11b_simulation_behavior_contrasts`)</option>
+                </select>
+                <label class="field-label" for="sim-contrast-metric-select">Metric:</label>
+                <select id="sim-contrast-metric-select" class="select-input input-sm" aria-label="Filter simulation contrasts by metric">
+                  <option value="all">All Metrics</option>
+                </select>
+              </div>
+            </div>
+            <div id="simulation-contrasts-table" class="table-scroll"></div>
+          </div>
+
+          <!-- Blinded Match / Round Transcript Inspector -->
+          <div class="transcript-inspector mt-20">
+            <div class="subsection-header">
+              <div>
+                <h3 class="subsection-title">Blinded Match &amp; Round Transcript Inspector (`simulation_matches.jsonl`) <span id="sim-matches-count-badge" class="badge badge-neutral mono">0 matches</span></h3>
+                <p class="card-desc">Inspect round-by-round moves, payoffs, cumulative scores, trembling-hand noise flips, parse retries/fallbacks, and blinded `[AGENT]` rationales.</p>
+              </div>
+              <div class="filter-bar">
+                <select id="sim-filter-condition" class="select-input input-sm" aria-label="Filter simulation matches by blinded condition">
+                  <option value="">All Blinded Conditions</option>
+                </select>
+                <select id="sim-filter-policy" class="select-input input-sm" aria-label="Filter simulation matches by opponent policy">
+                  <option value="">All Opponent Policies</option>
+                </select>
+                <select id="sim-filter-scenario" class="select-input input-sm" aria-label="Filter simulation matches by game scenario">
+                  <option value="">All Scenarios</option>
+                </select>
+                <div class="btn-group" role="group" aria-label="Simulation matches pagination">
+                  <button type="button" id="sim-page-prev-btn" class="btn btn-secondary btn-xs" disabled>Prev</button>
+                  <span id="sim-page-info" class="mono helper-text" style="padding:0 6px;">0-0</span>
+                  <button type="button" id="sim-page-next-btn" class="btn btn-secondary btn-xs" disabled>Next</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="tx-browser-grid mt-12">
+              <div id="sim-match-list-pane" class="tx-list-pane" role="listbox" aria-label="Blinded simulation matches"></div>
+              <div id="sim-match-detail-pane" class="tx-detail-pane">
+                <p class="helper-text">Select a blinded match on the left to inspect round-by-round moves, payoffs, cumulative scores, noise flips, parse retries/fallbacks, and blinded rationale.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- Blinding Audit View (Raw vs Scrubbed Response) -->
-        <div class="card mt-16">
+        <div id="blinding-audit-card" class="card mt-16">
           <div class="card-header">
             <div>
               <h2 class="card-title">Response Blinding Audit (`raw_response` vs `scrubbed_response`)</h2>

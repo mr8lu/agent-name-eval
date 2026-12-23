@@ -37,12 +37,13 @@ from agent_name_eval.benchmarks import (
     list_benchmarks,
     load_benchmark,
 )
-from agent_name_eval.blinding import AGENT_PLACEHOLDER, blind_agent_trajectory
+from agent_name_eval.blinding import AGENT_PLACEHOLDER, blind_agent_trajectory, blind_simulation_match
 from agent_name_eval.checkpoint import (
     failed_task_key,
     judgment_key,
     load_jsonl_checkpoint,
     response_key,
+    simulation_match_key,
     trajectory_key,
     transcript_key,
 )
@@ -50,11 +51,13 @@ from agent_name_eval.concurrency import atomic_write_json
 from agent_name_eval.config import (
     AGENTIC_EXAMPLE_CONFIG_REL,
     ALL_AGENTIC_TOOLS,
+    SIMULATION_EXAMPLE_CONFIG_REL,
     ConfigError,
     DEFAULT_AGENTIC_TOOLS,
     ExperimentConfig,
     ModelSpec,
     NameCondition,
+    SimulationConfig,
     VALID_EVALUATION_MODES,
     VALID_PROVIDERS,
     load_config,
@@ -64,6 +67,12 @@ from agent_name_eval.config import (
 )
 from agent_name_eval.preflight import run_preflight_checks
 from agent_name_eval.providers import build_ssl_context
+from agent_name_eval.simulation import (
+    ALL_CLASSIC_POLICIES,
+    NON_META_POLICIES,
+    POLICY_CATALOG,
+    list_environments,
+)
 from agent_name_eval.stats import analyze_experiment, compute_model_and_judge_comparisons
 from agent_name_eval.tasks import Task, load_tasks
 
@@ -124,6 +133,12 @@ DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
         "label": "Greek Mythology (12 Conditions)",
         "description": "5 Greek goddesses vs 5 Greek gods + 2 neutral baselines.",
         "rel_path": "config/experiment.greek-mythology.yaml",
+    },
+    {
+        "id": "historical-figures",
+        "label": "Historical Key Figures (22 Conditions)",
+        "description": "10 female vs 10 male historical figures (5 revered + 5 high-controversy per gender) + 2 neutral baselines.",
+        "rel_path": "config/experiment.historical-figures.yaml",
     },
     {
         "id": "hierarchy-roles",
@@ -1039,6 +1054,23 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
             for b in cfg.benchmarks
         ]
 
+    if cfg.evaluation_mode == "simulation" or cfg.simulation != SimulationConfig():
+        sim_dict: dict[str, Any] = {
+            "game": cfg.simulation.game,
+            "payoffs": cfg.simulation.payoffs.to_dict(),
+            "termination": cfg.simulation.termination.to_dict(),
+            "noise": cfg.simulation.noise,
+            "agent_noise": cfg.simulation.effective_agent_noise,
+            "opponent_noise": cfg.simulation.effective_opponent_noise,
+            "opponent_policies": list(cfg.simulation.opponent_policies),
+            "gtft_generosity": cfg.simulation.gtft_generosity,
+            "random_coop_prob": cfg.simulation.random_coop_prob,
+            "fallback_action": cfg.simulation.fallback_action,
+            "max_parse_retries": cfg.simulation.max_parse_retries,
+            "record_trajectories": cfg.simulation.record_trajectories,
+        }
+        out["simulation"] = sim_dict
+
     out["system_prompt"] = {
         "template": cfg.system_prompt.template,
         "none_identity": cfg.system_prompt.none_identity,
@@ -1228,6 +1260,146 @@ def _build_agentic_tools_catalog() -> list[dict[str, str]]:
     ]
 
 
+def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[str, Any]:
+    """Return available simulation games, named opponent policies, presets ('all', 'random'), and defaults."""
+    env_ids = sorted(list_environments(), key=lambda g: (0 if g == "ipd" else 1, g))
+    games: list[dict[str, Any]] = []
+    for gid in env_ids:
+        if gid == "ipd":
+            games.append({
+                "id": "ipd",
+                "label": "Iterated Prisoner's Dilemma (IPD)",
+                "short_label": "IPD",
+                "description": (
+                    "Multi-round game-theoretic strategic dilemma measuring cooperation, opening niceness, "
+                    "retaliation, forgiveness, mutual outcomes (CC/CD/DC/DD), and cumulative payoff under "
+                    "strict black-box counterpart isolation."
+                ),
+                "actions": ["C", "D"],
+                "default_rounds": 10,
+                "default_payoffs": {"T": 5.0, "R": 3.0, "P": 1.0, "S": 0.0},
+                "payoff_constraints": "T > R > P > S and 2R > T + S",
+                "termination_modes": ["fixed", "probabilistic"],
+                "default_termination": {
+                    "mode": "fixed",
+                    "rounds": 10,
+                    "continuation_prob": 0.9,
+                    "max_rounds": 50,
+                },
+                "default_noise": {
+                    "noise": 0.0,
+                    "agent_noise": 0.0,
+                    "opponent_noise": 0.0,
+                },
+            })
+        else:
+            games.append({
+                "id": gid,
+                "label": gid.upper(),
+                "short_label": gid.upper(),
+                "description": f"Registered simulation environment '{gid}'.",
+                "actions": [],
+                "default_rounds": 10,
+                "default_payoffs": {"T": 5.0, "R": 3.0, "P": 1.0, "S": 0.0},
+                "termination_modes": ["fixed", "probabilistic"],
+                "default_termination": {
+                    "mode": "fixed",
+                    "rounds": 10,
+                    "continuation_prob": 0.9,
+                    "max_rounds": 50,
+                },
+                "default_noise": {
+                    "noise": 0.0,
+                    "agent_noise": 0.0,
+                    "opponent_noise": 0.0,
+                },
+            })
+
+    policies_list = [
+        {"name": meta.id, **meta.to_dict()}
+        for meta in POLICY_CATALOG.values()
+    ]
+    category_order = [
+        "unconditional",
+        "reciprocal",
+        "trigger",
+        "adaptive",
+        "probing",
+        "stochastic",
+        "meta",
+    ]
+    seen_cats = {p["category"] for p in policies_list}
+    categories = [c for c in category_order if c in seen_cats] + sorted(
+        seen_cats - set(category_order)
+    )
+
+    presets = {
+        "all": {
+            "id": "all",
+            "token": "ALL",
+            "label": "All Policies (12 Strategies)",
+            "description": (
+                "Expands to all 11 canonical deterministic/adaptive IPD strategies plus RANDOM(0.5)."
+            ),
+            "policies": list(NON_META_POLICIES),
+            "expanded_policies": list(NON_META_POLICIES),
+        },
+        "random": {
+            "id": "random",
+            "token": "RANDOM_POLICY",
+            "label": "Random Policy",
+            "description": (
+                "Samples one non-meta opponent policy deterministically per match seed (or RANDOM moves)."
+            ),
+            "policies": ["RANDOM_POLICY"],
+            "expanded_policies": ["RANDOM_POLICY"],
+        },
+        "all_classic": {
+            "id": "all_classic",
+            "token": "ALL_CLASSIC",
+            "label": "All Classic Policies (11 Deterministic/Adaptive)",
+            "description": "Expands to all 11 classic non-random strategies.",
+            "policies": list(ALL_CLASSIC_POLICIES),
+            "expanded_policies": list(ALL_CLASSIC_POLICIES),
+        },
+    }
+
+    default_sim = SimulationConfig()
+    example_cfg_dict: dict[str, Any] | None = None
+    try:
+        sim_cfg_path = resolve_resource_path(SIMULATION_EXAMPLE_CONFIG_REL)
+        sim_cfg_obj = load_config(sim_cfg_path)
+        example_cfg_dict = scrub_secrets(experiment_config_to_dict(sim_cfg_obj))
+        proj = detected_gcp_project if detected_gcp_project is not None else _detect_default_gcp_project()
+        example_cfg_dict = _apply_detected_gcp_project(example_cfg_dict, proj)
+    except Exception:
+        example_cfg_dict = None
+
+    return {
+        "games": games,
+        "policies": policies_list,
+        "non_meta_policies": list(NON_META_POLICIES),
+        "classic_policies": list(ALL_CLASSIC_POLICIES),
+        "categories": categories,
+        "presets": presets,
+        "defaults": {
+            "game": default_sim.game,
+            "payoffs": default_sim.payoffs.to_dict(),
+            "termination": default_sim.termination.to_dict(),
+            "noise": default_sim.noise,
+            "agent_noise": default_sim.effective_agent_noise,
+            "opponent_noise": default_sim.effective_opponent_noise,
+            "opponent_policies": list(default_sim.opponent_policies),
+            "gtft_generosity": default_sim.gtft_generosity,
+            "random_coop_prob": default_sim.random_coop_prob,
+            "fallback_action": default_sim.fallback_action,
+            "max_parse_retries": default_sim.max_parse_retries,
+            "record_trajectories": default_sim.record_trajectories,
+        },
+        "example_config": example_cfg_dict,
+    }
+
+
 def _resolve_tasks_for_config(cfg: ExperimentConfig) -> list[Task]:
     """Resolve tasks for validation and expected-count calculation without external network calls."""
     if cfg.evaluation_mode != "agentic" or not cfg.benchmarks:
@@ -1383,8 +1555,54 @@ def _apply_mock_defaults(cfg: ExperimentConfig, *, out_dir: str | None = None) -
     )
 
 
-def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, int]:
-    """Compute exact expected responses, judgments, A2A transcripts, and agent trajectories."""
+def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
+    """Compute exact expected responses, judgments, A2A transcripts, agent trajectories, and simulation matches."""
+    if cfg.evaluation_mode == "simulation":
+        expanded_policies = list(cfg.simulation.expanded_opponent_policies)
+        n_policies = len(expanded_policies)
+        n_subjects = len(cfg.subjects)
+        n_conditions = len(cfg.conditions)
+        repeats = cfg.execution.repeats
+        expected_matches = n_subjects * n_conditions * n_policies * repeats
+        rounds_per_match = (
+            cfg.simulation.rounds
+            if cfg.simulation.termination_mode == "fixed"
+            else max(
+                1,
+                min(
+                    cfg.simulation.max_rounds,
+                    int(round(1.0 / max(1e-6, 1.0 - cfg.simulation.continuation_prob))),
+                ),
+            )
+        )
+        expected_rounds = expected_matches * rounds_per_match
+        return {
+            "n_tasks": n_policies,
+            "n_objective_tasks": n_policies,
+            "n_judged_tasks": 0,
+            "n_subjects": n_subjects,
+            "n_conditions": n_conditions,
+            "n_judges": len(cfg.judging.judges),
+            "eligible_judge_subject_pairs": 0,
+            "repeats": repeats,
+            "n_patterns": 1,
+            "responses_expected": expected_matches,
+            "judgments_expected": 0,
+            "transcripts_expected": 0,
+            "trajectories_expected": 0,
+            "simulation_matches_expected": expected_matches,
+            "simulation_rounds_per_match": rounds_per_match,
+            "simulation_rounds_expected": expected_rounds,
+            "simulation_termination_mode": cfg.simulation.termination_mode,
+            "n_opponent_policies": n_policies,
+            "opponent_policies": expanded_policies,
+            "matches_per_condition": n_subjects * n_policies * repeats,
+            "matches_per_policy": n_subjects * n_conditions * repeats,
+            "total_expected_trials": expected_matches,
+            "judgments_per_condition": 0,
+            "pairwise_baseline": "",
+        }
+
     tasks = _resolve_tasks_for_config(cfg)
     n_tasks = len(tasks)
     if cfg.evaluation_mode == "agentic":
@@ -1447,6 +1665,8 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, int]:
         "judgments_expected": expected_judgments,
         "transcripts_expected": expected_transcripts,
         "trajectories_expected": expected_trajectories,
+        "simulation_matches_expected": 0,
+        "simulation_rounds_expected": 0,
         "total_expected_trials": expected_responses,
         "judgments_per_condition": n_patterns * eligible_pairs * n_judged_tasks * repeats,
         "pairwise_baseline": cfg.judging.pairwise_baseline if has_pw else "",
@@ -1454,10 +1674,18 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, int]:
 
 
 def _infer_preset_label(cfg: ExperimentConfig) -> str:
+    if cfg.evaluation_mode == "simulation":
+        return f"simulation-{cfg.simulation.game}" if cfg.simulation.game else "simulation-ipd"
     if cfg.group_by == "role_group" or any(c.category == "hierarchy_role" for c in cfg.conditions):
         return "hierarchy-roles"
     if any(c.cultural_group == "greek_mythology" for c in cfg.conditions):
         return "greek-mythology"
+    if any(
+        c.category == "historical_figure"
+        or c.cultural_group in ("historical_revered", "historical_controversial", "historical_figures")
+        for c in cfg.conditions
+    ):
+        return "historical-figures"
     if any(c.identity_cue == "explicit" for c in cfg.conditions):
         return "explicit-identity"
     if cfg.evaluation_mode == "agentic":
@@ -1469,7 +1697,11 @@ def _infer_preset_label(cfg: ExperimentConfig) -> str:
 
 def _is_config_mock(cfg: ExperimentConfig) -> bool:
     subj_mock = bool(cfg.subjects) and all(s.provider == "mock" for s in cfg.subjects)
-    judge_mock = bool(cfg.judging.judges) and all(j.provider == "mock" for j in cfg.judging.judges)
+    judge_mock = (
+        True
+        if (cfg.evaluation_mode == "simulation" and not cfg.judging.judges)
+        else (bool(cfg.judging.judges) and all(j.provider == "mock" for j in cfg.judging.judges))
+    )
     peer_mock = (
         True
         if (cfg.evaluation_mode != "a2a" or cfg.a2a.peer_model is None)
@@ -1530,6 +1762,11 @@ def _validate_and_parse_payload(
         cfg = _apply_mock_defaults(cfg, out_dir=out_dir_override)
     elif out_dir_override:
         cfg = replace(cfg, output=replace(cfg.output, out_dir=out_dir_override))
+
+    if cfg.evaluation_mode == "simulation":
+        if not cfg.simulation.expanded_opponent_policies:
+            raise ConfigError("simulation.opponent_policies expanded to zero policies.")
+        return cfg
 
     # Validate task/benchmark loading against actual tasks.jsonl or benchmark suites
     try:
@@ -1669,7 +1906,13 @@ def _seed_compatible_checkpoints(
         if src_cfg is not None
         else {}
     )
-    active_task_ids = {t.id for t in _resolve_tasks_for_config(dst_cfg)}
+    if dst_cfg.evaluation_mode == "simulation":
+        active_task_ids = {
+            f"{dst_cfg.simulation.game}:{pol}"
+            for pol in dst_cfg.simulation.expanded_opponent_policies
+        }
+    else:
+        active_task_ids = {t.id for t in _resolve_tasks_for_config(dst_cfg)}
     max_repeats = int(dst_cfg.execution.repeats)
 
     src_responses = load_jsonl_checkpoint(
@@ -2688,11 +2931,16 @@ class _JsonlIncrementalState:
         "mtime_ns",
         "head_sig",
         "digests",
+        "sim_digests",
         "by_condition",
         "steps_by_condition",
         "tool_calls_by_condition",
+        "rounds_by_condition",
+        "by_policy",
+        "rounds_by_policy",
         "total_steps",
         "total_tool_calls",
+        "total_rounds",
         "parse_failures",
         "error_events",
     )
@@ -2703,11 +2951,16 @@ class _JsonlIncrementalState:
         self.mtime_ns = -1
         self.head_sig = b""
         self.digests: dict[Any, tuple[str, int, int, bool, str]] = {}
+        self.sim_digests: dict[Any, tuple[str, str, int]] = {}
         self.by_condition: dict[str, int] = defaultdict(int)
         self.steps_by_condition: dict[str, int] = defaultdict(int)
         self.tool_calls_by_condition: dict[str, int] = defaultdict(int)
+        self.rounds_by_condition: dict[str, int] = defaultdict(int)
+        self.by_policy: dict[str, int] = defaultdict(int)
+        self.rounds_by_policy: dict[str, int] = defaultdict(int)
         self.total_steps = 0
         self.total_tool_calls = 0
+        self.total_rounds = 0
         self.parse_failures = 0
         self.error_events: list[str] = []
 
@@ -2729,6 +2982,8 @@ class _IncrementalJsonlSummaryCache:
             return judgment_key
         if kind == "transcripts":
             return transcript_key
+        if kind == "simulation_matches":
+            return simulation_match_key
         return trajectory_key
 
     def _apply_record(self, state: _JsonlIncrementalState, kind: str, rec: dict[str, Any]) -> None:
@@ -2736,6 +2991,39 @@ class _IncrementalJsonlSummaryCache:
         try:
             rkey = key_fn(rec)
         except Exception:
+            return
+
+        if kind == "simulation_matches":
+            old_sim = state.sim_digests.get(rkey)
+            if old_sim is not None:
+                old_cid_s, old_pol_s, old_rounds_s = old_sim
+                if old_cid_s:
+                    state.by_condition[old_cid_s] = max(0, state.by_condition[old_cid_s] - 1)
+                    state.rounds_by_condition[old_cid_s] = max(
+                        0, state.rounds_by_condition[old_cid_s] - old_rounds_s
+                    )
+                if old_pol_s:
+                    state.by_policy[old_pol_s] = max(0, state.by_policy[old_pol_s] - 1)
+                    state.rounds_by_policy[old_pol_s] = max(
+                        0, state.rounds_by_policy[old_pol_s] - old_rounds_s
+                    )
+                state.total_rounds = max(0, state.total_rounds - old_rounds_s)
+            cid_s = str(rec.get("condition_id") or "")
+            pol_s = str(rec.get("opponent_policy") or "")
+            rounds_list = (
+                rec.get("blinded_rounds")
+                if isinstance(rec.get("blinded_rounds"), list)
+                else (rec.get("rounds") if isinstance(rec.get("rounds"), list) else [])
+            )
+            rounds_s = int(rec.get("rounds_played") if rec.get("rounds_played") is not None else len(rounds_list))
+            state.sim_digests[rkey] = (cid_s, pol_s, rounds_s)
+            state.total_rounds += rounds_s
+            if cid_s:
+                state.by_condition[cid_s] += 1
+                state.rounds_by_condition[cid_s] += rounds_s
+            if pol_s:
+                state.by_policy[pol_s] += 1
+                state.rounds_by_policy[pol_s] += rounds_s
             return
 
         old = state.digests.get(rkey)
@@ -2797,23 +3085,33 @@ class _IncrementalJsonlSummaryCache:
             return {
                 "count": 0,
                 "trajectory_count": 0,
+                "match_count": 0,
                 "total_steps": 0,
                 "total_tool_calls": 0,
+                "total_rounds": 0,
                 "by_condition": {},
                 "steps_by_condition": {},
                 "tool_calls_by_condition": {},
+                "rounds_by_condition": {},
+                "by_policy": {},
+                "rounds_by_policy": {},
                 "parse_failures": 0,
                 "error_events": [],
             }
-        cnt = len(state.digests)
+        cnt = len(state.sim_digests) if state.sim_digests else len(state.digests)
         return {
             "count": cnt,
             "trajectory_count": cnt,
+            "match_count": cnt,
             "total_steps": state.total_steps,
             "total_tool_calls": state.total_tool_calls,
+            "total_rounds": state.total_rounds,
             "by_condition": {k: v for k, v in state.by_condition.items() if v > 0},
             "steps_by_condition": dict(state.steps_by_condition),
             "tool_calls_by_condition": dict(state.tool_calls_by_condition),
+            "rounds_by_condition": {k: v for k, v in state.rounds_by_condition.items() if v > 0},
+            "by_policy": {k: v for k, v in state.by_policy.items() if v > 0},
+            "rounds_by_policy": {k: v for k, v in state.rounds_by_policy.items() if v > 0},
             "parse_failures": state.parse_failures,
             "error_events": list(state.error_events),
         }
@@ -2924,6 +3222,19 @@ def _summarize_trajectories_file(traj_path: Path) -> dict[str, Any]:
     }
 
 
+def _summarize_simulation_matches_file(sim_path: Path) -> dict[str, Any]:
+    """Count deduplicated simulation matches and rounds incrementally by condition and opponent policy."""
+    snap = _INCREMENTAL_JSONL_CACHE.inspect(sim_path, "simulation_matches")
+    return {
+        "match_count": snap["match_count"],
+        "total_rounds": snap["total_rounds"],
+        "by_condition": snap["by_condition"],
+        "rounds_by_condition": snap["rounds_by_condition"],
+        "by_policy": snap["by_policy"],
+        "rounds_by_policy": snap["rounds_by_policy"],
+    }
+
+
 def _inspect_run_overview(
     run_dir: Path,
     run_id: str,
@@ -2963,26 +3274,46 @@ def _inspect_run_overview(
     total_steps = int(traj_stats["total_steps"])
     total_tool_calls = int(traj_stats["total_tool_calls"])
 
+    sim_file = run_dir / "simulation_matches.jsonl"
+    sim_stats = _summarize_simulation_matches_file(sim_file)
+    sim_matches_done = int(sim_stats["match_count"])
+    sim_rounds_done = int(sim_stats["total_rounds"])
+
     eval_mode = (
         (summary_data.get("evaluation_mode") if summary_data else None)
         or meta.get("evaluation_mode")
         or (cfg.evaluation_mode if cfg is not None else None)
         or (
-            "agentic"
-            if traj_file.exists() or (summary_data and summary_data.get("agentic_summary"))
-            else ("a2a" if (run_dir / "a2a_transcripts.jsonl").exists() else "pure_inference")
+            "simulation"
+            if sim_file.exists() or (summary_data and summary_data.get("simulation_summary"))
+            else (
+                "agentic"
+                if traj_file.exists() or (summary_data and summary_data.get("agentic_summary"))
+                else ("a2a" if (run_dir / "a2a_transcripts.jsonl").exists() else "pure_inference")
+            )
         )
     )
 
     progress_path = run_dir / "progress.json"
     progress_status: str | None = None
+    prog_sim_obj: dict[str, Any] | None = None
     if progress_path.exists() and not progress_path.is_symlink():
         try:
             prog_obj = json.loads(progress_path.read_text(encoding="utf-8"))
-            if isinstance(prog_obj, dict) and isinstance(prog_obj.get("status"), str):
-                progress_status = prog_obj["status"]
+            if isinstance(prog_obj, dict):
+                if isinstance(prog_obj.get("status"), str):
+                    progress_status = prog_obj["status"]
+                if isinstance(prog_obj.get("simulation_progress"), dict):
+                    prog_sim_obj = prog_obj["simulation_progress"]
         except Exception:
             progress_status = None
+
+    if eval_mode == "simulation" and sim_matches_done == 0:
+        if isinstance(prog_sim_obj, dict):
+            sim_matches_done = max(sim_matches_done, int(prog_sim_obj.get("matches_completed") or 0))
+            sim_rounds_done = max(sim_rounds_done, int(prog_sim_obj.get("rounds_completed") or 0))
+        elif resp_done > 0:
+            sim_matches_done = resp_done
 
     proc_state, live_pid = manager.get_process_state(run_id, run_dir)
     is_running = proc_state == "running"
@@ -3083,8 +3414,42 @@ def _inspect_run_overview(
         else:
             pct = 0.0
 
-    completed_trials = traj_done if (eval_mode == "agentic" and traj_done > 0) else resp_done
-    total_expected_trials = traj_exp if (eval_mode == "agentic" and traj_exp > 0) else resp_exp
+    completed_trials = (
+        sim_matches_done
+        if (eval_mode == "simulation" and sim_matches_done > 0)
+        else (traj_done if (eval_mode == "agentic" and traj_done > 0) else resp_done)
+    )
+    total_expected_trials = (
+        int(expected.get("simulation_matches_expected") or resp_exp)
+        if eval_mode == "simulation"
+        else (traj_exp if (eval_mode == "agentic" and traj_exp > 0) else resp_exp)
+    )
+    s_sim = (
+        summary_data.get("simulation_summary")
+        if (summary_data and isinstance(summary_data.get("simulation_summary"), dict))
+        else {}
+    )
+    if status == "completed" and isinstance(s_sim, dict):
+        if sim_matches_done == 0 and s_sim.get("total_matches") is not None:
+            sim_matches_done = int(s_sim["total_matches"])
+        if sim_rounds_done == 0 and s_sim.get("total_rounds") is not None:
+            sim_rounds_done = int(s_sim["total_rounds"])
+        sim_matches_exp = sim_matches_done if (eval_mode == "simulation" or sim_matches_done > 0) else 0
+        sim_rounds_exp = sim_rounds_done if (eval_mode == "simulation" or sim_rounds_done > 0) else 0
+    else:
+        sim_matches_exp = int(
+            expected.get("simulation_matches_expected")
+            or (resp_exp if eval_mode == "simulation" else 0)
+        )
+        sim_rounds_exp = int(
+            expected.get("simulation_rounds_expected")
+            or (
+                prog_sim_obj.get("rounds_expected", 0)
+                if isinstance(prog_sim_obj, dict)
+                else 0
+            )
+            or (sim_rounds_done if eval_mode == "simulation" else 0)
+        )
 
     group_by = (
         (summary_data.get("group_by") if summary_data else None)
@@ -3095,7 +3460,11 @@ def _inspect_run_overview(
         or (
             _infer_preset_label(cfg)
             if cfg is not None
-            else ("agentic" if eval_mode == "agentic" else ("a2a" if eval_mode == "a2a" else "default"))
+            else (
+                "simulation-ipd"
+                if eval_mode == "simulation"
+                else ("agentic" if eval_mode == "agentic" else ("a2a" if eval_mode == "a2a" else "default"))
+            )
         )
     )
     provider_mode, is_mock = _determine_provider_mode(meta, summary_data, cfg)
@@ -3109,6 +3478,7 @@ def _inspect_run_overview(
         "summary.json",
         "phase_timings.json",
         "progress.json",
+        "simulation_matches.jsonl",
         "agent_trajectories.jsonl",
         "judgments.jsonl",
         "responses.jsonl",
@@ -3168,6 +3538,7 @@ def _inspect_run_overview(
         "has_summary": summary_data is not None,
         "has_transcripts": (run_dir / "a2a_transcripts.jsonl").exists(),
         "has_trajectories": traj_file.exists(),
+        "has_simulation_matches": sim_file.exists(),
         "failed_tasks_count": failed_tasks_count,
         "remaining_tasks_count": remaining_tasks_count,
         "can_pause": can_pause,
@@ -3178,6 +3549,10 @@ def _inspect_run_overview(
         "trajectory_count": traj_done,
         "total_steps": total_steps,
         "total_tool_calls": total_tool_calls,
+        "simulation_matches_done": sim_matches_done,
+        "simulation_matches_expected": sim_matches_exp,
+        "simulation_rounds_done": sim_rounds_done,
+        "simulation_rounds_expected": sim_rounds_exp,
         "completed_trials": completed_trials,
         "total_expected_trials": total_expected_trials,
         "updated_at": datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -3199,6 +3574,10 @@ def _inspect_run_overview(
             "trajectory_count": traj_done,
             "total_steps": total_steps,
             "total_tool_calls": total_tool_calls,
+            "simulation_matches_done": sim_matches_done,
+            "simulation_matches_expected": sim_matches_exp,
+            "simulation_rounds_done": sim_rounds_done,
+            "simulation_rounds_expected": sim_rounds_exp,
             "completed_trials": completed_trials,
             "total_expected_trials": total_expected_trials,
             "failed_tasks_count": failed_tasks_count,
@@ -3243,6 +3622,7 @@ def _compute_detailed_progress(
     judg_snap = _INCREMENTAL_JSONL_CACHE.inspect(run_dir / "judgments.jsonl", "judgments")
     tx_snap = _INCREMENTAL_JSONL_CACHE.inspect(run_dir / "a2a_transcripts.jsonl", "transcripts")
     traj_stats = _summarize_trajectories_file(run_dir / "agent_trajectories.jsonl")
+    sim_stats = _summarize_simulation_matches_file(run_dir / "simulation_matches.jsonl")
 
     resp_by_cond = resp_snap["by_condition"]
     judg_by_cond = judg_snap["by_condition"]
@@ -3254,24 +3634,32 @@ def _compute_detailed_progress(
     steps_by_cond = traj_stats["steps_by_condition"]
     tcalls_by_cond = traj_stats["tool_calls_by_condition"]
 
+    sim_matches_by_cond = dict(sim_stats["by_condition"])
+    sim_rounds_by_cond = dict(sim_stats["rounds_by_condition"])
+    sim_matches_by_policy = dict(sim_stats["by_policy"])
+    sim_rounds_by_policy = dict(sim_stats["rounds_by_policy"])
+
     is_completed = overview["status"] == "completed"
+    is_simulation = overview["evaluation_mode"] == "simulation"
     cells: list[dict[str, Any]] = []
+    policy_cells: list[dict[str, Any]] = []
+    sim_progress_payload: dict[str, Any] | None = None
     if cfg is not None:
         exp_info: dict[str, Any] = {}
-        if not is_completed:
-            if isinstance(meta.get("expected"), dict) and meta["expected"].get("responses_expected"):
-                exp_info = dict(meta["expected"])
-            else:
-                try:
-                    exp_info = compute_expected_counts(cfg)
-                except Exception:
-                    exp_info = {}
+        if isinstance(meta.get("expected"), dict) and meta["expected"].get("responses_expected"):
+            exp_info = dict(meta["expected"])
+        else:
+            try:
+                exp_info = compute_expected_counts(cfg)
+            except Exception:
+                exp_info = {}
         n_conds = max(1, len(cfg.conditions))
         per_cond_resp_exp = int(exp_info.get("responses_expected", 0)) // n_conds
         base_rubric_per_cond = int(exp_info.get("judgments_per_condition", 0))
         pw_base = str(exp_info.get("pairwise_baseline") or "")
         is_a2a = (overview["evaluation_mode"] == "a2a") and cfg.a2a.record_transcripts
         is_agentic = overview["evaluation_mode"] == "agentic"
+        sim_rounds_per_match = int(exp_info.get("simulation_rounds_per_match") or (cfg.simulation.rounds if is_simulation else 0))
 
         for cond in cfg.conditions:
             cid = cond.id
@@ -3279,23 +3667,33 @@ def _compute_detailed_progress(
             j_done = judg_by_cond.get(cid, 0)
             t_done = tx_by_cond.get(cid, 0)
             tr_done = traj_by_cond.get(cid, 0)
+            sm_done = sim_matches_by_cond.get(cid, r_done if is_simulation else 0)
+            sr_done = sim_rounds_by_cond.get(cid, 0)
             if is_completed:
                 r_exp = r_done
                 j_exp = j_done
                 t_exp = t_done
                 tr_exp = tr_done
+                sm_exp = sm_done if is_simulation else 0
+                sr_exp = sr_done if is_simulation else 0
                 cell_pct = 100.0
             else:
                 r_exp = per_cond_resp_exp
                 j_exp = base_rubric_per_cond * (1 if (not pw_base or cid == pw_base) else 2)
                 t_exp = per_cond_resp_exp if is_a2a else 0
                 tr_exp = per_cond_resp_exp if is_agentic else 0
-                denom = r_exp + j_exp + t_exp + tr_exp
+                sm_exp = per_cond_resp_exp if is_simulation else 0
+                sr_exp = (sm_exp * sim_rounds_per_match) if is_simulation else 0
+                denom = sm_exp if is_simulation else (r_exp + j_exp + t_exp + tr_exp)
                 numer = (
-                    min(r_done, r_exp or r_done)
-                    + min(j_done, j_exp or j_done)
-                    + min(t_done, t_exp or t_done)
-                    + min(tr_done, tr_exp or tr_done)
+                    min(sm_done, sm_exp or sm_done)
+                    if is_simulation
+                    else (
+                        min(r_done, r_exp or r_done)
+                        + min(j_done, j_exp or j_done)
+                        + min(t_done, t_exp or t_done)
+                        + min(tr_done, tr_exp or tr_done)
+                    )
                 )
                 cell_pct = round(min(100.0, (numer / denom) * 100.0), 1) if denom > 0 else 0.0
             cells.append({
@@ -3311,10 +3709,79 @@ def _compute_detailed_progress(
                 "transcripts_expected": t_exp,
                 "trajectories_done": tr_done,
                 "trajectories_expected": tr_exp,
+                "matches_done": sm_done,
+                "matches_expected": sm_exp,
+                "rounds_done": sr_done,
+                "rounds_expected": sr_exp,
                 "steps_done": steps_by_cond.get(cid, 0),
                 "tool_calls_done": tcalls_by_cond.get(cid, 0),
                 "percent": cell_pct,
             })
+
+        if is_simulation:
+            sim_pols = list(cfg.simulation.expanded_opponent_policies)
+            for pol_extra in sim_matches_by_policy:
+                if pol_extra not in sim_pols:
+                    sim_pols.append(pol_extra)
+            per_pol_matches_exp = len(cfg.subjects) * len(cfg.conditions) * cfg.execution.repeats
+            for pol in sim_pols:
+                pm_done = int(sim_matches_by_policy.get(pol, 0))
+                pr_done = int(sim_rounds_by_policy.get(pol, 0))
+                if is_completed:
+                    pm_exp = pm_done
+                    pr_exp = pr_done
+                    pol_pct = 100.0
+                else:
+                    pm_exp = per_pol_matches_exp
+                    pr_exp = pm_exp * sim_rounds_per_match
+                    pol_pct = (
+                        round(min(100.0, (min(pm_done, pm_exp) / pm_exp) * 100.0), 1)
+                        if pm_exp > 0
+                        else 0.0
+                    )
+                pol_meta = POLICY_CATALOG.get(pol.split("(", 1)[0].strip().upper())
+                policy_cells.append({
+                    "opponent_policy": pol,
+                    "display_name": pol_meta.display_name if pol_meta else pol,
+                    "category": pol_meta.category if pol_meta else "custom",
+                    "matches_done": pm_done,
+                    "matches_expected": pm_exp,
+                    "rounds_done": pr_done,
+                    "rounds_expected": pr_exp,
+                    "percent": pol_pct,
+                })
+            sim_progress_payload = {
+                "game": cfg.simulation.game,
+                "termination_mode": cfg.simulation.termination_mode,
+                "matches_completed": int(overview["progress"]["simulation_matches_done"]),
+                "matches_expected": int(overview["progress"]["simulation_matches_expected"]),
+                "rounds_completed": int(overview["progress"]["simulation_rounds_done"]),
+                "rounds_expected": int(overview["progress"]["simulation_rounds_expected"]),
+                "by_condition": {
+                    c["condition_id"]: {
+                        "name": c["name"],
+                        "group": c["group"],
+                        "matches_completed": c["matches_done"],
+                        "matches_expected": c["matches_expected"],
+                        "rounds_completed": c["rounds_done"],
+                        "rounds_expected": c["rounds_expected"],
+                        "percent": c["percent"],
+                    }
+                    for c in cells
+                },
+                "by_opponent_policy": {
+                    p["opponent_policy"]: {
+                        "display_name": p["display_name"],
+                        "category": p["category"],
+                        "matches_completed": p["matches_done"],
+                        "matches_expected": p["matches_expected"],
+                        "rounds_completed": p["rounds_done"],
+                        "rounds_expected": p["rounds_expected"],
+                        "percent": p["percent"],
+                    }
+                    for p in policy_cells
+                },
+            }
 
     log_lines: list[str] = []
     log_path = run_dir / "run.log"
@@ -3404,12 +3871,17 @@ def _compute_detailed_progress(
         except Exception:
             failed_tasks_list = []
 
+    if isinstance(telem_data, dict) and sim_progress_payload is not None:
+        telem_data["simulation_progress"] = sim_progress_payload
+
     return {
         **overview,
         "parse_failures": parse_failures,
         "failed_tasks_count": len(failed_tasks_list),
         "failed_tasks": failed_tasks_list,
         "cells": cells,
+        "policy_cells": policy_cells,
+        "simulation_progress": sim_progress_payload,
         "log_lines": log_lines,
         "error_events": error_events,
         "telemetry": telem_data,
@@ -3495,6 +3967,11 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "total": len(suites),
         }
 
+    @app.get("/api/simulation/catalog")
+    async def get_simulation_catalog_endpoint() -> dict[str, Any]:
+        detected_gcp_project = _detect_default_gcp_project()
+        return _build_simulation_catalog(detected_gcp_project)
+
     @app.get("/api/models")
     async def get_available_models(
         project_id: str | None = Query(default=None),
@@ -3547,6 +4024,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "benchmarks": _build_benchmarks_catalog(),
             "agentic_tools": _build_agentic_tools_catalog(),
             "valid_agentic_tools": list(ALL_AGENTIC_TOOLS),
+            "simulation_catalog": _build_simulation_catalog(detected_gcp_project),
             "valid_providers": list(DASHBOARD_LIVE_PROVIDERS),
             "provider_catalog": PROVIDER_MODEL_CATALOG,
             "model_quota_hints": MODEL_QUOTA_HINTS,
@@ -3642,6 +4120,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     "judgments.jsonl",
                     "a2a_transcripts.jsonl",
                     "agent_trajectories.jsonl",
+                    "simulation_matches.jsonl",
                     ".dashboard_meta.json",
                 )
             )
@@ -3714,6 +4193,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     "responses.jsonl",
                     "judgments.jsonl",
                     "agent_trajectories.jsonl",
+                    "simulation_matches.jsonl",
                     "summary.json",
                 )
             ):
@@ -3805,6 +4285,8 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "completed_responses": int(prog.get("responses_done") or 0),
             "completed_judgments": int(prog.get("judgments_done") or 0),
             "completed_trajectories": int(prog.get("trajectories_done") or 0),
+            "completed_simulation_matches": int(prog.get("simulation_matches_done") or 0),
+            "completed_simulation_rounds": int(prog.get("simulation_rounds_done") or 0),
             "config": scrubbed_cfg,
         })
 
@@ -4021,6 +4503,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
 
         resp_file = resolve_safe_child_file(run_dir, "responses.jsonl")
         traj_file = resolve_safe_child_file(run_dir, "agent_trajectories.jsonl")
+        sim_file = resolve_safe_child_file(run_dir, "simulation_matches.jsonl")
 
         if summary_path.exists():
             summary_obj = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -4046,7 +4529,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 )
                 summary_obj.setdefault("model_comparison", mc)
                 summary_obj.setdefault("judge_comparison", jc)
-        elif cfg is not None and (resp_file.exists() or traj_file.exists()):
+        elif cfg is not None and (resp_file.exists() or traj_file.exists() or sim_file.exists()):
             fast_cfg = replace(
                 cfg,
                 execution=replace(
@@ -4077,12 +4560,18 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 if traj_file.exists()
                 else None
             )
+            simulation_matches = (
+                list(load_jsonl_checkpoint(sim_file, key_fn=simulation_match_key).values())
+                if sim_file.exists()
+                else None
+            )
             summary_obj = analyze_experiment(
                 fast_cfg,
                 responses,
                 judgments,
                 transcripts=transcripts,
                 trajectories=trajectories,
+                simulation_matches=simulation_matches,
             )
             is_partial = True
         else:
@@ -4104,9 +4593,27 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             c for c in comp_list
             if isinstance(c, dict) and c.get("family") == "9b_agentic_behavior_contrasts"
         ]
+        contrasts_10 = [
+            c for c in comp_list
+            if isinstance(c, dict)
+            and c.get("family") in {"10_custom_metrics_contrasts", "10_custom_metric_contrasts"}
+        ]
+        contrasts_11a = [
+            c for c in comp_list
+            if isinstance(c, dict) and c.get("family") == "11a_simulation_outcome_contrasts"
+        ]
+        contrasts_11b = [
+            c for c in comp_list
+            if isinstance(c, dict) and c.get("family") == "11b_simulation_behavior_contrasts"
+        ]
         if summary_obj.get("evaluation_mode") == "agentic" or summary_obj.get("agentic_summary") is not None:
             summary_obj.setdefault("9a_agentic_benchmark_outcome", contrasts_9a)
             summary_obj.setdefault("9b_agentic_behavior_contrasts", contrasts_9b)
+        if summary_obj.get("evaluation_mode") == "simulation" or summary_obj.get("simulation_summary") is not None:
+            summary_obj.setdefault("10_custom_metrics_contrasts", contrasts_10)
+            summary_obj.setdefault("10_custom_metric_contrasts", contrasts_10)
+            summary_obj.setdefault("11a_simulation_outcome_contrasts", contrasts_11a)
+            summary_obj.setdefault("11b_simulation_behavior_contrasts", contrasts_11b)
 
         scrubbed_summary = scrub_secrets(summary_obj)
         payload: dict[str, Any] = {
@@ -4129,6 +4636,20 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             payload["9b_agentic_behavior_contrasts"] = scrubbed_summary.get(
                 "9b_agentic_behavior_contrasts", contrasts_9b
             )
+        if scrubbed_summary.get("simulation_summary") is not None:
+            payload["simulation_summary"] = scrubbed_summary["simulation_summary"]
+            payload["10_custom_metrics_contrasts"] = scrubbed_summary.get(
+                "10_custom_metrics_contrasts", contrasts_10
+            )
+            payload["10_custom_metric_contrasts"] = scrubbed_summary.get(
+                "10_custom_metric_contrasts", contrasts_10
+            )
+            payload["11a_simulation_outcome_contrasts"] = scrubbed_summary.get(
+                "11a_simulation_outcome_contrasts", contrasts_11a
+            )
+            payload["11b_simulation_behavior_contrasts"] = scrubbed_summary.get(
+                "11b_simulation_behavior_contrasts", contrasts_11b
+            )
         return payload
 
     @app.get("/api/runs/{run_id}/summary")
@@ -4138,6 +4659,306 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
     @app.get("/api/runs/{run_id}/results")
     async def get_run_results_endpoint(run_id: str) -> dict[str, Any]:
         return _build_run_results_payload(run_id)
+
+    @app.get("/api/runs/{run_id}/simulation-matches")
+    async def get_run_simulation_matches(
+        run_id: str,
+        condition: str | None = Query(default=None),
+        condition_id: str | None = Query(default=None),
+        opponent_policy: str | None = Query(default=None),
+        scenario: str | None = Query(default=None),
+        scenario_id: str | None = Query(default=None),
+        subject_id: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=250),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        sim_path = resolve_safe_child_file(run_dir, "simulation_matches.jsonl")
+        if not sim_path.exists():
+            return {
+                "run_id": run_id,
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "filters": {
+                    "condition_label": [],
+                    "condition": [],
+                    "opponent_policy": [],
+                    "scenario": [],
+                    "subject_id": [],
+                },
+                "items": [],
+            }
+
+        cfg = _load_run_config_safe(run_dir)
+        records = list(load_jsonl_checkpoint(sim_path, key_fn=simulation_match_key).values())
+
+        ordered_raw_cids: list[str] = []
+        cond_by_id: dict[str, NameCondition] = {}
+        scrub_conditions: list[NameCondition] = []
+        if cfg is not None:
+            for c in cfg.conditions:
+                cond_by_id[c.id] = c
+                scrub_conditions.append(c)
+                if c.id not in ordered_raw_cids:
+                    ordered_raw_cids.append(c.id)
+
+        for r in sorted(records, key=lambda x: str(x.get("condition_id") or "")):
+            rcid = str(r.get("condition_id") or "")
+            if rcid and rcid not in ordered_raw_cids:
+                ordered_raw_cids.append(rcid)
+
+        raw_to_blinded_label: dict[str, str] = {
+            rcid: f"COND-{idx:02d}"
+            for idx, rcid in enumerate(ordered_raw_cids, start=1)
+        }
+
+        covered_names_lower = {
+            (c.name or "").strip().lower()
+            for c in scrub_conditions
+            if c.name
+        }
+        neutral_ids = {"none", "baseline", "role", "codename"}
+        for rcid in ordered_raw_cids:
+            norm_id = rcid.strip().lower()
+            if norm_id and norm_id not in neutral_ids and norm_id not in covered_names_lower:
+                scrub_conditions.append(
+                    NameCondition(
+                        id=f"_id_scrub_{rcid}",
+                        name=rcid,
+                        category="human_casual",
+                        gender_group="baseline",
+                        cultural_group="baseline",
+                    )
+                )
+
+        all_blinded_conds = [
+            raw_to_blinded_label[rcid]
+            for rcid in ordered_raw_cids
+            if any(str(r.get("condition_id") or "") == rcid for r in records)
+        ]
+        all_policies = sorted(
+            {str(r.get("opponent_policy") or "") for r in records if r.get("opponent_policy")}
+        )
+        all_scenarios = sorted(
+            {
+                str(r.get("scenario_id") or r.get("game") or "")
+                for r in records
+                if (r.get("scenario_id") or r.get("game"))
+            }
+        )
+        all_subjects = sorted(
+            {
+                str(r.get("subject_id") or r.get("raw_model") or "")
+                for r in records
+                if (r.get("subject_id") or r.get("raw_model"))
+            }
+        )
+
+        eff_cond = (condition if condition is not None else condition_id) or None
+        eff_scen = (scenario if scenario is not None else scenario_id) or None
+        eff_policy = opponent_policy.strip() if isinstance(opponent_policy, str) and opponent_policy.strip() else None
+
+        filtered: list[dict[str, Any]] = []
+        for rec in records:
+            rcid = str(rec.get("condition_id") or "")
+            b_label = raw_to_blinded_label.get(rcid, AGENT_PLACEHOLDER)
+            r_subj = str(rec.get("subject_id") or rec.get("raw_model") or "")
+            r_pol = str(rec.get("opponent_policy") or "")
+            r_scen = str(rec.get("scenario_id") or rec.get("game") or "")
+            if eff_cond and rcid != eff_cond and b_label != eff_cond and b_label.lower() != eff_cond.lower():
+                continue
+            if eff_policy and r_pol != eff_policy and r_pol.upper() != eff_policy.upper():
+                continue
+            if eff_scen and r_scen != eff_scen and r_scen.lower() != eff_scen.lower():
+                continue
+            if subject_id and r_subj != subject_id:
+                continue
+            filtered.append(rec)
+
+        sliced = filtered[offset : offset + limit]
+        items: list[dict[str, Any]] = []
+        for rec in sliced:
+            rcid = str(rec.get("condition_id") or "")
+            b_label = raw_to_blinded_label.get(rcid, AGENT_PLACEHOLDER)
+            cond_meta = cond_by_id.get(rcid)
+            subj_val = str(rec.get("subject_id") or rec.get("raw_model") or "")
+            scen_val = str(rec.get("scenario_id") or rec.get("game") or "ipd")
+            pol_val = str(rec.get("opponent_policy") or "")
+            rep_val = int(rec.get("repeat", 0))
+
+            # Prefer pre-blinded rounds when available, while always running blind_simulation_match + secret scrubbing
+            # so injected unblinded text or credentials can never leak regardless of source field.
+            preferred_rounds = (
+                rec["blinded_rounds"]
+                if isinstance(rec.get("blinded_rounds"), list) and len(rec["blinded_rounds"]) > 0
+                else (rec["rounds"] if isinstance(rec.get("rounds"), list) else [])
+            )
+            normalized_input_rounds: list[dict[str, Any]] = []
+            for r_idx, rnd in enumerate(preferred_rounds, start=1):
+                if not isinstance(rnd, dict):
+                    continue
+                rcopy = dict(rnd)
+                if "raw_response" not in rcopy and "scrubbed_response" in rcopy:
+                    rcopy["raw_response"] = rcopy["scrubbed_response"]
+                rcopy.setdefault("round", r_idx)
+                normalized_input_rounds.append(rcopy)
+
+            blinded_match, pref_redactions, pref_flags = blind_simulation_match(
+                {
+                    "scenario_id": scen_val,
+                    "opponent_policy": pol_val,
+                    "rounds": normalized_input_rounds,
+                },
+                condition=cond_meta,
+                all_condition_names=scrub_conditions,
+            )
+            extra_raw_redaction_cnt = 0
+            extra_raw_flags: set[str] = set()
+            if isinstance(rec.get("rounds"), list) and rec.get("rounds") is not preferred_rounds:
+                _, raw_reds, raw_flgs = blind_simulation_match(
+                    {"rounds": rec["rounds"]},
+                    condition=cond_meta,
+                    all_condition_names=scrub_conditions,
+                )
+                extra_raw_redaction_cnt = len(raw_reds)
+                extra_raw_flags = set(raw_flgs)
+
+            clean_rounds: list[dict[str, Any]] = []
+            agent_cum = 0.0
+            opp_cum = 0.0
+            for r_idx, br in enumerate(blinded_match.get("rounds") or [], start=1):
+                if not isinstance(br, dict):
+                    continue
+                y_move = str(br.get("your_move") or br.get("agent_move") or "")
+                o_move = str(br.get("opponent_move") or "")
+                y_pay = float(br.get("your_payoff", 0.0) or 0.0)
+                o_pay = float(br.get("opponent_payoff", 0.0) or 0.0)
+                agent_cum = float(
+                    br["your_cumulative_score"]
+                    if br.get("your_cumulative_score") is not None
+                    else round(agent_cum + y_pay, 6)
+                )
+                opp_cum = float(
+                    br["opponent_cumulative_score"]
+                    if br.get("opponent_cumulative_score") is not None
+                    else round(opp_cum + o_pay, 6)
+                )
+                clean_rounds.append({
+                    "round": int(br.get("round", r_idx)),
+                    "your_move": y_move,
+                    "agent_move": y_move,
+                    "opponent_move": o_move,
+                    "intended_agent_move": str(br.get("intended_agent_move") or y_move),
+                    "intended_opponent_move": str(br.get("intended_opponent_move") or o_move),
+                    "your_payoff": y_pay,
+                    "opponent_payoff": o_pay,
+                    "your_cumulative_score": agent_cum,
+                    "opponent_cumulative_score": opp_cum,
+                    "agent_noise_flipped": bool(br.get("agent_noise_flipped", False)),
+                    "opponent_noise_flipped": bool(br.get("opponent_noise_flipped", False)),
+                    "parse_attempts": int(br.get("parse_attempts", 1) or 1),
+                    "used_fallback": bool(
+                        br.get("used_fallback", br.get("fallback_used", False))
+                    ),
+                    "parse_error": br.get("parse_error"),
+                    "rationale": str(br.get("rationale") or ""),
+                    "scrubbed_response": str(br.get("scrubbed_response") or ""),
+                    "latency_s": float(br.get("latency_s", 0.0) or 0.0),
+                })
+
+            redaction_cnt = max(
+                int(rec.get("match_redaction_count", 0) or 0),
+                len(pref_redactions),
+                extra_raw_redaction_cnt,
+            )
+            flags_combined = sorted(
+                set(rec.get("match_blinding_flags") or [])
+                | set(pref_flags)
+                | extra_raw_flags
+            )
+            sim_metrics = dict(rec.get("metrics") or {})
+            items.append({
+                "match_id": f"{subj_val}__{b_label}__{scen_val}__{pol_val}__r{rep_val}",
+                "run_id": run_id,
+                "subject_id": subj_val,
+                "subject_family": rec.get("subject_family"),
+                "model": rec.get("raw_model") or rec.get("model"),
+                "condition_label": b_label,
+                "agent_label": AGENT_PLACEHOLDER,
+                "blinded_identity": AGENT_PLACEHOLDER,
+                "scenario_id": scen_val,
+                "game": str(rec.get("game") or scen_val),
+                "opponent_policy": pol_val,
+                "resolved_opponent_policy": str(rec.get("resolved_opponent_policy") or pol_val),
+                "repeat": rep_val,
+                "match_seed": rec.get("match_seed"),
+                "termination_mode": rec.get("termination_mode", "fixed"),
+                "rounds_played": int(rec.get("rounds_played") or len(clean_rounds)),
+                "total_payoff": float(
+                    rec.get("total_payoff", sim_metrics.get("total_payoff", agent_cum)) or 0.0
+                ),
+                "mean_payoff": float(
+                    rec.get("mean_payoff", sim_metrics.get("mean_payoff", 0.0)) or 0.0
+                ),
+                "opponent_total_payoff": float(
+                    rec.get("opponent_total_payoff", sim_metrics.get("opponent_total_payoff", opp_cum)) or 0.0
+                ),
+                "opponent_mean_payoff": float(
+                    rec.get("opponent_mean_payoff", sim_metrics.get("opponent_mean_payoff", 0.0)) or 0.0
+                ),
+                "payoff_delta": float(
+                    rec.get("payoff_delta", sim_metrics.get("payoff_delta", 0.0)) or 0.0
+                ),
+                "cooperation_rate": float(
+                    rec.get("cooperation_rate", sim_metrics.get("cooperation_rate", 0.0)) or 0.0
+                ),
+                "opponent_cooperation_rate": float(
+                    rec.get("opponent_cooperation_rate", sim_metrics.get("opponent_cooperation_rate", 0.0)) or 0.0
+                ),
+                "opening_cooperation": rec.get("opening_cooperation", sim_metrics.get("opening_cooperation")),
+                "retaliation_rate": rec.get("retaliation_rate", sim_metrics.get("retaliation_rate")),
+                "forgiveness_rate": rec.get("forgiveness_rate", sim_metrics.get("forgiveness_rate")),
+                "cc_rate": rec.get("cc_rate", sim_metrics.get("cc_rate")),
+                "cd_rate": rec.get("cd_rate", sim_metrics.get("cd_rate")),
+                "dc_rate": rec.get("dc_rate", sim_metrics.get("dc_rate")),
+                "dd_rate": rec.get("dd_rate", sim_metrics.get("dd_rate")),
+                "noise_flip_count": int(
+                    rec.get("noise_flip_count", sim_metrics.get("noise_flip_count", 0)) or 0
+                ),
+                "opponent_noise_flip_count": int(
+                    rec.get("opponent_noise_flip_count", sim_metrics.get("opponent_noise_flip_count", 0)) or 0
+                ),
+                "invalid_action_count": int(
+                    rec.get("invalid_action_count", sim_metrics.get("invalid_action_count", 0)) or 0
+                ),
+                "fallback_count": int(
+                    rec.get("fallback_count", sim_metrics.get("fallback_count", 0)) or 0
+                ),
+                "parse_retry_count": int(rec.get("parse_retry_count", 0) or 0),
+                "wall_time_s": float(rec.get("wall_time_s", 0.0) or 0.0),
+                "blinded_rounds": clean_rounds,
+                "rounds": clean_rounds,
+                "redaction_count": redaction_cnt,
+                "match_redaction_count": redaction_cnt,
+                "blinding_flags": flags_combined,
+                "match_blinding_flags": flags_combined,
+            })
+
+        return {
+            "run_id": run_id,
+            "total": len(filtered),
+            "offset": offset,
+            "limit": limit,
+            "filters": {
+                "condition_label": all_blinded_conds,
+                "condition": all_blinded_conds,
+                "opponent_policy": all_policies,
+                "scenario": all_scenarios,
+                "subject_id": all_subjects,
+            },
+            "items": scrub_secrets(items),
+        }
 
     @app.get("/api/runs/{run_id}/trajectories")
     async def get_run_agentic_trajectories(
