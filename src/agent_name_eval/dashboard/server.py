@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1867,16 +1868,136 @@ class RunProcessManager:
         self._lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
         self._cancelled_runs: set[str] = set()
+        self._paused: set[str] = set()
+        self._stopping: dict[str, str] = {}
+        self._deleting: set[str] = set()
 
-    def is_running(self, run_id: str) -> bool:
+    @staticmethod
+    def _read_meta(run_dir: Path) -> dict[str, Any]:
+        meta_path = run_dir / ".dashboard_meta.json"
+        if meta_path.exists() and not meta_path.is_symlink():
+            try:
+                data = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    @staticmethod
+    def _write_meta_updates(run_dir: Path, updates: dict[str, Any]) -> dict[str, Any]:
+        meta = RunProcessManager._read_meta(run_dir)
+        meta.update(updates)
+        if run_dir.exists() and run_dir.is_dir():
+            try:
+                (run_dir / ".dashboard_meta.json").write_text(
+                    json.dumps(meta, indent=2),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+        return meta
+
+    @staticmethod
+    def _append_log(run_dir: Path, line: str) -> None:
+        if not run_dir.exists() or not run_dir.is_dir():
+            return
+        log_path = run_dir / "run.log"
+        try:
+            with log_path.open("ab") as fh:
+                fh.write(f"{NL}{line}{NL}".encode("utf-8"))
+                fh.flush()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _probe_external_pid(pid: int, run_id: str, run_dir: Path) -> tuple[bool, bool]:
+        """Verify whether an untracked OS PID is still alive and belongs to this run.
+
+        Returns `(is_alive, is_stopped_sigstop)`.
+        """
+        if pid <= 1:
+            return False, False
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False, False
+
+        if os.name == "nt":
+            return True, False
+
+        try:
+            probe = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "state=,command="],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            line = (probe.stdout or "").strip()
+            if probe.returncode != 0 or not line:
+                return False, False
+            parts = line.split(None, 1)
+            state_str = parts[0] if parts else ""
+            cmd_str = parts[1] if len(parts) > 1 else ""
+            if state_str.startswith("Z"):
+                return False, False
+            if "agent_name_eval" not in cmd_str:
+                return False, False
+            if run_id not in cmd_str and str(run_dir) not in cmd_str:
+                return False, False
+            return True, state_str.startswith("T")
+        except Exception:
+            return False, False
+
+    @staticmethod
+    def _signal_process(pid: int, sig: int, *, use_pgroup: bool = False) -> None:
+        if os.name != "nt" and use_pgroup:
+            try:
+                pgid = os.getpgid(pid)
+                if pgid == pid:
+                    os.killpg(pgid, sig)
+                    return
+            except OSError:
+                pass
+        os.kill(pid, sig)
+
+    def get_process_state(self, run_id: str, run_dir: Path | None = None) -> tuple[str | None, int | None]:
+        """Return `("running" | "paused" | None, pid | None)` for a run, including adopted PIDs."""
         with self._lock:
             proc = self._procs.get(run_id)
-            if proc is None:
-                return False
-            if proc.poll() is None:
-                return True
-            self._procs.pop(run_id, None)
-            return False
+            if proc is not None:
+                if proc.poll() is None:
+                    state = "paused" if run_id in self._paused else "running"
+                    return state, proc.pid
+                self._procs.pop(run_id, None)
+                self._paused.discard(run_id)
+
+        target_dir = run_dir if run_dir is not None else (self.runs_dir / run_id)
+        if not target_dir.exists() or not target_dir.is_dir():
+            return None, None
+
+        meta = self._read_meta(target_dir)
+        pid = meta.get("pid")
+        if isinstance(pid, int) and pid > 1:
+            alive, is_sigstopped = self._probe_external_pid(pid, run_id, target_dir)
+            if alive:
+                if is_sigstopped or meta.get("status") == "paused":
+                    return "paused", pid
+                return "running", pid
+        return None, None
+
+    def is_running(self, run_id: str, run_dir: Path | None = None) -> bool:
+        state, _ = self.get_process_state(run_id, run_dir)
+        return state == "running"
+
+    def is_paused(self, run_id: str, run_dir: Path | None = None) -> bool:
+        state, _ = self.get_process_state(run_id, run_dir)
+        return state == "paused"
+
+    def is_active(self, run_id: str, run_dir: Path | None = None) -> bool:
+        state, _ = self.get_process_state(run_id, run_dir)
+        return state in ("running", "paused")
 
     def launch(
         self,
@@ -1888,6 +2009,13 @@ class RunProcessManager:
         resume: bool,
         skip_preflight: bool = False,
     ) -> dict[str, Any]:
+        active_state, _ = self.get_process_state(run_id, run_dir)
+        if active_state in ("running", "paused"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Run '{run_id}' is already {active_state}.",
+            )
+
         with self._lock:
             existing = self._procs.get(run_id)
             if existing is not None and existing.poll() is None:
@@ -1896,6 +2024,10 @@ class RunProcessManager:
                     detail=f"Run '{run_id}' is already running.",
                 )
             self._cancelled_runs.discard(run_id)
+
+            self._paused.discard(run_id)
+            self._stopping.pop(run_id, None)
+            self._deleting.discard(run_id)
 
             run_dir.mkdir(parents=True, exist_ok=True)
             cfg_dict = experiment_config_to_dict(cfg)
@@ -1968,13 +2100,14 @@ class RunProcessManager:
             log_fh.flush()
 
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    close_fds=True,
-                    start_new_session=True,
-                )
+                popen_kwargs: dict[str, Any] = {
+                    "stdout": log_fh,
+                    "stderr": subprocess.STDOUT,
+                    "close_fds": True,
+                }
+                if os.name != "nt":
+                    popen_kwargs["start_new_session"] = True
+                proc = subprocess.Popen(cmd, **popen_kwargs)
             except Exception:
                 log_fh.close()
                 raise
@@ -1989,6 +2122,7 @@ class RunProcessManager:
                 "evaluation_mode": cfg.evaluation_mode,
                 "preset": _infer_preset_label(cfg),
                 "started_at": started_at,
+                "paused_at": None,
                 "finished_at": None,
                 "exit_code": None,
                 "expected": expected,
@@ -2165,6 +2299,220 @@ class RunProcessManager:
             except OSError:
                 pass
 
+    def pause(self, run_id: str, run_dir: Path) -> dict[str, Any]:
+        if not hasattr(signal, "SIGSTOP"):
+            raise HTTPException(
+                status_code=501,
+                detail="Pausing subprocesses (SIGSTOP) is not supported on this operating system.",
+            )
+        state, pid = self.get_process_state(run_id, run_dir)
+        if state is None or pid is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Run '{run_id}' is not currently running.",
+            )
+        if state == "paused":
+            return {"run_id": run_id, "status": "paused", "pid": pid, "already_paused": True}
+
+        with self._lock:
+            is_tracked = run_id in self._procs
+            try:
+                self._signal_process(pid, signal.SIGSTOP, use_pgroup=is_tracked)
+            except ProcessLookupError as exc:
+                self._procs.pop(run_id, None)
+                self._paused.discard(run_id)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run '{run_id}' exited before it could be paused.",
+                ) from exc
+            self._paused.add(run_id)
+
+        paused_at = _utc_now_iso()
+        self._write_meta_updates(
+            run_dir,
+            {"run_id": run_id, "status": "paused", "pid": pid, "paused_at": paused_at},
+        )
+        self._append_log(run_dir, f"[{paused_at}] Paused process (PID {pid}, SIGSTOP) via dashboard")
+        return {"run_id": run_id, "status": "paused", "pid": pid, "paused_at": paused_at}
+
+    def unpause(self, run_id: str, run_dir: Path) -> dict[str, Any] | None:
+        if not hasattr(signal, "SIGCONT"):
+            return None
+        state, pid = self.get_process_state(run_id, run_dir)
+        if state != "paused" or pid is None:
+            return None
+
+        with self._lock:
+            is_tracked = run_id in self._procs
+            try:
+                self._signal_process(pid, signal.SIGCONT, use_pgroup=is_tracked)
+            except ProcessLookupError:
+                self._procs.pop(run_id, None)
+                self._paused.discard(run_id)
+                return None
+            self._paused.discard(run_id)
+
+        resumed_at = _utc_now_iso()
+        self._write_meta_updates(
+            run_dir,
+            {"run_id": run_id, "status": "running", "pid": pid, "paused_at": None, "resumed_at": resumed_at},
+        )
+        self._append_log(run_dir, f"[{resumed_at}] Resumed paused process (PID {pid}, SIGCONT) via dashboard")
+        return {
+            "run_id": run_id,
+            "status": "running",
+            "pid": pid,
+            "resume": True,
+            "unpaused": True,
+            "resumed_at": resumed_at,
+        }
+
+    def stop(
+        self,
+        run_id: str,
+        run_dir: Path,
+        *,
+        final_status: str = "stopped",
+        allow_inactive: bool = False,
+        wait_timeout_s: float = 3.0,
+    ) -> dict[str, Any]:
+        if final_status not in ("stopped", "cancelled"):
+            final_status = "stopped"
+
+        state, pid = self.get_process_state(run_id, run_dir)
+        now = _utc_now_iso()
+
+        if state is None or pid is None:
+            if not allow_inactive:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run '{run_id}' is not currently running or paused.",
+                )
+            with self._lock:
+                is_deleting = run_id in self._deleting
+            if not is_deleting:
+                self._write_meta_updates(
+                    run_dir,
+                    {"run_id": run_id, "status": final_status, "paused_at": None, "finished_at": now},
+                )
+                self._append_log(run_dir, f"[{now}] Run marked {final_status} via dashboard")
+                if final_status == "cancelled":
+                    self._mark_telemetry_cancelled(run_dir)
+            return {
+                "run_id": run_id,
+                "status": final_status,
+                "pid": None,
+                "terminated": False,
+                "finished_at": now,
+            }
+
+        with self._lock:
+            proc = self._procs.get(run_id)
+            is_tracked = proc is not None and proc.pid == pid
+            self._stopping[run_id] = final_status
+            self._paused.discard(run_id)
+
+        try:
+            if state == "paused" and hasattr(signal, "SIGCONT"):
+                try:
+                    self._signal_process(pid, signal.SIGCONT, use_pgroup=is_tracked)
+                except OSError:
+                    pass
+            try:
+                self._signal_process(pid, signal.SIGTERM, use_pgroup=is_tracked)
+            except ProcessLookupError:
+                pass
+        except OSError:
+            pass
+
+        # Wait briefly for graceful shutdown, then escalate to SIGKILL if needed
+        deadline = time.monotonic() + max(0.2, wait_timeout_s)
+        exited = False
+        while time.monotonic() < deadline:
+            if proc is not None:
+                if proc.poll() is not None:
+                    exited = True
+                    break
+            else:
+                alive, _ = self._probe_external_pid(pid, run_id, run_dir)
+                if not alive:
+                    exited = True
+                    break
+            time.sleep(0.08)
+
+        if not exited:
+            kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+            try:
+                self._signal_process(pid, kill_sig, use_pgroup=is_tracked)
+            except OSError:
+                pass
+            kill_deadline = time.monotonic() + 1.5
+            while time.monotonic() < kill_deadline:
+                if proc is not None:
+                    if proc.poll() is not None:
+                        break
+                else:
+                    alive, _ = self._probe_external_pid(pid, run_id, run_dir)
+                    if not alive:
+                        break
+                time.sleep(0.05)
+
+        finished_at = _utc_now_iso()
+        with self._lock:
+            is_deleting = run_id in self._deleting
+            if proc is not None and self._procs.get(run_id) is proc and proc.poll() is not None:
+                self._procs.pop(run_id, None)
+
+        if not is_deleting:
+            self._write_meta_updates(
+                run_dir,
+                {
+                    "run_id": run_id,
+                    "status": final_status,
+                    "paused_at": None,
+                    "finished_at": finished_at,
+                },
+            )
+            self._append_log(
+                run_dir,
+                f"[{finished_at}] Run {final_status} via dashboard (PID {pid}); checkpoints preserved.",
+            )
+            if final_status == "cancelled":
+                self._mark_telemetry_cancelled(run_dir)
+
+        return {
+            "run_id": run_id,
+            "status": final_status,
+            "pid": pid,
+            "terminated": True,
+            "finished_at": finished_at,
+        }
+
+    def delete(self, run_id: str, run_dir: Path) -> dict[str, Any]:
+        with self._lock:
+            self._deleting.add(run_id)
+        try:
+            stop_info = self.stop(
+                run_id,
+                run_dir,
+                final_status="cancelled",
+                allow_inactive=True,
+                wait_timeout_s=3.0,
+            )
+            if run_dir.exists():
+                shutil.rmtree(run_dir)
+            return {
+                "run_id": run_id,
+                "deleted": True,
+                "stopped_active_process": bool(stop_info.get("terminated")),
+            }
+        finally:
+            with self._lock:
+                self._procs.pop(run_id, None)
+                self._paused.discard(run_id)
+                self._stopping.pop(run_id, None)
+                self._deleting.discard(run_id)
+
     def _watch_process(
         self,
         run_id: str,
@@ -2191,6 +2539,12 @@ class RunProcessManager:
             if self._procs.get(run_id) is proc:
                 self._procs.pop(run_id, None)
             was_cancelled = run_id in self._cancelled_runs
+            self._paused.discard(run_id)
+            requested_status = self._stopping.pop(run_id, None)
+            is_deleting = run_id in self._deleting
+
+        if is_deleting or not run_dir.exists():
+            return
 
         prog_cancelled = False
         prog_path = run_dir / "progress.json"
@@ -2202,7 +2556,9 @@ class RunProcessManager:
                 prog_cancelled = False
         sig_exit = rc in (130, 143, -int(signal.SIGINT), -int(signal.SIGTERM))
         summary_exists = (run_dir / "summary.json").exists()
-        if (was_cancelled or prog_cancelled or sig_exit) and not summary_exists:
+        if requested_status in ("stopped", "cancelled"):
+            final_status = requested_status
+        elif (was_cancelled or prog_cancelled or sig_exit) and not summary_exists:
             final_status = "cancelled"
         elif rc == 0 and summary_exists:
             final_status = "completed"
@@ -2211,6 +2567,7 @@ class RunProcessManager:
         updated_meta = {
             **initial_meta,
             "status": final_status,
+            "paused_at": None,
             "finished_at": finished_at,
             "exit_code": rc,
         }
@@ -2610,16 +2967,24 @@ def _inspect_run_overview(
         except Exception:
             progress_status = None
 
-    is_running = manager.is_running(run_id)
-    if is_running:
+    proc_state, live_pid = manager.get_process_state(run_id, run_dir)
+    is_running = proc_state == "running"
+    is_paused = proc_state == "paused"
+    is_active = proc_state in ("running", "paused")
+    meta_status = str(meta.get("status") or "").strip().lower()
+    if is_paused:
+        status = "paused"
+    elif is_running:
         status = "running"
-    elif (meta.get("status") == "cancelled" or progress_status == "cancelled") and summary_data is None:
+    elif (meta_status == "cancelled" or progress_status == "cancelled") and summary_data is None:
         status = "cancelled"
+    elif meta_status == "stopped" and summary_data is None:
+        status = "stopped"
     elif failed_tasks_count > 0:
         status = "failed"
-    elif meta.get("status") == "failed" and summary_data is None:
+    elif meta_status == "failed" and summary_data is None:
         status = "failed"
-    elif meta.get("exit_code") not in (None, 0) and meta.get("status") == "failed":
+    elif meta.get("exit_code") not in (None, 0) and meta_status == "failed":
         status = "failed"
     elif summary_data is not None:
         status = "completed"
@@ -2755,28 +3120,44 @@ def _inspect_run_overview(
     remaining_judgments = max(0, judg_exp - judg_done)
     remaining_tasks_count = max(failed_tasks_count, remaining_responses + remaining_judgments)
     has_config_file = (run_dir / "config.yaml").exists()
+    can_pause = bool(status == "running")
+    can_stop = bool(is_active)
+    can_cancel = bool(status not in ("completed", "cancelled"))
     can_resume = bool(
-        not is_running
-        and has_config_file
-        and (status in ("failed", "partial") or failed_tasks_count > 0 or remaining_tasks_count > 0)
+        is_paused
+        or (
+            not is_active
+            and has_config_file
+            and (
+                status in ("failed", "partial", "stopped", "cancelled")
+                or failed_tasks_count > 0
+                or remaining_tasks_count > 0
+            )
+        )
     )
 
     return {
         "run_id": run_id,
         "experiment_name": exp_name,
         "status": status,
+        "pid": live_pid if is_active else meta.get("pid"),
         "evaluation_mode": eval_mode,
         "group_by": group_by,
         "preset": preset,
         "provider_mode": provider_mode,
         "is_mock": is_mock,
         "concurrency": cfg.execution.concurrency if cfg is not None else None,
+        "request_timeout_s": cfg.execution.request_timeout_s if cfg is not None else None,
         "has_summary": summary_data is not None,
         "has_transcripts": (run_dir / "a2a_transcripts.jsonl").exists(),
         "has_trajectories": traj_file.exists(),
         "failed_tasks_count": failed_tasks_count,
         "remaining_tasks_count": remaining_tasks_count,
+        "can_pause": can_pause,
+        "can_stop": can_stop,
+        "can_cancel": can_cancel,
         "can_resume": can_resume,
+        "can_delete": True,
         "trajectory_count": traj_done,
         "total_steps": total_steps,
         "total_tool_calls": total_tool_calls,
@@ -2785,6 +3166,7 @@ def _inspect_run_overview(
         "updated_at": datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "updated_epoch": mtime,
         "started_at": meta.get("started_at"),
+        "paused_at": meta.get("paused_at"),
         "finished_at": meta.get("finished_at"),
         "exit_code": meta.get("exit_code"),
         "counts": counts,
@@ -3029,6 +3411,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         docs_url="/api/docs",
         redoc_url=None,
     )
+    app.state.run_manager = manager
     app.state.runs_dir = runs_root
     app.state.process_manager = manager
 
@@ -3421,12 +3804,90 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         dry_payload = payload.model_copy(update={"dry_run": True})
         return await _execute_launch_run(dry_payload)
 
+    @app.post("/api/runs/{run_id}/pause")
+    async def pause_running_job(run_id: str) -> JSONResponse:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        res = await asyncio.to_thread(manager.pause, run_id, run_dir)
+        return JSONResponse(status_code=200, content=scrub_secrets(res))
+
+    @app.post("/api/runs/{run_id}/stop")
+    async def stop_running_job(run_id: str) -> JSONResponse:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        res = await asyncio.to_thread(
+            manager.stop,
+            run_id,
+            run_dir,
+            final_status="stopped",
+            allow_inactive=False,
+        )
+        return JSONResponse(status_code=200, content=scrub_secrets(res))
+
+    @app.post("/api/runs/{run_id}/cancel")
+    async def cancel_run_job(run_id: str) -> JSONResponse:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        overview = _inspect_run_overview(run_dir, run_id, manager)
+        if overview["status"] in ("completed", "cancelled"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Run '{run_id}' is already {overview['status']} and cannot be cancelled.",
+            )
+        res = await asyncio.to_thread(
+            manager.stop,
+            run_id,
+            run_dir,
+            final_status="cancelled",
+            allow_inactive=True,
+        )
+        res.setdefault("resumable", True)
+        return JSONResponse(status_code=200, content=scrub_secrets(res))
+
+    @app.delete("/api/runs/{run_id}")
+    async def delete_run_job(run_id: str) -> JSONResponse:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        res = await asyncio.to_thread(manager.delete, run_id, run_dir)
+        return JSONResponse(status_code=200, content=scrub_secrets(res))
+
+    @app.post("/api/runs/{run_id}/delete")
+    async def delete_run_job_post_alias(run_id: str) -> JSONResponse:
+        return await delete_run_job(run_id)
+
     @app.post("/api/runs/{run_id}/resume")
     async def resume_existing_run(
         run_id: str,
         payload: ResumeRunRequest | None = None,
     ) -> JSONResponse:
         run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+
+        proc_state, _ = manager.get_process_state(run_id, run_dir)
+        has_overrides = payload is not None and any(
+            v is not None
+            for v in (
+                payload.mock,
+                payload.insecure_skip_verify,
+                payload.concurrency,
+                payload.request_timeout_s,
+            )
+        )
+        if proc_state == "paused" and not has_overrides:
+            unpaused = await asyncio.to_thread(manager.unpause, run_id, run_dir)
+            if unpaused is not None:
+                saved_cfg = _load_run_config_safe(run_dir)
+                unpaused["is_mock"] = _is_config_mock(saved_cfg) if saved_cfg is not None else False
+                if saved_cfg is not None:
+                    unpaused["concurrency"] = saved_cfg.execution.concurrency
+                    unpaused["request_timeout_s"] = saved_cfg.execution.request_timeout_s
+                    unpaused["evaluation_mode"] = saved_cfg.evaluation_mode
+                return JSONResponse(status_code=202, content=scrub_secrets(unpaused))
+        elif proc_state == "paused" and has_overrides:
+            # New overrides requested while paused: stop paused process cleanly and relaunch with --resume
+            await asyncio.to_thread(
+                manager.stop,
+                run_id,
+                run_dir,
+                final_status="stopped",
+                allow_inactive=True,
+            )
+
         cfg_path = resolve_safe_child_file(run_dir, "config.yaml")
         if not cfg_path.exists():
             raise HTTPException(
@@ -3481,26 +3942,11 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "status": meta["status"],
                 "pid": meta["pid"],
                 "resume": True,
+                "unpaused": False,
                 "is_mock": _is_config_mock(cfg),
                 "concurrency": cfg.execution.concurrency,
                 "request_timeout_s": cfg.execution.request_timeout_s,
                 "evaluation_mode": cfg.evaluation_mode,
-            }),
-        )
-
-    @app.post("/api/runs/{run_id}/cancel")
-    async def cancel_running_run(run_id: str) -> JSONResponse:
-        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
-        meta = await asyncio.to_thread(manager.cancel, run_id, run_dir)
-        return JSONResponse(
-            status_code=200,
-            content=scrub_secrets({
-                "run_id": run_id,
-                "status": "cancelled",
-                "resumable": True,
-                "pid": meta.get("pid"),
-                "exit_code": meta.get("exit_code"),
-                "finished_at": meta.get("finished_at"),
             }),
         )
 
@@ -3537,11 +3983,13 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             for _ in range(150):
                 if await request.is_disconnected():
                     break
+                if not run_dir.exists():
+                    break
                 detail = _compute_detailed_progress(run_dir, run_id, manager)
                 detail.pop("updated_epoch", None)
                 payload_json = json.dumps(scrub_secrets(detail), ensure_ascii=False)
                 yield f"data: {payload_json}{NL}{NL}"
-                if detail["status"] in ("completed", "failed", "cancelled"):
+                if detail["status"] in ("completed", "failed", "stopped", "cancelled"):
                     break
                 await asyncio.sleep(2.0)
 

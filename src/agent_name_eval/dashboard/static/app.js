@@ -768,7 +768,7 @@ function updateManualPromptPreview() {
   const extraNote = names.length > 1
     ? ` <span class="preset-tag">+${names.length - 1} more (${esc(names.slice(1, 4).join(", "))}${names.length > 4 ? ", ..." : ""})</span>`
     : "";
-  previewEl.innerHTML = `<strong>System prompt preview (${esc(firstName)}):</strong> <span class="preview-quote">${esc(rendered)}</span>${extraNote}<span class="manual-pending-badge">Click Set or Launch to apply</span>`;
+  previewEl.innerHTML = `<strong>System prompt preview (${esc(firstName)}):</strong> <span class="preview-quote">${esc(rendered)}</span>${extraNote}<span class="manual-pending-badge">Click Replace Names or Launch to apply</span>`;
 }
 
 function renderManualActiveNamesBar() {
@@ -781,8 +781,12 @@ function renderManualActiveNamesBar() {
     includeBaselineEl.checked = hasBaselineNone;
   }
 
+  const customModeBadge = state.selectedPresetId === "custom"
+    ? `<span class="badge badge-running">Active Mode: Custom Names</span>`
+    : "";
+
   if (conds.length === 0) {
-    bar.innerHTML = `<span class="manual-active-label">Active agents:</span> <span class="helper-text">None configured yet.</span>`;
+    bar.innerHTML = `${customModeBadge}<span class="manual-active-label">Active agents:</span> <span class="helper-text">None configured yet.</span>`;
     return;
   }
 
@@ -805,7 +809,7 @@ function renderManualActiveNamesBar() {
     ? `<span class="preset-tag">+${hiddenCount} more (see grid/table below)</span>`
     : "";
 
-  bar.innerHTML = `<span class="manual-active-label">Active (${conds.length}):</span>${pillsHtml}${overflowHtml}`;
+  bar.innerHTML = `${customModeBadge}<span class="manual-active-label">Active (${conds.length}):</span>${pillsHtml}${overflowHtml}`;
 
   bar.querySelectorAll("[data-pill-remove]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1762,10 +1766,14 @@ function collectConfigPayloadFromUI() {
     pairwise_baseline: document.getElementById("cfg-ref-baseline").value.trim() || "none",
   };
 
+  const cfgSslEl = document.getElementById("cfg-insecure-skip-verify");
+  const launchSslEl = document.getElementById("launch-insecure-ssl-toggle");
   const insecureSkipVerify = Boolean(
-    document.getElementById("launch-insecure-ssl-toggle")?.checked ||
-    document.getElementById("cfg-insecure-skip-verify")?.checked,
+    cfgSslEl ? cfgSslEl.checked : launchSslEl?.checked,
   );
+  if (cfgSslEl && launchSslEl && cfgSslEl.checked !== launchSslEl.checked) {
+    launchSslEl.checked = cfgSslEl.checked;
+  }
   const reqTimeoutVal = parseFloat(document.getElementById("cfg-request-timeout")?.value);
   const nextExec = {
     ...(cfg.execution || {}),
@@ -2118,22 +2126,180 @@ async function duplicateRunToConfigure(runId) {
   }
 }
 
+async function pauseRunById(runId, opts = {}) {
+  if (!runId) return;
+  const triggerBtn = opts.buttonEl || null;
+  const origLabel = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Pausing...";
+  }
+  try {
+    const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/pause`, {
+      method: "POST",
+    });
+    showBanner(
+      res.already_paused
+        ? `Run '${runId}' is already paused (PID ${res.pid}).`
+        : `Paused run '${runId}' (PID ${res.pid}). Click Resume anytime to continue immediately.`,
+      "info",
+    );
+    await refreshRunsList(state.monitorRunId === runId);
+    if (state.monitorRunId !== runId && opts.selectMonitor) {
+      state.monitorRunId = runId;
+      await loadMonitorDetail(runId);
+    }
+  } catch (err) {
+    showBanner(`Pause failed for '${runId}': ${err.message}`, "error");
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origLabel;
+    }
+  }
+}
+
+async function stopRunById(runId, opts = {}) {
+  if (!runId) return;
+  const triggerBtn = opts.buttonEl || null;
+  const origLabel = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Stopping...";
+  }
+  try {
+    await apiFetch(`/api/runs/${encodeURIComponent(runId)}/stop`, {
+      method: "POST",
+    });
+    showBanner(`Stopped run '${runId}'. Completed JSONL checkpoints are preserved and can be resumed anytime.`, "info");
+    await refreshRunsList(state.monitorRunId === runId);
+  } catch (err) {
+    showBanner(`Stop failed for '${runId}': ${err.message}`, "error");
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origLabel;
+    }
+  }
+}
+
+async function cancelRunById(runId, opts = {}) {
+  if (!runId) return;
+  const confirmed = window.confirm(
+    `Cancel run '${runId}'?\n\nAny active process will be terminated and the run will be marked cancelled. Existing checkpoints remain on disk until deleted.`,
+  );
+  if (!confirmed) return;
+
+  const triggerBtn = opts.buttonEl || null;
+  const origLabel = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Cancelling...";
+  }
+  try {
+    await apiFetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: "POST",
+    });
+    showBanner(`Cancelled run '${runId}'.`, "info");
+    await refreshRunsList(state.monitorRunId === runId);
+  } catch (err) {
+    showBanner(`Cancel failed for '${runId}': ${err.message}`, "error");
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origLabel;
+    }
+  }
+}
+
+async function deleteRunById(runId, opts = {}) {
+  if (!runId) return;
+  const existing = (state.runs || []).find((r) => r.run_id === runId);
+  const isActive = existing && (existing.status === "running" || existing.status === "paused");
+  const activeWarn = isActive
+    ? "\n\nThis run is currently active and its process will be stopped first."
+    : "";
+  const confirmed = window.confirm(
+    `Permanently delete run '${runId}'?${activeWarn}\n\nAll files in runs/${runId} (config, checkpoints, logs, and summary) will be removed and cannot be undone.`,
+  );
+  if (!confirmed) return;
+
+  const triggerBtn = opts.buttonEl || null;
+  const origLabel = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Deleting...";
+  }
+  try {
+    await apiFetch(`/api/runs/${encodeURIComponent(runId)}`, {
+      method: "DELETE",
+    });
+    if (state.monitorRunId === runId) {
+      state.monitorRunId = null;
+    }
+    if (state.resultsRunId === runId) {
+      state.resultsRunId = null;
+    }
+    showBanner(`Deleted run '${runId}'.`, "success");
+    await refreshRunsList(false);
+    if (state.monitorRunId) {
+      await loadMonitorDetail(state.monitorRunId);
+    } else {
+      resetMonitorDetailEmpty();
+    }
+  } catch (err) {
+    showBanner(`Delete failed for '${runId}': ${err.message}`, "error");
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origLabel;
+    }
+  }
+}
+
+function resetMonitorDetailEmpty() {
+  const titleEl = document.getElementById("monitor-selected-title");
+  if (titleEl) titleEl.textContent = "Select a run";
+  const subEl = document.getElementById("monitor-selected-subtitle");
+  if (subEl) subEl.textContent = "Click any run above to inspect live phase progress, per-condition cells, and launcher logs.";
+  for (const id of [
+    "monitor-lifecycle-controls",
+    "monitor-resume-controls",
+    "monitor-duplicate-run-btn",
+    "monitor-open-results-btn",
+    "monitor-delete-run-btn",
+    "monitor-failed-tasks-panel",
+  ]) {
+    const el = document.getElementById(id);
+    if (el) el.classList.add("hidden");
+  }
+  const barsEl = document.getElementById("monitor-phase-bars");
+  if (barsEl) barsEl.innerHTML = "";
+  const cellsEl = document.getElementById("monitor-cells-grid");
+  if (cellsEl) cellsEl.innerHTML = "";
+  const logEl = document.getElementById("monitor-log-pre");
+  if (logEl) logEl.textContent = "No run selected.";
+}
+
 async function resumeRunById(runId, opts = {}) {
   if (!runId) return;
-  const insecureSkipVerify = opts.insecureSkipVerify !== undefined
-    ? opts.insecureSkipVerify
-    : (Boolean(document.getElementById("launch-insecure-ssl-toggle")?.checked || document.getElementById("cfg-insecure-skip-verify")?.checked) || null);
-  const body = {
-    mock: opts.mock !== undefined ? opts.mock : null,
-  };
-  if (insecureSkipVerify !== null) {
-    body.insecure_skip_verify = insecureSkipVerify;
-  }
-  if (opts.concurrency != null && Number.isFinite(Number(opts.concurrency)) && Number(opts.concurrency) >= 1) {
-    body.concurrency = Math.floor(Number(opts.concurrency));
-  }
-  if (opts.requestTimeoutS != null && Number.isFinite(Number(opts.requestTimeoutS)) && Number(opts.requestTimeoutS) >= 5) {
-    body.request_timeout_s = Number(opts.requestTimeoutS);
+  const body = {};
+  if (!opts.unpauseOnly) {
+    const insecureSkipVerify = opts.insecureSkipVerify !== undefined
+      ? opts.insecureSkipVerify
+      : (Boolean(document.getElementById("launch-insecure-ssl-toggle")?.checked || document.getElementById("cfg-insecure-skip-verify")?.checked) || null);
+    if (opts.mock !== undefined && opts.mock !== null) {
+      body.mock = opts.mock;
+    }
+    if (insecureSkipVerify !== null) {
+      body.insecure_skip_verify = insecureSkipVerify;
+    }
+    if (opts.concurrency != null && Number.isFinite(Number(opts.concurrency)) && Number(opts.concurrency) >= 1) {
+      body.concurrency = Math.floor(Number(opts.concurrency));
+    }
+    if (opts.requestTimeoutS != null && Number.isFinite(Number(opts.requestTimeoutS)) && Number(opts.requestTimeoutS) >= 5) {
+      body.request_timeout_s = Number(opts.requestTimeoutS);
+    }
   }
   const triggerBtn = opts.buttonEl || null;
   const origLabel = triggerBtn ? triggerBtn.textContent : "";
@@ -2146,8 +2312,12 @@ async function resumeRunById(runId, opts = {}) {
       method: "POST",
       body: JSON.stringify(body),
     });
-    const concNote = res.concurrency ? ` (concurrency=${res.concurrency})` : "";
-    showBanner(`Resumed failed/remaining tasks for '${res.run_id}'${concNote} (PID ${res.pid}). Completed checkpoints preserved.`, "success");
+    if (res.unpaused) {
+      showBanner(`Resumed paused run '${res.run_id}' immediately (PID ${res.pid}).`, "success");
+    } else {
+      const concNote = res.concurrency ? ` (concurrency=${res.concurrency})` : "";
+      showBanner(`Resumed failed/remaining tasks for '${res.run_id}'${concNote} (PID ${res.pid}). Completed checkpoints preserved.`, "success");
+    }
     state.monitorRunId = res.run_id;
     switchTab("monitor");
     await refreshRunsList();
@@ -2182,7 +2352,11 @@ async function handleResumeSelectedRun() {
     showBanner("Select an existing run from the Resume dropdown first.", "error");
     return;
   }
-  await handleResumeRunById(runId);
+  const targetRun = (state.runs || []).find((r) => r.run_id === runId);
+  await resumeRunById(runId, {
+    unpauseOnly: Boolean(targetRun && targetRun.status === "paused"),
+    buttonEl: document.getElementById("btn-resume-selected"),
+  });
 }
 
 /* ---------------- TAB 2: LIVE PROGRESS MONITOR ---------------- */
@@ -2191,6 +2365,8 @@ function statusBadgeHtml(status) {
   const cls =
     status === "completed" ? "badge-completed" :
     status === "running" ? "badge-running" :
+    status === "paused" ? "badge-paused" :
+    status === "stopped" ? "badge-stopped" :
     status === "cancelled" ? "badge-cancelled" :
     status === "failed" ? "badge-failed" : "badge-partial";
   return `<span class="badge ${cls}">${esc(status)}</span>`;
@@ -2218,7 +2394,7 @@ async function refreshRunsList(alsoRefreshDetail = false) {
     const data = await apiFetch("/api/runs");
     state.runs = data.runs || [];
 
-    const runningCount = state.runs.filter((r) => r.status === "running").length;
+    const runningCount = state.runs.filter((r) => r.status === "running" || r.status === "paused").length;
     const pill = document.getElementById("running-count-pill");
     pill.textContent = String(runningCount);
     pill.classList.toggle("hidden", runningCount === 0);
@@ -2248,6 +2424,13 @@ async function refreshRunsList(alsoRefreshDetail = false) {
       }
     }
 
+    if (state.monitorRunId && !state.runs.some((r) => r.run_id === state.monitorRunId)) {
+      state.monitorRunId = null;
+    }
+    if (state.resultsRunId && !state.runs.some((r) => r.run_id === state.resultsRunId)) {
+      state.resultsRunId = null;
+    }
+
     populateResultsRunSelector();
     renderMonitorRunsTable();
 
@@ -2256,6 +2439,8 @@ async function refreshRunsList(alsoRefreshDetail = false) {
     }
     if (alsoRefreshDetail && state.monitorRunId) {
       await loadMonitorDetail(state.monitorRunId);
+    } else if (!state.monitorRunId) {
+      resetMonitorDetailEmpty();
     }
   } catch (err) {
     showBanner(`Failed to list runs: ${err.message}`, "error");
@@ -2282,31 +2467,44 @@ function renderMonitorRunsTable() {
         telemetryCell = `${trajDone}/${trajExp} traj | ${steps} steps | ${tools} tools`;
       }
       const modeBadgeCls = r.evaluation_mode === "agentic" ? "badge-running" : "badge-neutral";
-      const isSelected = r.run_id === state.monitorRunId ? "sig-row" : "";
+      const isSelected = r.run_id === state.monitorRunId;
+      const rowCls = isSelected ? "run-row-clickable run-row-selected sig-row" : "run-row-clickable";
+      const isPaused = r.status === "paused";
+      const canPause = Boolean(r.can_pause);
+      const canStop = Boolean(r.can_stop);
+      const pauseBtnHtml = canPause
+        ? `<button type="button" class="btn btn-secondary btn-xs" data-pause-run="${esc(r.run_id)}" title="Pause this running job (SIGSTOP)">Pause</button>`
+        : "";
+      const resumeBtnHtml = r.can_resume
+        ? `<button type="button" class="btn ${isPaused ? "btn-primary" : "btn-warning"} btn-xs" data-resume-run="${esc(r.run_id)}" data-unpause-only="${isPaused ? "1" : "0"}" title="${isPaused ? "Resume paused process immediately (SIGCONT)" : "Resume failed/remaining tasks only (keeps completed checkpoints)"}">${isPaused ? "Resume" : `Resume${r.failed_tasks_count > 0 ? ` (${r.failed_tasks_count})` : ""}`}</button>`
+        : "";
+      const stopBtnHtml = canStop
+        ? `<button type="button" class="btn btn-warning btn-xs" data-stop-run="${esc(r.run_id)}" title="Stop process gracefully and preserve checkpoints">Stop</button>`
+        : "";
       return `
-        <tr class="${isSelected}">
+        <tr class="${rowCls}" data-run-row="${esc(r.run_id)}">
           <td class="mono"><strong>${esc(r.run_id)}</strong></td>
           <td>${statusBadgeHtml(r.status)}</td>
           <td><span class="badge ${modeBadgeCls} mono">${esc(r.evaluation_mode)}</span></td>
           <td class="mono">${esc(r.preset)} (${esc(r.group_by)})</td>
           <td>${providerBadgeHtml(r)}</td>
-          <td class="mono">${p.responses_done}/${p.responses_expected}</td>
-          <td class="mono">${p.judgments_done}/${p.judgments_expected}</td>
-          <td class="mono">${esc(telemetryCell)}</td>
+          <td class="mono tabular-nums">${p.responses_done}/${p.responses_expected}</td>
+          <td class="mono tabular-nums">${p.judgments_done}/${p.judgments_expected}</td>
+          <td class="mono tabular-nums">${esc(telemetryCell)}</td>
           <td>
             <div style="display:flex;align-items:center;gap:8px;">
               <div class="progress-track"><div class="progress-fill ${r.status === "completed" ? "done" : ""}" style="width:${pct}%"></div></div>
-              <span class="mono" style="font-size:11.5px;">${pct.toFixed(0)}%</span>
+              <span class="mono run-pct" style="font-size:11.5px;">${pct.toFixed(0)}%</span>
             </div>
           </td>
           <td>
-            <div class="btn-group">
-              ${r.can_resume ? `<button type="button" class="btn btn-warning btn-xs" data-resume-run="${esc(r.run_id)}" title="Resume failed/remaining tasks only (keeps completed checkpoints)">Resume${r.failed_tasks_count > 0 ? ` (${r.failed_tasks_count})` : ""}</button>` : ""}
-              <button type="button" class="btn btn-secondary btn-xs" data-duplicate-run="${esc(r.run_id)}" title="Clone this run's config into Tab 1 with reuse cache pre-selected">Duplicate</button>
-              <button type="button" class="btn btn-secondary btn-xs" data-inspect-progress="${esc(r.run_id)}">Inspect</button>
-              ${r.status === "running" ? `<button type="button" class="btn-danger-xs" data-cancel-run="${esc(r.run_id)}">Cancel</button>` : ""}
-              ${(r.status === "cancelled" || r.status === "partial" || r.status === "failed") ? `<button type="button" class="btn btn-secondary btn-xs" data-resume-run="${esc(r.run_id)}">Resume</button>` : ""}
-              <button type="button" class="btn btn-ghost btn-xs" data-view-results="${esc(r.run_id)}">Results</button>
+            <div class="runs-actions-cell">
+              ${pauseBtnHtml}
+              ${resumeBtnHtml}
+              ${stopBtnHtml}
+              <button type="button" class="btn btn-ghost btn-xs" data-inspect-progress="${esc(r.run_id)}">Inspect</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-view-results="${esc(r.run_id)}">Results</button>
+              <button type="button" class="btn-ghost-danger" data-delete-run="${esc(r.run_id)}" title="Permanently delete this run directory">Delete</button>
             </div>
           </td>
         </tr>
@@ -2314,15 +2512,41 @@ function renderMonitorRunsTable() {
     })
     .join("");
 
-  tbody.querySelectorAll("[data-resume-run]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      resumeRunById(btn.dataset.resumeRun, { buttonEl: btn });
+  tbody.querySelectorAll("tr[data-run-row]").forEach((row) => {
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button") || e.target.closest("a")) return;
+      const rid = row.dataset.runRow;
+      if (!rid) return;
+      state.monitorRunId = rid;
+      renderMonitorRunsTable();
+      loadMonitorDetail(rid);
     });
   });
 
-  tbody.querySelectorAll("[data-duplicate-run]").forEach((btn) => {
+  tbody.querySelectorAll("[data-pause-run]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      duplicateRunToConfigure(btn.dataset.duplicateRun);
+      pauseRunById(btn.dataset.pauseRun, { buttonEl: btn });
+    });
+  });
+
+  tbody.querySelectorAll("[data-stop-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      stopRunById(btn.dataset.stopRun, { buttonEl: btn });
+    });
+  });
+
+  tbody.querySelectorAll("[data-delete-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      deleteRunById(btn.dataset.deleteRun, { buttonEl: btn });
+    });
+  });
+
+  tbody.querySelectorAll("[data-resume-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      resumeRunById(btn.dataset.resumeRun, {
+        unpauseOnly: btn.dataset.unpauseOnly === "1",
+        buttonEl: btn,
+      });
     });
   });
 
@@ -2361,12 +2585,47 @@ async function loadMonitorDetail(runId) {
     const p = d.progress || {};
     const failedCount = Number(d.failed_tasks_count || (d.failed_tasks || []).length || 0);
     const remainingCount = Number(d.remaining_tasks_count || 0);
-    const agenticSub = d.evaluation_mode === "agentic"
-      ? ` | Trajectories: ${p.trajectory_count ?? d.trajectory_count ?? 0}/${p.total_expected_trials ?? d.total_expected_trials ?? 0} | Steps: ${p.total_steps ?? d.total_steps ?? 0} | Tool calls: ${p.total_tool_calls ?? d.total_tool_calls ?? 0}`
-      : "";
-    const failedSub = failedCount > 0 ? ` | Failed tasks: ${failedCount}` : "";
-    document.getElementById("monitor-selected-subtitle").textContent =
-      `Status: ${d.status} | Mode: ${d.evaluation_mode} | Preset: ${d.preset} | Provider: ${resolveProviderMode(d)} | Parse failures: ${d.parse_failures}${failedSub}${agenticSub}`;
+    const pills = [
+      statusBadgeHtml(d.status),
+      providerBadgeHtml(d),
+      `<span class="monitor-meta-pill">Mode: <strong>${esc(d.evaluation_mode)}</strong></span>`,
+      `<span class="monitor-meta-pill">Preset: <strong class="mono">${esc(d.preset)}</strong></span>`,
+      `<span class="monitor-meta-pill">Parse failures: <strong>${esc(d.parse_failures)}</strong></span>`,
+    ];
+    if (d.pid && (d.status === "running" || d.status === "paused")) {
+      pills.push(`<span class="monitor-meta-pill">PID: <strong class="mono">${esc(d.pid)}</strong></span>`);
+    }
+    if (failedCount > 0) {
+      pills.push(`<span class="badge badge-failed">Failed tasks: ${esc(failedCount)}</span>`);
+    }
+    if (d.evaluation_mode === "agentic") {
+      const trajDone = p.trajectory_count ?? d.trajectory_count ?? 0;
+      const trajExp = p.total_expected_trials ?? d.total_expected_trials ?? 0;
+      const steps = p.total_steps ?? d.total_steps ?? 0;
+      const tools = p.total_tool_calls ?? d.total_tool_calls ?? 0;
+      pills.push(`<span class="monitor-meta-pill">Trajectories: <strong>${esc(trajDone)}/${esc(trajExp)}</strong></span>`);
+      pills.push(`<span class="monitor-meta-pill">Steps: <strong>${esc(steps)}</strong></span>`);
+      pills.push(`<span class="monitor-meta-pill">Tool calls: <strong>${esc(tools)}</strong></span>`);
+    }
+    document.getElementById("monitor-selected-subtitle").innerHTML = pills.join("");
+
+    // Lifecycle buttons (Pause / Stop / Cancel)
+    const lifecycleBox = document.getElementById("monitor-lifecycle-controls");
+    const pauseBtn = document.getElementById("monitor-pause-run-btn");
+    const stopBtn = document.getElementById("monitor-stop-run-btn");
+    const cancelBtn = document.getElementById("monitor-cancel-run-btn");
+    if (lifecycleBox && pauseBtn && stopBtn && cancelBtn) {
+      const showPause = Boolean(d.can_pause);
+      const showStop = Boolean(d.can_stop);
+      const showCancel = Boolean(d.can_cancel);
+      pauseBtn.classList.toggle("hidden", !showPause);
+      stopBtn.classList.toggle("hidden", !showStop);
+      cancelBtn.classList.toggle("hidden", !showCancel);
+      lifecycleBox.classList.toggle("hidden", !(showPause || showStop || showCancel));
+      pauseBtn.onclick = () => pauseRunById(d.run_id, { buttonEl: pauseBtn });
+      stopBtn.onclick = () => stopRunById(d.run_id, { buttonEl: stopBtn });
+      cancelBtn.onclick = () => cancelRunById(d.run_id, { buttonEl: cancelBtn });
+    }
 
     const resumeControls = document.getElementById("monitor-resume-controls");
     const resumeBtn = document.getElementById("monitor-resume-failed-btn");
@@ -2375,35 +2634,48 @@ async function loadMonitorDetail(runId) {
     if (resumeControls && resumeBtn && concInput) {
       if (d.can_resume) {
         resumeControls.classList.remove("hidden");
+        const isPaused = d.status === "paused";
+        const origConc = Number(d.concurrency || 4);
+        const origTimeout = Number(d.request_timeout_s || 240);
         if (concInput.dataset.runId !== d.run_id) {
           const has429 = (d.failed_tasks || []).some((ft) => ft.status_code === 429)
             || (d.error_events || []).some((e) => e.includes("429") || e.includes("RESOURCE_EXHAUSTED"));
-          const defaultConc = has429
-            ? Math.max(1, Math.min(2, Number(d.concurrency || 2)))
-            : Math.max(1, Number(d.concurrency || 4));
+          const defaultConc = isPaused
+            ? Math.max(1, origConc)
+            : (has429 ? Math.max(1, Math.min(2, origConc)) : Math.max(1, origConc));
           concInput.value = String(defaultConc);
           concInput.dataset.runId = d.run_id;
         }
         if (timeoutInput && timeoutInput.dataset.runId !== d.run_id) {
           const hasTimeout = (d.failed_tasks || []).some((ft) => /timeout|timed out/i.test(String(ft.error || "")))
             || (d.error_events || []).some((e) => /timeout|timed out/i.test(String(e || "")));
-          const curTimeout = Number(d.request_timeout_s || 240);
-          const defaultTimeout = hasTimeout ? Math.max(240, Math.ceil(curTimeout * 2)) : curTimeout;
+          const defaultTimeout = isPaused
+            ? origTimeout
+            : (hasTimeout ? Math.max(240, Math.ceil(origTimeout * 2)) : origTimeout);
           timeoutInput.value = String(defaultTimeout);
           timeoutInput.dataset.runId = d.run_id;
         }
         const labelCount = failedCount > 0 ? failedCount : remainingCount;
-        resumeBtn.textContent = failedCount > 0
-          ? `Resume Failed Tasks (${failedCount})`
-          : (labelCount > 0 ? `Resume Remaining Tasks (${labelCount})` : "Resume Run");
+        resumeBtn.textContent = isPaused
+          ? "Resume Paused Run"
+          : (failedCount > 0
+            ? `Resume Failed Tasks (${failedCount})`
+            : (labelCount > 0 ? `Resume Remaining Tasks (${labelCount})` : "Resume Run"));
         resumeBtn.onclick = () => {
           const concVal = Number(concInput.value);
           const timeoutVal = timeoutInput ? Number(timeoutInput.value) : null;
-          resumeRunById(d.run_id, {
-            concurrency: Number.isFinite(concVal) && concVal >= 1 ? concVal : null,
-            requestTimeoutS: Number.isFinite(timeoutVal) && timeoutVal >= 5 ? timeoutVal : null,
-            buttonEl: resumeBtn,
-          });
+          const overridesChanged =
+            (Number.isFinite(concVal) && concVal !== origConc) ||
+            (timeoutVal != null && Number.isFinite(timeoutVal) && timeoutVal !== origTimeout);
+          if (isPaused && !overridesChanged) {
+            resumeRunById(d.run_id, { unpauseOnly: true, buttonEl: resumeBtn });
+          } else {
+            resumeRunById(d.run_id, {
+              concurrency: Number.isFinite(concVal) && concVal >= 1 ? concVal : null,
+              requestTimeoutS: Number.isFinite(timeoutVal) && timeoutVal >= 5 ? timeoutVal : null,
+              buttonEl: resumeBtn,
+            });
+          }
         };
       } else {
         resumeControls.classList.add("hidden");
@@ -2414,17 +2686,6 @@ async function loadMonitorDetail(runId) {
     if (dupBtn) {
       dupBtn.classList.remove("hidden");
       dupBtn.onclick = () => duplicateRunToConfigure(d.run_id);
-    }
-
-    const cancelBtn = document.getElementById("monitor-cancel-run-btn");
-    if (cancelBtn) {
-      if (d.status === "running") {
-        cancelBtn.classList.remove("hidden");
-        cancelBtn.onclick = () => handleCancelRun(d.run_id);
-      } else {
-        cancelBtn.classList.add("hidden");
-        cancelBtn.onclick = null;
-      }
     }
 
     const quickResumeBtn = document.getElementById("monitor-resume-run-btn");
@@ -2445,6 +2706,12 @@ async function loadMonitorDetail(runId) {
       state.resultsRunId = d.run_id;
       switchTab("results");
     };
+
+    const deleteBtn = document.getElementById("monitor-delete-run-btn");
+    if (deleteBtn) {
+      deleteBtn.classList.remove("hidden");
+      deleteBtn.onclick = () => deleteRunById(d.run_id, { buttonEl: deleteBtn });
+    }
 
     const failedPanel = document.getElementById("monitor-failed-tasks-panel");
     const failedCountEl = document.getElementById("monitor-failed-tasks-count");
@@ -3096,8 +3363,8 @@ function renderForestPlot(summary, metric) {
     const tv = minX + ((maxX - minX) * i) / ticks;
     const tx = xPos(tv);
     gridSvg += `
-      <line x1="${tx.toFixed(1)}" y1="${topPad - 8}" x2="${tx.toFixed(1)}" y2="${height - bottomPad + 4}" stroke="#e2e8f0" stroke-width="1"/>
-      <text x="${tx.toFixed(1)}" y="${height - 10}" text-anchor="middle" font-size="11" fill="#475569" font-family="monospace">${fmtDelta(tv, 2)}</text>
+      <line x1="${tx.toFixed(1)}" y1="${topPad - 8}" x2="${tx.toFixed(1)}" y2="${height - bottomPad + 4}" stroke="#94a3b8" stroke-width="1"/>
+      <text x="${tx.toFixed(1)}" y="${height - 10}" text-anchor="middle" font-size="11" fill="#334155" font-family="monospace">${fmtDelta(tv, 2)}</text>
     `;
   }
 
@@ -3117,6 +3384,9 @@ function renderForestPlot(summary, metric) {
       : `${r.group_a} vs ${r.group_b}`;
     const label = rawLabel.length > 40 ? rawLabel.slice(0, 38) + ".." : rawLabel;
     const rightStat = `${fmtDelta(r.mean_delta, 3)} [${fmtDelta(r.ci_low, 2)}, ${fmtDelta(r.ci_high, 2)}] q=${fmtNum(r.q_value, 3)}`;
+    const markerSvg = isSig
+      ? `<polygon points="${mid.toFixed(1)},${(cy - 5.5).toFixed(1)} ${(mid + 5.5).toFixed(1)},${cy.toFixed(1)} ${mid.toFixed(1)},${(cy + 5.5).toFixed(1)} ${(mid - 5.5).toFixed(1)},${cy.toFixed(1)}" fill="${color}" stroke="#ffffff" stroke-width="0.75"/>`
+      : `<circle cx="${mid.toFixed(1)}" cy="${cy}" r="3.5" fill="${color}"/>`;
 
     itemsSvg += `
       <g>
@@ -3126,7 +3396,7 @@ function renderForestPlot(summary, metric) {
         <line x1="${lo.toFixed(1)}" y1="${cy}" x2="${hi.toFixed(1)}" y2="${cy}" stroke="${color}" stroke-width="2"/>
         <line x1="${lo.toFixed(1)}" y1="${cy - 4}" x2="${lo.toFixed(1)}" y2="${cy + 4}" stroke="${color}" stroke-width="1.5"/>
         <line x1="${hi.toFixed(1)}" y1="${cy - 4}" x2="${hi.toFixed(1)}" y2="${cy + 4}" stroke="${color}" stroke-width="1.5"/>
-        <circle cx="${mid.toFixed(1)}" cy="${cy}" r="${isSig ? 4.5 : 3.5}" fill="${color}"/>
+        ${markerSvg}
         <text x="${leftPad + plotW + 12}" y="${cy + 4}" text-anchor="start" font-size="11" font-family="monospace" fill="${isSig ? "#1e3a8a" : "#334155"}">${esc(rightStat)}</text>
       </g>
     `;
@@ -3134,9 +3404,9 @@ function renderForestPlot(summary, metric) {
 
   container.innerHTML = `
     <svg viewBox="0 0 ${width} ${height}" style="width:100%;max-width:${width}px;height:auto;display:block;" role="img" aria-label="Forest plot of paired effect sizes with 95 percent confidence intervals">
-      <text x="${leftPad}" y="18" font-size="11.5" font-weight="700" fill="#334155">${esc(fam)} (${esc(metric)}) - Blue = BH FDR q &lt;= 0.05</text>
+      <text x="${leftPad}" y="18" font-size="11.5" font-weight="700" fill="#334155">${esc(fam)} (${esc(metric)}) - Blue Diamond = BH FDR q &lt;= 0.05 | Slate Circle = Not Significant</text>
       ${gridSvg}
-      <line x1="${zeroX.toFixed(1)}" y1="${topPad - 10}" x2="${zeroX.toFixed(1)}" y2="${height - bottomPad + 6}" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="4,3"/>
+      <line x1="${zeroX.toFixed(1)}" y1="${topPad - 10}" x2="${zeroX.toFixed(1)}" y2="${height - bottomPad + 6}" stroke="#991b1b" stroke-width="1.5" stroke-dasharray="4,3"/>
       ${itemsSvg}
     </svg>
   `;

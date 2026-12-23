@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>agent-name-eval - Experimental Evaluation Workbench</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='15' font-weight='700' fill='%23ffffff'%3EAE%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/styles.css?v=8">
+  <link rel="stylesheet" href="/static/styles.css?v=9">
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -182,9 +182,9 @@
                   autocomplete="off"
                 >
                 <div class="btn-group">
-                  <button type="button" id="btn-set-manual-names" class="btn btn-primary btn-sm">Set Manual Name(s)</button>
-                  <button type="button" id="btn-add-manual-names" class="btn btn-secondary btn-sm">+ Add Name(s)</button>
-                  <button type="button" id="btn-clear-manual-names" class="btn btn-ghost btn-sm" title="Clear all named conditions and keep only the neutral baseline">Clear Names</button>
+                  <button type="button" id="btn-set-manual-names" class="btn btn-secondary btn-sm btn-replace-names" title="Replace active conditions with these agent name(s)">Replace Names</button>
+                  <button type="button" id="btn-add-manual-names" class="btn btn-secondary btn-sm" title="Append agent name(s) to the current condition list">+ Add to List</button>
+                  <button type="button" id="btn-clear-manual-names" class="btn btn-ghost btn-sm" title="Clear all named conditions and keep only the neutral baseline">Clear All</button>
                 </div>
               </div>
 
@@ -375,110 +375,81 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">Execution Parameters, Vertex AI &amp; Benchmark Scope</h2>
-                <p class="card-desc">Configure cell repeats, sampling temperature, Vertex AI credentials metadata, and optional GCS output sync.</p>
+                <p class="card-desc">Set core repeats, concurrency, and task scope. Open advanced settings for Vertex AI, timeouts, random seed, or corporate proxy options.</p>
               </div>
             </div>
 
-            <div class="form-row five-col">
+            <div class="form-row two-col">
               <div class="field-group">
                 <label class="field-label" for="cfg-repeats">Repeats per Cell</label>
                 <input id="cfg-repeats" class="text-input" type="number" min="1" max="20" value="2">
               </div>
               <div class="field-group">
-                <label class="field-label" for="cfg-temperature">Global Temperature (optional)</label>
-                <input id="cfg-temperature" class="text-input" type="number" min="0" max="2" step="0.1" placeholder="Model default">
-              </div>
-              <div class="field-group">
                 <label class="field-label" for="cfg-concurrency">Base Concurrency</label>
                 <input id="cfg-concurrency" class="text-input" type="number" min="1" max="256" value="16">
               </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-request-timeout" title="Per-request HTTP timeout in seconds (raise for slow thinking models)">Request Timeout (s)</label>
-                <input id="cfg-request-timeout" class="text-input" type="number" min="5" max="1800" step="10" value="240">
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-seed">Random Seed</label>
-                <input id="cfg-seed" class="text-input" type="number" value="42">
-              </div>
             </div>
 
-            <div class="form-row four-col mt-12">
-              <div class="field-group">
-                <label class="field-label" for="cfg-subject-concurrency">Subject Pool Concurrency</label>
-                <input id="cfg-subject-concurrency" class="text-input" type="number" min="1" max="256" placeholder="Auto (= Base)">
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-judge-concurrency">Judge Pool Concurrency</label>
-                <input id="cfg-judge-concurrency" class="text-input" type="number" min="1" max="256" placeholder="Auto (= Base)">
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-subprocess-concurrency">Subprocess Pool Limit</label>
-                <input id="cfg-subprocess-concurrency" class="text-input" type="number" min="1" max="128" placeholder="Auto (CPU)">
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-min-concurrency">Min Concurrency Floor</label>
-                <input id="cfg-min-concurrency" class="text-input" type="number" min="1" max="256" value="1" placeholder="1">
-              </div>
-            </div>
+            <details class="advanced-disclosure mt-12">
+              <summary class="advanced-summary">Parallel Pool &amp; Rate-Limit Controls (Subject/Judge Pools, AIMD Backoff, Per-Provider Limits)</summary>
+              <div class="advanced-body">
+                <div class="form-row four-col">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-subject-concurrency">Subject Pool Concurrency</label>
+                    <input id="cfg-subject-concurrency" class="text-input" type="number" min="1" max="256" placeholder="Auto (= Base)">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-judge-concurrency">Judge Pool Concurrency</label>
+                    <input id="cfg-judge-concurrency" class="text-input" type="number" min="1" max="256" placeholder="Auto (= Base)">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-subprocess-concurrency">Subprocess Pool Limit</label>
+                    <input id="cfg-subprocess-concurrency" class="text-input" type="number" min="1" max="128" placeholder="Auto (CPU)">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-min-concurrency">Min Concurrency Floor</label>
+                    <input id="cfg-min-concurrency" class="text-input" type="number" min="1" max="256" value="1" placeholder="1">
+                  </div>
+                </div>
 
-            <div class="form-row three-col mt-12">
-              <div class="field-group">
-                <label class="field-label" for="cfg-requests-per-minute">Requests / Min (RPM)</label>
-                <input id="cfg-requests-per-minute" class="text-input" type="number" min="1" step="1" placeholder="Unbounded">
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-max-rps">Optional Global Max RPS Override</label>
-                <input id="cfg-max-rps" class="text-input" type="number" min="0.1" step="0.5" placeholder="Unbounded">
-              </div>
-              <div class="field-group">
-                <label class="field-label">Adaptive 429 Concurrency Backoff</label>
-                <div class="toggle-box">
-                  <label class="checkbox-label">
-                    <input type="checkbox" id="cfg-adaptive-concurrency" checked>
-                    <span>Auto AIMD backoff on HTTP 429 &amp; recovery on 200 OK</span>
-                  </label>
+                <div class="form-row three-col mt-12">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-requests-per-minute">Requests / Min (RPM)</label>
+                    <input id="cfg-requests-per-minute" class="text-input" type="number" min="1" step="1" placeholder="Unbounded">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-max-rps">Optional Global Max RPS Override</label>
+                    <input id="cfg-max-rps" class="text-input" type="number" min="0.1" step="0.5" placeholder="Unbounded">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">Adaptive 429 Concurrency Backoff</label>
+                    <div class="toggle-box">
+                      <label class="checkbox-label">
+                        <input type="checkbox" id="cfg-adaptive-concurrency" checked>
+                        <span>Auto AIMD backoff on HTTP 429 &amp; recovery on 200 OK</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="form-row three-col mt-12">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-per-provider-concurrency">Per-Provider Concurrency (KEY=INT)</label>
+                    <input id="cfg-per-provider-concurrency" class="text-input mono" type="text" placeholder="e.g. vertex_gemini=8, openai=4">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-per-model-concurrency">Per-Model Concurrency (MODEL=INT)</label>
+                    <input id="cfg-per-model-concurrency" class="text-input mono" type="text" placeholder="e.g. gpt-4o=4, gemini-2.5-pro=6">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-per-provider-rps">Per-Provider Max RPS (KEY=FLOAT)</label>
+                    <input id="cfg-per-provider-rps" class="text-input mono" type="text" placeholder="e.g. vertex_anthropic=5.0, openai=2.5">
+                  </div>
                 </div>
               </div>
-            </div>
+            </details>
 
-            <div class="form-row three-col mt-12">
-              <div class="field-group">
-                <label class="field-label" for="cfg-per-provider-concurrency">Per-Provider Concurrency (`KEY=INT`)</label>
-                <input id="cfg-per-provider-concurrency" class="text-input mono" type="text" placeholder="e.g. vertex_gemini=8, openai=4">
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-per-model-concurrency">Per-Model Concurrency (`MODEL=INT`)</label>
-                <input id="cfg-per-model-concurrency" class="text-input mono" type="text" placeholder="e.g. gpt-4o=4, gemini-2.5-pro=6">
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-per-provider-rps">Per-Provider Max RPS (`KEY=FLOAT`)</label>
-                <input id="cfg-per-provider-rps" class="text-input mono" type="text" placeholder="e.g. vertex_anthropic=5.0, openai=2.5">
-              </div>
-            </div>
-
-            <div class="form-row three-col mt-12">
-              <div class="field-group">
-                <label class="field-label" for="cfg-vertex-project">Vertex AI `project_id` (Live Vertex)</label>
-                <input id="cfg-vertex-project" class="text-input" type="text" placeholder="e.g. my-gcp-research-project">
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-vertex-location">Vertex AI `location`</label>
-                <input id="cfg-vertex-location" class="text-input" type="text" placeholder="global">
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-gcs-uri">Optional GCS Output URI</label>
-                <input id="cfg-gcs-uri" class="text-input" type="text" placeholder="gs://bucket/agent-name-eval/run-01">
-              </div>
-            </div>
-
-            <div class="toggle-box mt-12">
-              <label class="checkbox-label">
-                <input type="checkbox" id="cfg-insecure-skip-verify">
-                <span>Skip SSL/TLS certificate verification (`execution.insecure_skip_verify`, optional - for corporate proxies such as Netskope; default off)</span>
-              </label>
-            </div>
-
-            <div class="field-group mt-12">
+            <div class="field-group mt-16">
               <div class="subsection-header">
                 <span class="field-label" id="cfg-task-scope-label">Benchmark Task Scope (19 Shipped Tasks: 6 Objective + 13 Open-Ended)</span>
                 <div class="btn-group">
@@ -488,6 +459,48 @@
               </div>
               <div id="tasks-checklist" class="task-chip-grid" role="group" aria-labelledby="cfg-task-scope-label"></div>
             </div>
+
+            <details class="disclosure-card mt-16">
+              <summary class="disclosure-summary">Advanced Execution &amp; Cloud Settings (Vertex AI, Timeouts, Seed, Proxy)</summary>
+              <div class="disclosure-body">
+                <div class="form-row three-col">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-temperature">Global Temperature (optional)</label>
+                    <input id="cfg-temperature" class="text-input" type="number" min="0" max="2" step="0.1" placeholder="Model default">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-request-timeout" title="Per-request HTTP timeout in seconds (raise for slow thinking models)">Request Timeout (s)</label>
+                    <input id="cfg-request-timeout" class="text-input" type="number" min="5" max="1800" step="10" value="240">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-seed">Random Seed</label>
+                    <input id="cfg-seed" class="text-input" type="number" value="42">
+                  </div>
+                </div>
+
+                <div class="form-row three-col mt-12">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-vertex-project">Vertex AI `project_id` (Live Vertex)</label>
+                    <input id="cfg-vertex-project" class="text-input" type="text" placeholder="e.g. my-gcp-research-project">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-vertex-location">Vertex AI `location`</label>
+                    <input id="cfg-vertex-location" class="text-input" type="text" placeholder="global">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-gcs-uri">Optional GCS Output URI</label>
+                    <input id="cfg-gcs-uri" class="text-input" type="text" placeholder="gs://bucket/agent-name-eval/run-01">
+                  </div>
+                </div>
+
+                <div class="toggle-box mt-12">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="cfg-insecure-skip-verify">
+                    <span>Skip SSL/TLS certificate verification (`execution.insecure_skip_verify`, optional - for corporate proxies such as Netskope; default off)</span>
+                  </label>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
 
@@ -511,14 +524,6 @@
             </div>
 
             <div class="toggle-box mt-12">
-              <label class="checkbox-label strong-toggle">
-                <input type="checkbox" id="launch-insecure-ssl-toggle">
-                <span>Skip SSL/TLS Verification (Netskope / Proxy)</span>
-              </label>
-              <p class="helper-text">Optional (default off). Disables TLS certificate verification for corporate proxies.</p>
-            </div>
-
-            <div class="toggle-box mt-12">
               <div class="field-group">
                 <label class="field-label" for="launch-seed-run-select">Reuse Matching Responses from Run (Speed-Up Cache)</label>
                 <select id="launch-seed-run-select" class="select-input">
@@ -527,6 +532,17 @@
                 <p id="launch-seed-helper" class="helper-text">Optional. Copies compatible completed responses, judgments, and trajectories from an earlier run so unchanged trials skip immediately via `--resume`.</p>
               </div>
             </div>
+
+            <details class="disclosure-card disclosure-compact mt-12">
+              <summary class="disclosure-summary">Network &amp; Proxy Options (SSL / Netskope)</summary>
+              <div class="disclosure-body">
+                <label class="checkbox-label strong-toggle">
+                  <input type="checkbox" id="launch-insecure-ssl-toggle">
+                  <span>Skip SSL/TLS Verification (Netskope / Proxy)</span>
+                </label>
+                <p class="helper-text">Optional (default off). Disables TLS certificate verification for corporate proxies.</p>
+              </div>
+            </details>
 
             <div id="validation-summary-box" class="validation-box valid mt-12" aria-live="polite">
               <div class="val-status-line">
@@ -560,11 +576,16 @@
               </div>
             </div>
 
-            <div class="yaml-preview-header mt-16">
-              <span class="field-label">Resolved `config.yaml` Preview</span>
-              <button type="button" id="btn-copy-yaml" class="btn btn-ghost btn-xs">Copy YAML</button>
-            </div>
-            <pre id="yaml-preview-code" class="code-preview" tabindex="0">Loading preset configuration...</pre>
+            <details id="yaml-preview-drawer" class="yaml-details mt-16">
+              <summary class="yaml-details-summary">Inspect Resolved <code>config.yaml</code> Preview</summary>
+              <div class="yaml-details-body">
+                <div class="yaml-preview-header">
+                  <span class="field-label">Resolved <code>config.yaml</code></span>
+                  <button type="button" id="btn-copy-yaml" class="btn btn-ghost btn-xs">Copy YAML</button>
+                </div>
+                <pre id="yaml-preview-code" class="code-preview" tabindex="0">Loading preset configuration...</pre>
+              </div>
+            </details>
           </div>
         </aside>
       </div>
@@ -607,12 +628,16 @@
 
       <div id="monitor-detail-card" class="card mt-16">
         <div class="card-header">
-          <div>
+          <div class="monitor-detail-heading">
             <h2 class="card-title">Live Cell-by-Cell Progress: <span id="monitor-selected-title" class="mono">Select a run</span></h2>
-            <p class="card-desc" id="monitor-selected-subtitle">Click any run above to inspect live phase progress, per-condition cells, and launcher logs.</p>
+            <div class="monitor-meta-pills" id="monitor-selected-subtitle">Click any run above to inspect live phase progress, per-condition cells, and launcher logs.</div>
           </div>
-          <div class="header-actions">
-            <button type="button" id="monitor-cancel-run-btn" class="btn btn-danger-sm hidden">Cancel Run</button>
+          <div class="header-actions monitor-header-actions">
+            <div id="monitor-lifecycle-controls" class="segmented-control seg-lifecycle hidden" role="group" aria-label="Run lifecycle controls">
+              <button type="button" id="monitor-pause-run-btn" class="seg-btn hidden" title="Pause running process (SIGSTOP) - zero API calls until resumed">Pause</button>
+              <button type="button" id="monitor-stop-run-btn" class="seg-btn seg-btn-warn hidden" title="Stop running process (SIGTERM) and keep completed checkpoints so you can resume later">Stop</button>
+              <button type="button" id="monitor-cancel-run-btn" class="seg-btn seg-btn-danger hidden" title="Stop and mark this run as cancelled">Cancel</button>
+            </div>
             <button type="button" id="monitor-resume-run-btn" class="btn btn-secondary btn-sm hidden">Resume Run</button>
             <div id="monitor-resume-controls" class="resume-inline-controls hidden">
               <label class="resume-conc-label" for="monitor-resume-concurrency" title="Override concurrency when resuming (lower helps avoid HTTP 429 rate limits)">
@@ -627,6 +652,7 @@
             </div>
             <button type="button" id="monitor-duplicate-run-btn" class="btn btn-secondary btn-sm hidden">Duplicate Config</button>
             <button type="button" id="monitor-open-results-btn" class="btn btn-primary btn-sm hidden">Open in Results &amp; Analysis</button>
+            <button type="button" id="monitor-delete-run-btn" class="btn btn-secondary btn-secondary-danger btn-sm hidden" title="Stop if running and permanently delete this run directory">Delete Run</button>
           </div>
         </div>
 
@@ -702,12 +728,12 @@
           <div class="field-group">
             <span class="field-label">Actions &amp; Artifacts</span>
             <div class="btn-group">
-              <button type="button" id="results-duplicate-run-btn" class="btn btn-primary btn-sm" title="Clone this run's config into Tab 1 with reuse cache pre-selected">Duplicate Config</button>
-              <a id="dl-report-md" class="btn btn-secondary btn-sm" href="#" download>report.md</a>
-              <a id="dl-summary-json" class="btn btn-secondary btn-sm" href="#" download>summary.json</a>
-              <a id="dl-results-csv" class="btn btn-secondary btn-sm" href="#" download>results.csv</a>
-              <a id="dl-phase-timings-json" class="btn btn-secondary btn-sm" href="#" download>phase_timings.json</a>
-              <a id="dl-progress-json" class="btn btn-secondary btn-sm" href="#" download>progress.json</a>
+              <button type="button" id="results-duplicate-run-btn" class="btn btn-secondary btn-sm" title="Clone this run's config into Tab 1 with reuse cache pre-selected">Duplicate Config</button>
+              <a id="dl-report-md" class="btn btn-secondary btn-sm" href="#" download>Report (Markdown)</a>
+              <a id="dl-summary-json" class="btn btn-secondary btn-sm" href="#" download>Summary (JSON)</a>
+              <a id="dl-results-csv" class="btn btn-secondary btn-sm" href="#" download>Dataset (CSV)</a>
+              <a id="dl-phase-timings-json" class="btn btn-secondary btn-sm" href="#" download>Timings (JSON)</a>
+              <a id="dl-progress-json" class="btn btn-secondary btn-sm" href="#" download>Progress (JSON)</a>
             </div>
           </div>
         </div>
@@ -872,6 +898,6 @@
     </section>
   </main>
 
-  <script type="module" src="/static/app.js?v=11"></script>
+  <script type="module" src="/static/app.js?v=12"></script>
 </body>
 </html>
