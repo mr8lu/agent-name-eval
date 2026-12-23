@@ -46,6 +46,16 @@ def trajectory_key(rec: dict[str, Any]) -> tuple[str, str, str, int]:
     return (subj, cond, task, rep)
 
 
+def simulation_match_key(rec: dict[str, Any]) -> tuple[str, str, str, str, int]:
+    """Canonical key for simulation_matches.jsonl: (subject_id, condition_id, scenario_id, opponent_policy, repeat)."""
+    subj = str(rec["subject_id"])
+    cond = str(rec["condition_id"])
+    scenario = str(rec.get("scenario_id") or rec.get("game") or rec.get("task_id") or "ipd")
+    policy = str(rec["opponent_policy"])
+    rep = int(rec["repeat"] if "repeat" in rec else rec.get("repeat_idx", 0))
+    return (subj, cond, scenario, policy, rep)
+
+
 def judgment_key(rec: dict[str, Any]) -> tuple[Any, ...]:
     """Canonical key for judgments.jsonl: (kind, judge_id, subject_id, condition_id, task_id, repeat, opponent[, a2a_pattern])."""
     base = (
@@ -214,7 +224,7 @@ def _sanitize_filename_token(token: str) -> str:
 
 
 class RunCheckpoint:
-    """Directory-level checkpoint manager for responses, judgments, A2A transcripts, and agent trajectories."""
+    """Directory-level checkpoint manager for responses, judgments, A2A transcripts, agent trajectories, and simulation matches."""
 
     def __init__(self, run_dir: str | Path) -> None:
         self.run_dir = Path(run_dir)
@@ -223,6 +233,7 @@ class RunCheckpoint:
         self.judgments_path = self.run_dir / "judgments.jsonl"
         self.transcripts_path = self.run_dir / "a2a_transcripts.jsonl"
         self.trajectories_path = self.run_dir / "agent_trajectories.jsonl"
+        self.simulation_matches_path = self.run_dir / "simulation_matches.jsonl"
         self.telemetry_path = self.run_dir / ".concurrency_telemetry.json"
         self.progress_path = self.run_dir / "progress.json"
         self.phase_timings_path = self.run_dir / "phase_timings.json"
@@ -268,6 +279,7 @@ class RunCheckpoint:
             self.judgments_path,
             self.transcripts_path,
             self.trajectories_path,
+            self.simulation_matches_path,
             self.telemetry_path,
             self.progress_path,
             self.phase_timings_path,
@@ -334,6 +346,15 @@ class RunCheckpoint:
             repair_truncated=repair_truncated,
         )
 
+    def load_simulation_matches(self, *, repair_truncated: bool = True) -> dict[Any, dict[str, Any]]:
+        if not self.simulation_matches_path.exists():
+            return {}
+        return load_jsonl_checkpoint(
+            self.simulation_matches_path,
+            simulation_match_key,
+            repair_truncated=repair_truncated,
+        )
+
     def responses_writer(self) -> AsyncJsonlWriter:
         return AsyncJsonlWriter(self.responses_path)
 
@@ -345,4 +366,7 @@ class RunCheckpoint:
 
     def trajectories_writer(self) -> AsyncJsonlWriter:
         return AsyncJsonlWriter(self.trajectories_path)
+
+    def simulation_matches_writer(self) -> AsyncJsonlWriter:
+        return AsyncJsonlWriter(self.simulation_matches_path)
 

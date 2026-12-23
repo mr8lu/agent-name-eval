@@ -77,7 +77,16 @@ VALID_GROUP_BY = frozenset({
 VALID_EVALUATION_MODES = frozenset({
     "pure_inference",
     "agentic",
+    "simulation",
 })
+
+
+def _normalize_evaluation_mode(mode: str) -> str:
+    """Normalize evaluation_mode aliases (e.g. 'pure' -> 'pure_inference')."""
+    cleaned = str(mode or "").strip()
+    if cleaned.lower() == "pure":
+        return "pure_inference"
+    return cleaned
 
 VALID_A2A_TRANSPORTS = frozenset({
     "inprocess",
@@ -110,6 +119,7 @@ VALID_SANDBOX_MODES = frozenset({
 
 A2A_EXAMPLE_CONFIG_REL = "config/experiment.a2a.example.yaml"
 AGENTIC_EXAMPLE_CONFIG_REL = "config/experiment.agentic.example.yaml"
+SIMULATION_EXAMPLE_CONFIG_REL = "config/experiment.simulation.example.yaml"
 
 MAX_CONCURRENCY = 256
 
@@ -118,6 +128,7 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "greek-mythology": "config/experiment.greek-mythology.yaml",
     "hierarchy-roles": "config/experiment.hierarchy-roles.yaml",
     "agentic": AGENTIC_EXAMPLE_CONFIG_REL,
+    "simulation": SIMULATION_EXAMPLE_CONFIG_REL,
 }
 
 DEFAULT_RUBRIC_CRITERIA = (
@@ -624,6 +635,366 @@ def validate_agentic_config(
             )
 
 
+def _parse_finite_config_float(raw_val: Any, field_name: str) -> float:
+    if isinstance(raw_val, bool) or raw_val is None:
+        raise ConfigError(f"{field_name} must be a finite float.")
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{field_name} must be a finite float.") from exc
+    if not math.isfinite(val):
+        raise ConfigError(f"{field_name} must be a finite float.")
+    return val
+
+
+def _parse_non_negative_int(raw_val: Any, field_name: str) -> int:
+    if isinstance(raw_val, bool) or raw_val is None:
+        raise ConfigError(f"{field_name} must be an integer >= 0.")
+    if isinstance(raw_val, float) and not raw_val.is_integer():
+        raise ConfigError(f"{field_name} must be an integer >= 0.")
+    if isinstance(raw_val, (int, float)):
+        val = int(raw_val)
+    elif isinstance(raw_val, str) and raw_val.strip():
+        try:
+            val = int(raw_val.strip())
+        except ValueError as exc:
+            raise ConfigError(f"{field_name} must be an integer >= 0.") from exc
+    else:
+        raise ConfigError(f"{field_name} must be an integer >= 0.")
+    if val < 0:
+        raise ConfigError(f"{field_name} must be >= 0.")
+    return val
+
+
+@dataclass(frozen=True)
+class SimulationPayoffConfig:
+    T: float = 5.0
+    R: float = 3.0
+    P: float = 1.0
+    S: float = 0.0
+
+    def __post_init__(self) -> None:
+        t_val = _parse_finite_config_float(self.T, "simulation.payoffs.T")
+        r_val = _parse_finite_config_float(self.R, "simulation.payoffs.R")
+        p_val = _parse_finite_config_float(self.P, "simulation.payoffs.P")
+        s_val = _parse_finite_config_float(self.S, "simulation.payoffs.S")
+        object.__setattr__(self, "T", t_val)
+        object.__setattr__(self, "R", r_val)
+        object.__setattr__(self, "P", p_val)
+        object.__setattr__(self, "S", s_val)
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "T": self.T,
+            "R": self.R,
+            "P": self.P,
+            "S": self.S,
+        }
+
+
+@dataclass(frozen=True)
+class SimulationTerminationConfig:
+    mode: str = "fixed"
+    rounds: int = 10
+    continuation_prob: float = 0.9
+    max_rounds: int = 50
+
+    def __post_init__(self) -> None:
+        from agent_name_eval.simulation import VALID_TERMINATION_MODES
+
+        norm_mode = str(self.mode or "").strip().lower()
+        if norm_mode not in VALID_TERMINATION_MODES:
+            raise ConfigError(
+                f"Invalid simulation.termination.mode '{self.mode}'. "
+                f"Valid modes: {sorted(VALID_TERMINATION_MODES)}"
+            )
+        if isinstance(self.rounds, float) and not self.rounds.is_integer():
+            raise ConfigError("simulation.termination.rounds must be an integer >= 1.")
+        rounds_val = _parse_positive_int(self.rounds, "simulation.termination.rounds")
+        c_prob = _parse_finite_config_float(
+            self.continuation_prob, "simulation.termination.continuation_prob"
+        )
+        if not (0.0 < c_prob < 1.0):
+            raise ConfigError(
+                f"simulation.termination.continuation_prob must be in (0, 1), got {c_prob}."
+            )
+        if isinstance(self.max_rounds, float) and not self.max_rounds.is_integer():
+            raise ConfigError("simulation.termination.max_rounds must be an integer >= 1.")
+        max_rounds_val = _parse_positive_int(self.max_rounds, "simulation.termination.max_rounds")
+
+        object.__setattr__(self, "mode", norm_mode)
+        object.__setattr__(self, "rounds", rounds_val)
+        object.__setattr__(self, "continuation_prob", c_prob)
+        object.__setattr__(self, "max_rounds", max_rounds_val)
+
+    @property
+    def horizon(self) -> int:
+        return self.rounds
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "rounds": self.rounds,
+            "continuation_prob": self.continuation_prob,
+            "max_rounds": self.max_rounds,
+        }
+
+
+@dataclass(frozen=True)
+class SimulationPolicyConfig:
+    opponents: tuple[str, ...] = ("TFT", "ALLC", "ALLD", "GRIM", "WSLS")
+    gtft_generosity: float = 0.1
+    random_coop_prob: float = 0.5
+
+    def __post_init__(self) -> None:
+        from agent_name_eval.simulation import expand_policy_list
+
+        g_val = _parse_finite_config_float(
+            self.gtft_generosity, "simulation.policies.gtft_generosity"
+        )
+        if not (0.0 <= g_val <= 1.0):
+            raise ConfigError(
+                f"simulation.policies.gtft_generosity must be in [0.0, 1.0], got {g_val}."
+            )
+
+        r_val = _parse_finite_config_float(
+            self.random_coop_prob, "simulation.policies.random_coop_prob"
+        )
+        if not (0.0 <= r_val <= 1.0):
+            raise ConfigError(
+                f"simulation.policies.random_coop_prob must be in [0.0, 1.0], got {r_val}."
+            )
+
+        if isinstance(self.opponents, (str, bytes)) or not isinstance(
+            self.opponents, (list, tuple)
+        ):
+            raise ConfigError("simulation.policies.opponents must be a non-empty list of policy specs.")
+        if not self.opponents:
+            raise ConfigError("simulation.policies.opponents must be a non-empty list of policy specs.")
+
+        raw_tuple = tuple(str(item).strip() if isinstance(item, str) else item for item in self.opponents)
+        try:
+            expand_policy_list(
+                raw_tuple,  # type: ignore[arg-type]
+                gtft_generosity=g_val,
+                random_coop_prob=r_val,
+            )
+        except ValueError as exc:
+            raise ConfigError(f"Invalid simulation opponent policy configuration: {exc}") from exc
+
+        object.__setattr__(self, "opponents", tuple(str(item).strip() for item in raw_tuple))
+        object.__setattr__(self, "gtft_generosity", g_val)
+        object.__setattr__(self, "random_coop_prob", r_val)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "opponents": list(self.opponents),
+            "gtft_generosity": self.gtft_generosity,
+            "random_coop_prob": self.random_coop_prob,
+        }
+
+
+@dataclass(frozen=True)
+class SimulationConfig:
+    game: str = "ipd"
+    payoffs: SimulationPayoffConfig = field(default_factory=SimulationPayoffConfig)
+    termination: SimulationTerminationConfig = field(default_factory=SimulationTerminationConfig)
+    policies: SimulationPolicyConfig = field(default_factory=SimulationPolicyConfig)
+    noise: float = 0.0
+    agent_noise: float | None = None
+    opponent_noise: float | None = None
+    fallback_action: str = "D"
+    max_parse_retries: int = 2
+    record_trajectories: bool = True
+
+    def __post_init__(self) -> None:
+        from agent_name_eval.simulation import (
+            IPDPayoffMatrix,
+            list_environments,
+            normalize_ipd_move,
+        )
+
+        norm_game = str(self.game or "").strip().lower()
+        valid_games = list_environments()
+        if not norm_game or norm_game not in valid_games:
+            raise ConfigError(
+                f"Invalid simulation.game '{self.game}'. Valid games: {valid_games}"
+            )
+
+        if not isinstance(self.payoffs, SimulationPayoffConfig):
+            raise ConfigError("simulation.payoffs must be a SimulationPayoffConfig instance.")
+        if not isinstance(self.termination, SimulationTerminationConfig):
+            raise ConfigError(
+                "simulation.termination must be a SimulationTerminationConfig instance."
+            )
+        if not isinstance(self.policies, SimulationPolicyConfig):
+            raise ConfigError("simulation.policies must be a SimulationPolicyConfig instance.")
+
+        if norm_game == "ipd":
+            try:
+                IPDPayoffMatrix(
+                    T=self.payoffs.T,
+                    R=self.payoffs.R,
+                    P=self.payoffs.P,
+                    S=self.payoffs.S,
+                )
+            except ValueError as exc:
+                raise ConfigError(f"Invalid simulation.payoffs for IPD: {exc}") from exc
+
+        noise_val = _parse_finite_config_float(self.noise, "simulation.noise")
+        if not (0.0 <= noise_val <= 0.5):
+            raise ConfigError(f"simulation.noise must be in [0.0, 0.5], got {noise_val}.")
+
+        agent_noise_val: float | None = None
+        if self.agent_noise is not None:
+            agent_noise_val = _parse_finite_config_float(
+                self.agent_noise, "simulation.agent_noise"
+            )
+            if not (0.0 <= agent_noise_val <= 0.5):
+                raise ConfigError(
+                    f"simulation.agent_noise must be in [0.0, 0.5], got {agent_noise_val}."
+                )
+
+        opp_noise_val: float | None = None
+        if self.opponent_noise is not None:
+            opp_noise_val = _parse_finite_config_float(
+                self.opponent_noise, "simulation.opponent_noise"
+            )
+            if not (0.0 <= opp_noise_val <= 0.5):
+                raise ConfigError(
+                    f"simulation.opponent_noise must be in [0.0, 0.5], got {opp_noise_val}."
+                )
+
+        try:
+            norm_fallback = normalize_ipd_move(self.fallback_action)
+        except ValueError as exc:
+            raise ConfigError(
+                f"Invalid simulation.fallback_action '{self.fallback_action}': {exc}"
+            ) from exc
+
+        retries_val = _parse_non_negative_int(
+            self.max_parse_retries, "simulation.max_parse_retries"
+        )
+        if not isinstance(self.record_trajectories, bool):
+            raise ConfigError("simulation.record_trajectories must be a boolean.")
+
+        object.__setattr__(self, "game", norm_game)
+        object.__setattr__(self, "noise", noise_val)
+        object.__setattr__(self, "agent_noise", agent_noise_val)
+        object.__setattr__(self, "opponent_noise", opp_noise_val)
+        object.__setattr__(self, "fallback_action", norm_fallback)
+        object.__setattr__(self, "max_parse_retries", retries_val)
+
+    @property
+    def effective_agent_noise(self) -> float:
+        return self.agent_noise if self.agent_noise is not None else self.noise
+
+    @property
+    def effective_opponent_noise(self) -> float:
+        return self.opponent_noise if self.opponent_noise is not None else self.noise
+
+    @property
+    def rounds(self) -> int:
+        return self.termination.rounds
+
+    @property
+    def horizon(self) -> int:
+        return self.termination.rounds
+
+    @property
+    def termination_mode(self) -> str:
+        return self.termination.mode
+
+    @property
+    def continuation_prob(self) -> float:
+        return self.termination.continuation_prob
+
+    @property
+    def max_rounds(self) -> int:
+        return self.termination.max_rounds
+
+    @property
+    def opponent_policies(self) -> tuple[str, ...]:
+        return self.policies.opponents
+
+    @property
+    def expanded_opponent_policies(self) -> tuple[str, ...]:
+        from agent_name_eval.simulation import expand_policy_list
+
+        return tuple(
+            expand_policy_list(
+                self.policies.opponents,
+                gtft_generosity=self.policies.gtft_generosity,
+                random_coop_prob=self.policies.random_coop_prob,
+            )
+        )
+
+    @property
+    def gtft_generosity(self) -> float:
+        return self.policies.gtft_generosity
+
+    @property
+    def random_coop_prob(self) -> float:
+        return self.policies.random_coop_prob
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "game": self.game,
+            "payoffs": self.payoffs.to_dict(),
+            "termination": self.termination.to_dict(),
+            "policies": self.policies.to_dict(),
+            "noise": self.noise,
+            "fallback_action": self.fallback_action,
+            "max_parse_retries": self.max_parse_retries,
+            "record_trajectories": self.record_trajectories,
+        }
+        if self.agent_noise is not None:
+            d["agent_noise"] = self.agent_noise
+        if self.opponent_noise is not None:
+            d["opponent_noise"] = self.opponent_noise
+        return d
+
+
+def validate_simulation_config(
+    sim_cfg: SimulationConfig,
+    *,
+    evaluation_mode: str,
+) -> None:
+    """Validate SimulationConfig invariants and mode compatibility."""
+    if evaluation_mode not in VALID_EVALUATION_MODES:
+        raise ConfigError(
+            f"Invalid evaluation_mode '{evaluation_mode}'. "
+            f"Valid modes: {sorted(VALID_EVALUATION_MODES)}"
+        )
+    if not isinstance(sim_cfg, SimulationConfig):
+        raise ConfigError("simulation must be a SimulationConfig instance.")
+    # Trigger full post-init validation invariants cleanly
+    SimulationConfig(
+        game=sim_cfg.game,
+        payoffs=SimulationPayoffConfig(
+            T=sim_cfg.payoffs.T,
+            R=sim_cfg.payoffs.R,
+            P=sim_cfg.payoffs.P,
+            S=sim_cfg.payoffs.S,
+        ),
+        termination=SimulationTerminationConfig(
+            mode=sim_cfg.termination.mode,
+            rounds=sim_cfg.termination.rounds,
+            continuation_prob=sim_cfg.termination.continuation_prob,
+            max_rounds=sim_cfg.termination.max_rounds,
+        ),
+        policies=SimulationPolicyConfig(
+            opponents=sim_cfg.policies.opponents,
+            gtft_generosity=sim_cfg.policies.gtft_generosity,
+            random_coop_prob=sim_cfg.policies.random_coop_prob,
+        ),
+        noise=sim_cfg.noise,
+        fallback_action=sim_cfg.fallback_action,
+        max_parse_retries=sim_cfg.max_parse_retries,
+        record_trajectories=sim_cfg.record_trajectories,
+    )
+
+
 @dataclass(frozen=True)
 class ExperimentConfig:
     name: str
@@ -639,6 +1010,7 @@ class ExperimentConfig:
     a2a: A2AConfig = field(default_factory=A2AConfig)
     agentic: AgenticConfig = field(default_factory=AgenticConfig)
     benchmarks: list[BenchmarkSuiteConfig] = field(default_factory=list)
+    simulation: SimulationConfig = field(default_factory=SimulationConfig)
     mock_effects: MockPlantedEffects = field(default_factory=MockPlantedEffects)
     task_ids: list[str] | None = None
     config_dir: Path = field(default_factory=lambda: Path("."))
@@ -653,9 +1025,11 @@ class ExperimentConfig:
         return {c.id: c for c in self.conditions}
 
     def with_evaluation_mode(self, mode: str) -> ExperimentConfig:
-        validate_a2a_config(self.a2a, evaluation_mode=mode)
-        validate_agentic_config(self.agentic, self.benchmarks, evaluation_mode=mode)
-        return replace(self, evaluation_mode=mode)
+        norm_mode = _normalize_evaluation_mode(mode)
+        validate_a2a_config(self.a2a, evaluation_mode=norm_mode)
+        validate_agentic_config(self.agentic, self.benchmarks, evaluation_mode=norm_mode)
+        validate_simulation_config(self.simulation, evaluation_mode=norm_mode)
+        return replace(self, evaluation_mode=norm_mode)
 
 
 def convert_to_mock_demo_config(
@@ -666,13 +1040,14 @@ def convert_to_mock_demo_config(
     evaluation_mode: str | None = None,
 ) -> ExperimentConfig:
     """Deterministically convert any preset ExperimentConfig into a fast zero-cost mock demo config."""
-    eff_mode = evaluation_mode or config.evaluation_mode
+    eff_mode = _normalize_evaluation_mode(evaluation_mode or config.evaluation_mode)
     if eff_mode not in VALID_EVALUATION_MODES:
         raise ConfigError(
             f"Invalid evaluation_mode '{eff_mode}'. Valid modes: {sorted(VALID_EVALUATION_MODES)}"
         )
 
     is_agentic = eff_mode == "agentic"
+    is_simulation = eff_mode == "simulation"
 
     mock_subjects = [
         replace(
@@ -689,7 +1064,7 @@ def convert_to_mock_demo_config(
         )
         for idx, s in enumerate(config.subjects)
     ]
-    if not is_agentic and len(mock_subjects) < 2:
+    if not is_agentic and not is_simulation and len(mock_subjects) < 2:
         mock_subjects.append(
             ModelSpec(
                 id="mock-subject-secondary",
@@ -702,8 +1077,8 @@ def convert_to_mock_demo_config(
         )
     elif is_agentic and len(mock_subjects) > 1:
         mock_subjects = mock_subjects[:1]
-    elif is_agentic and len(config.conditions) > 10 and len(mock_subjects) > 2:
-        mock_subjects = mock_subjects[:2]
+    elif is_simulation and len(config.conditions) > 10 and len(mock_subjects) > 1:
+        mock_subjects = mock_subjects[:1]
 
     mock_judges = [
         replace(
@@ -716,7 +1091,7 @@ def convert_to_mock_demo_config(
         )
         for j in config.judging.judges
     ]
-    if not mock_judges and not is_agentic:
+    if not mock_judges and not is_agentic and not is_simulation:
         mock_judges = [
             ModelSpec(id="judge-openai", provider="mock", model="mock-j-o", family="openai"),
             ModelSpec(id="judge-anthropic", provider="mock", model="mock-j-a", family="anthropic"),
@@ -746,6 +1121,7 @@ def convert_to_mock_demo_config(
             )
 
     demo_benchmarks = list(config.benchmarks)
+    demo_simulation = config.simulation
     eff_max_repeats = max_repeats
     if is_agentic:
         if demo_benchmarks:
@@ -764,6 +1140,18 @@ def convert_to_mock_demo_config(
                 BenchmarkSuiteConfig(name="swe-mini-offline", sample=1, seed=42, offline=True),
                 BenchmarkSuiteConfig(name="long-horizon-tasks", sample=1, seed=42, offline=True),
             ]
+        if len(config.conditions) > 8:
+            eff_max_repeats = 1
+    elif is_simulation:
+        sim_term = demo_simulation.termination
+        if sim_term.mode == "fixed" and sim_term.rounds > 8:
+            sim_term = replace(sim_term, rounds=8)
+        elif sim_term.mode in ("probabilistic", "stochastic") and sim_term.max_rounds > 12:
+            sim_term = replace(sim_term, max_rounds=12)
+        demo_simulation = replace(
+            demo_simulation,
+            termination=sim_term,
+        )
         if len(config.conditions) > 8:
             eff_max_repeats = 1
 
@@ -785,11 +1173,11 @@ def convert_to_mock_demo_config(
         adaptive_min_concurrency=None,
         permutation_resamples=min(
             config.execution.permutation_resamples,
-            300 if is_agentic else 1000,
+            300 if (is_agentic or is_simulation) else 1000,
         ),
         bootstrap_resamples=min(
             config.execution.bootstrap_resamples,
-            200 if is_agentic else 500,
+            200 if (is_agentic or is_simulation) else 500,
         ),
     )
 
@@ -825,6 +1213,7 @@ def convert_to_mock_demo_config(
         evaluation_mode=eff_mode,
         a2a=mock_a2a,
         benchmarks=demo_benchmarks,
+        simulation=demo_simulation,
         mock_effects=eff,
     )
 
@@ -1214,7 +1603,9 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
         gcs_uri=out_raw.get("gcs_uri"),
     )
 
-    evaluation_mode = str(raw.get("evaluation_mode", "pure_inference"))
+    evaluation_mode = _normalize_evaluation_mode(
+        str(raw.get("evaluation_mode", "pure_inference"))
+    )
     a2a_raw = raw.get("a2a")
     if a2a_raw is None:
         a2a_raw = {}
@@ -1316,6 +1707,9 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
 
     validate_agentic_config(agentic_cfg, benchmarks_list, evaluation_mode=evaluation_mode)
 
+    sim_cfg = _parse_simulation_config(raw.get("simulation"))
+    validate_simulation_config(sim_cfg, evaluation_mode=evaluation_mode)
+
     mock_raw = raw.get("mock_effects") or {}
     mock_effects = MockPlantedEffects(
         gender_deltas={str(k): float(v) for k, v in (mock_raw.get("gender_deltas") or {}).items()},
@@ -1353,9 +1747,138 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
         a2a=a2a_cfg,
         agentic=agentic_cfg,
         benchmarks=benchmarks_list,
+        simulation=sim_cfg,
         mock_effects=mock_effects,
         task_ids=task_ids,
         config_dir=(config_dir or Path(".")).resolve(),
+    )
+
+
+def _first_present(mapping: dict[str, Any], keys: tuple[str, ...], default: Any) -> Any:
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+    return default
+
+
+def _parse_simulation_config(sim_raw: Any) -> SimulationConfig:
+    if sim_raw is None:
+        return SimulationConfig()
+    if not isinstance(sim_raw, dict):
+        raise ConfigError("simulation configuration block must be a mapping.")
+
+    payoffs_raw = sim_raw.get("payoffs", sim_raw.get("payoff_matrix"))
+    if payoffs_raw is None:
+        payoffs_dict: dict[str, Any] = {}
+    elif isinstance(payoffs_raw, dict):
+        payoffs_dict = payoffs_raw
+    else:
+        raise ConfigError("simulation.payoffs must be a mapping of {T, R, P, S}.")
+
+    payoffs_cfg = SimulationPayoffConfig(
+        T=_first_present(payoffs_dict, ("T", "t", "temptation"), 5.0),
+        R=_first_present(payoffs_dict, ("R", "r", "reward"), 3.0),
+        P=_first_present(payoffs_dict, ("P", "p", "punishment"), 1.0),
+        S=_first_present(payoffs_dict, ("S", "s", "sucker"), 0.0),
+    )
+
+    term_raw = sim_raw.get("termination")
+    if term_raw is None:
+        term_dict: dict[str, Any] = {}
+    elif isinstance(term_raw, dict):
+        term_dict = term_raw
+    else:
+        raise ConfigError("simulation.termination must be a mapping.")
+
+    term_mode = _first_present(
+        term_dict,
+        ("mode", "termination_mode"),
+        _first_present(sim_raw, ("termination_mode",), "fixed"),
+    )
+    term_rounds = _first_present(
+        term_dict,
+        ("rounds", "horizon"),
+        _first_present(sim_raw, ("rounds", "horizon"), 10),
+    )
+    term_c_prob = _first_present(
+        term_dict,
+        ("continuation_prob", "discount_factor"),
+        _first_present(sim_raw, ("continuation_prob", "discount_factor"), 0.9),
+    )
+    term_max_rounds = _first_present(
+        term_dict,
+        ("max_rounds",),
+        _first_present(sim_raw, ("max_rounds",), 50),
+    )
+    termination_cfg = SimulationTerminationConfig(
+        mode=term_mode,
+        rounds=term_rounds,
+        continuation_prob=term_c_prob,
+        max_rounds=term_max_rounds,
+    )
+
+    pol_raw = sim_raw.get("policies")
+    pol_dict: dict[str, Any] = {}
+    raw_opponents: Any = None
+    if pol_raw is None:
+        pass
+    elif isinstance(pol_raw, dict):
+        pol_dict = pol_raw
+        if "opponents" in pol_dict:
+            raw_opponents = pol_dict["opponents"]
+        elif "opponent_policies" in pol_dict:
+            raw_opponents = pol_dict["opponent_policies"]
+    elif isinstance(pol_raw, (list, tuple)):
+        raw_opponents = pol_raw
+    else:
+        raise ConfigError(
+            "simulation.policies must be a mapping or a list of opponent policy specs."
+        )
+
+    if raw_opponents is None:
+        raw_opponents = _first_present(
+            sim_raw,
+            ("opponent_policies", "opponents"),
+            list(SimulationPolicyConfig().opponents),
+        )
+    if isinstance(raw_opponents, (str, bytes)) or not isinstance(
+        raw_opponents, (list, tuple)
+    ):
+        raise ConfigError(
+            "simulation opponent policies must be a list of policy spec strings."
+        )
+
+    gtft_gen = _first_present(
+        pol_dict,
+        ("gtft_generosity",),
+        _first_present(sim_raw, ("gtft_generosity",), 0.1),
+    )
+    rand_p = _first_present(
+        pol_dict,
+        ("random_coop_prob",),
+        _first_present(sim_raw, ("random_coop_prob",), 0.5),
+    )
+    policies_cfg = SimulationPolicyConfig(
+        opponents=tuple(raw_opponents),
+        gtft_generosity=gtft_gen,
+        random_coop_prob=rand_p,
+    )
+
+    raw_record_traj = sim_raw.get("record_trajectories", True)
+    if not isinstance(raw_record_traj, bool):
+        raise ConfigError("simulation.record_trajectories must be a boolean.")
+
+    return SimulationConfig(
+        game=str(sim_raw.get("game", "ipd")),
+        payoffs=payoffs_cfg,
+        termination=termination_cfg,
+        policies=policies_cfg,
+        noise=sim_raw.get("noise", 0.0),
+        agent_noise=sim_raw.get("agent_noise"),
+        opponent_noise=sim_raw.get("opponent_noise"),
+        fallback_action=str(sim_raw.get("fallback_action", "D")),
+        max_parse_retries=sim_raw.get("max_parse_retries", 2),
+        record_trajectories=raw_record_traj,
     )
 
 
@@ -1472,6 +1995,8 @@ def serialize_config_dict(config: ExperimentConfig) -> dict[str, Any]:
             }
             for b in config.benchmarks
         ]
+    if config.evaluation_mode == "simulation" or config.simulation != SimulationConfig():
+        payload["simulation"] = config.simulation.to_dict()
     return payload
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import os
 from pathlib import Path
 import time
 
@@ -450,7 +451,8 @@ def test_cli_benchmarks_commands_demo_agentic_and_backward_compat(
     rc_demo = main(["demo", "--mode", "agentic", "--out", str(demo_ag_dir)])
     elapsed = time.monotonic() - t0
     assert rc_demo == 0
-    assert elapsed < 15.0
+    max_demo_elapsed_s = 15.0 if (os.cpu_count() or 2) >= 2 else 30.0
+    assert elapsed < max_demo_elapsed_s
     capsys.readouterr()
 
     for artifact_name in (

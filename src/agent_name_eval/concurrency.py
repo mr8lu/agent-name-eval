@@ -358,6 +358,20 @@ class ConcurrencyController:
         self.provider_in_flight: dict[str, int] = defaultdict(int)
         self.peak_provider_in_flight: dict[str, int] = defaultdict(int)
         self.provider_completed_calls: dict[str, int] = defaultdict(int)
+
+        self.simulation_enabled: bool = False
+        self.simulation_matches_expected: int = 0
+        self.simulation_rounds_expected: int = 0
+        self.simulation_matches_completed: int = 0
+        self.simulation_rounds_completed: int = 0
+        self.simulation_matches_by_condition: dict[str, int] = defaultdict(int)
+        self.simulation_rounds_by_condition: dict[str, int] = defaultdict(int)
+        self.simulation_matches_expected_by_condition: dict[str, int] = {}
+        self.simulation_rounds_expected_by_condition: dict[str, int] = {}
+        self.simulation_matches_by_policy: dict[str, int] = defaultdict(int)
+        self.simulation_rounds_by_policy: dict[str, int] = defaultdict(int)
+        self.simulation_matches_expected_by_policy: dict[str, int] = {}
+        self.simulation_rounds_expected_by_policy: dict[str, int] = {}
         self.provider_throttle_events: dict[str, int] = defaultdict(int)
         self.model_in_flight: dict[str, int] = defaultdict(int)
         self.peak_model_in_flight: dict[str, int] = defaultdict(int)
@@ -517,6 +531,91 @@ class ConcurrencyController:
     def record_response_completed(self) -> None:
         self.responses_completed += 1
         self.maybe_flush_telemetry()
+
+    def configure_simulation_progress(
+        self,
+        *,
+        condition_ids: list[str],
+        opponent_policies: list[str],
+        matches_per_condition: int,
+        matches_per_policy: int,
+        rounds_per_match: int,
+    ) -> None:
+        self.simulation_enabled = True
+        total_matches = len(condition_ids) * matches_per_condition
+        self.simulation_matches_expected = max(0, int(total_matches))
+        self.simulation_rounds_expected = max(0, int(total_matches * rounds_per_match))
+        self.simulation_matches_expected_by_condition = {
+            str(cid): max(0, int(matches_per_condition)) for cid in condition_ids
+        }
+        self.simulation_rounds_expected_by_condition = {
+            str(cid): max(0, int(matches_per_condition * rounds_per_match))
+            for cid in condition_ids
+        }
+        self.simulation_matches_expected_by_policy = {
+            str(pol): max(0, int(matches_per_policy)) for pol in opponent_policies
+        }
+        self.simulation_rounds_expected_by_policy = {
+            str(pol): max(0, int(matches_per_policy * rounds_per_match))
+            for pol in opponent_policies
+        }
+
+    def record_simulation_match_completed(
+        self,
+        *,
+        condition_id: str,
+        opponent_policy: str,
+        rounds_played: int,
+        flush: bool = True,
+    ) -> None:
+        self.simulation_enabled = True
+        r_cnt = max(0, int(rounds_played))
+        self.simulation_matches_completed += 1
+        self.simulation_rounds_completed += r_cnt
+        if condition_id:
+            self.simulation_matches_by_condition[str(condition_id)] += 1
+            self.simulation_rounds_by_condition[str(condition_id)] += r_cnt
+        if opponent_policy:
+            self.simulation_matches_by_policy[str(opponent_policy)] += 1
+            self.simulation_rounds_by_policy[str(opponent_policy)] += r_cnt
+        if flush:
+            self.maybe_flush_telemetry()
+
+    def build_simulation_progress_dict(self) -> dict[str, Any] | None:
+        if not self.simulation_enabled and self.simulation_matches_completed <= 0:
+            return None
+        all_cids = list(self.simulation_matches_expected_by_condition.keys())
+        for cid in self.simulation_matches_by_condition:
+            if cid not in all_cids:
+                all_cids.append(cid)
+        all_pols = list(self.simulation_matches_expected_by_policy.keys())
+        for pol in self.simulation_matches_by_policy:
+            if pol not in all_pols:
+                all_pols.append(pol)
+        return {
+            "matches_completed": int(self.simulation_matches_completed),
+            "matches_expected": int(self.simulation_matches_expected),
+            "rounds_completed": int(self.simulation_rounds_completed),
+            "rounds_expected": int(self.simulation_rounds_expected),
+            "by_condition": {
+                cid: {
+                    "matches_completed": int(self.simulation_matches_by_condition.get(cid, 0)),
+                    "matches_expected": int(self.simulation_matches_expected_by_condition.get(cid, 0)),
+                    "rounds_completed": int(self.simulation_rounds_by_condition.get(cid, 0)),
+                    "rounds_expected": int(self.simulation_rounds_expected_by_condition.get(cid, 0)),
+                }
+                for cid in all_cids
+            },
+            "by_opponent_policy": {
+                pol: {
+                    "matches_completed": int(self.simulation_matches_by_policy.get(pol, 0)),
+                    "matches_expected": int(self.simulation_matches_expected_by_policy.get(pol, 0)),
+                    "rounds_completed": int(self.simulation_rounds_by_policy.get(pol, 0)),
+                    "rounds_expected": int(self.simulation_rounds_expected_by_policy.get(pol, 0)),
+                }
+                for pol in all_pols
+            },
+        }
 
     def record_judgment_completed(self) -> None:
         self.judgments_completed += 1
@@ -768,6 +867,11 @@ class ConcurrencyController:
                 "items_per_sec": items_per_s,
                 "eta_s": eta_s,
             },
+            **(
+                {"simulation_progress": sim_prog}
+                if (sim_prog := self.build_simulation_progress_dict()) is not None
+                else {}
+            ),
             "updated_at": updated_at,
             "updated_epoch": round(now_epoch, 3),
         }
@@ -783,7 +887,7 @@ class ConcurrencyController:
     @staticmethod
     def build_progress_payload(snap: dict[str, Any]) -> dict[str, Any]:
         """Extract secret-free public progress.json payload from a telemetry snapshot."""
-        return {
+        out: dict[str, Any] = {
             "status": snap["status"],
             "phase": snap["phase"],
             "current_stage": snap["current_stage"],
@@ -817,6 +921,9 @@ class ConcurrencyController:
             "throughput": snap["throughput"],
             "updated_epoch": snap["updated_epoch"],
         }
+        if snap.get("simulation_progress") is not None:
+            out["simulation_progress"] = snap["simulation_progress"]
+        return out
 
     @staticmethod
     def build_phase_timings_payload(snap: dict[str, Any]) -> dict[str, Any]:
