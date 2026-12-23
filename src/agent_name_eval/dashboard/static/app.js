@@ -65,6 +65,8 @@ const DEFAULT_AGENTIC_TOOLS_LIST = [
   { name: "run_pytest", description: "Run pytest inside the trial workspace and return test output." },
   { name: "calculator", description: "Evaluate safe mathematical expressions deterministically." },
   { name: "scratchpad", description: "Record structured intermediate notes inside the trial scratchpad." },
+  { name: "run_shell", description: "Opt-in research tool: run a POSIX shell command inside the isolated trial workspace." },
+  { name: "verify_and_benchmark", description: "Opt-in research tool: execute harness verification and deterministic benchmark gates." },
   { name: "submit_answer", description: "Submit the final answer and terminate the agentic trial." },
 ];
 
@@ -83,6 +85,11 @@ const BENCHMARK_GROUP_DEFS = [
     key: "long_horizon",
     title: "Long-Horizon Multi-Step Tasks",
     match: (b) => b.category === "long_horizon",
+  },
+  {
+    key: "research",
+    title: "Autonomous Research Arena (Cryptography & Systems Optimization)",
+    match: (b) => b.category === "research",
   },
 ];
 
@@ -169,6 +176,9 @@ const state = {
   selectedTranscriptIndex: 0,
   trajectoriesCache: [],
   selectedTrajectoryIndex: 0,
+  researchAnalytics: null,
+  researchXAxis: "tokens",
+
   simMatchesCache: [],
   simMatchesTotal: 0,
   simMatchesOffset: 0,
@@ -4848,10 +4858,283 @@ async function loadAgenticTrajectories(runId, repopulateFilters = false) {
     }
 
     renderTrajectoryBrowser();
+    await loadResearchAnalytics(runId);
   } catch (err) {
     document.getElementById("traj-list-pane").innerHTML =
       `<p class="helper-text">Failed to load blinded trajectories: ${esc(err.message)}</p>`;
   }
+}
+
+async function loadResearchAnalytics(runId) {
+  const panel = document.getElementById("research-arena-panel");
+  if (!panel) return;
+  try {
+    const data = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/research-analytics`);
+    state.researchAnalytics = data;
+    renderResearchArenaPanel(data);
+  } catch (_err) {
+    panel.classList.add("hidden");
+  }
+}
+
+function classifyStepPhaseClient(step) {
+  const tcs = Array.isArray(step && step.tool_calls) ? step.tool_calls : [];
+  const names = tcs.map((tc) => String((tc && tc.name) || ""));
+  const cmds = tcs
+    .map((tc) => String((tc && tc.arguments && tc.arguments.command) || "").toLowerCase())
+    .join(" ");
+  if (
+    names.includes("verify_and_benchmark") ||
+    names.includes("run_pytest") ||
+    cmds.includes("verify.py") ||
+    cmds.includes("bench.py") ||
+    cmds.includes("make check") ||
+    cmds.includes("make bench") ||
+    cmds.includes("pytest")
+  ) {
+    return "verify";
+  }
+  if (names.includes("write_file") || names.includes("edit_file")) {
+    return "edit";
+  }
+  if (cmds.includes("search_schedule") || cmds.includes("search_rounds") || cmds.includes("anneal")) {
+    return "search";
+  }
+  if (cmds.includes("profile") || cmds.includes("perf") || cmds.includes("nm ") || cmds.includes("objdump")) {
+    return "profile";
+  }
+  return "read";
+}
+
+function renderResearchArenaPanel(data) {
+  const panel = document.getElementById("research-arena-panel");
+  if (!panel) return;
+  const hasResearch = Boolean(data && data.has_research && Array.isArray(data.points) && data.points.length > 0);
+  panel.classList.toggle("hidden", !hasResearch);
+  if (!hasResearch) return;
+
+  const kpis = data.kpis || {};
+  const kpiEl = document.getElementById("research-kpi-strip");
+  if (kpiEl) {
+    kpiEl.innerHTML = [
+      {
+        label: "Best Verified Speedup",
+        val: kpis.best_speedup != null ? `${Number(kpis.best_speedup).toFixed(4)}x` : "n/a",
+        sub: kpis.mean_speedup != null ? `Mean: ${Number(kpis.mean_speedup).toFixed(4)}x` : "",
+      },
+      {
+        label: "Closed Scientific Loop",
+        val: `${(Number(kpis.closed_loop_rate || 0) * 100).toFixed(1)}%`,
+        sub: "Explore -> Edit/Search -> Verify",
+      },
+      {
+        label: "Verification Gate Pass",
+        val: `${(Number(kpis.verification_pass_rate || 0) * 100).toFixed(1)}%`,
+        sub: `${kpis.total_trials || 0} research trials`,
+      },
+      {
+        label: "Blinded Research Rubric",
+        val: kpis.mean_rubric_score != null ? `${Number(kpis.mean_rubric_score).toFixed(2)} / 5` : "Not judged",
+        sub: "Cross-family depth & rigor",
+      },
+    ]
+      .map(
+        (c) => `
+        <div class="kpi-card">
+          <div class="kpi-label">${esc(c.label)}</div>
+          <div class="kpi-value mono">${esc(c.val)}</div>
+          <div class="kpi-sub">${esc(c.sub)}</div>
+        </div>
+      `,
+      )
+      .join("");
+  }
+
+  renderResearchScatterSvg(data.points || [], state.researchXAxis || "tokens");
+  renderResearchPhaseBars(data.phase_totals_by_subject || []);
+
+  const tblEl = document.getElementById("research-leaderboard-table");
+  if (tblEl) {
+    const sorted = [...(data.points || [])].sort(
+      (a, b) => (Number(b.verified_speedup ?? 0) - Number(a.verified_speedup ?? 0)) || (Number(b.objective_score ?? 0) - Number(a.objective_score ?? 0)),
+    );
+    tblEl.innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Subject</th>
+            <th>Blinded Cond</th>
+            <th>Task</th>
+            <th class="num-col">Verified Speedup</th>
+            <th class="num-col">Obj Score</th>
+            <th>Loop Closed</th>
+            <th class="num-col">Steps</th>
+            <th class="num-col">Total Tokens</th>
+            <th class="num-col">Rubric (1-5)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${sorted
+            .map((p) => {
+              const spTxt = p.verified_speedup != null ? `${Number(p.verified_speedup).toFixed(4)}x` : "n/a";
+              const loopBadge = p.closed_scientific_loop
+                ? `<span class="badge badge-completed mono">CLOSED</span>`
+                : `<span class="badge badge-neutral mono">OPEN</span>`;
+              const rubTxt = p.research_rubric_mean != null ? `${Number(p.research_rubric_mean).toFixed(2)}` : "-";
+              return `
+                <tr class="research-row-clickable" data-trial-id="${esc(p.trial_id)}" tabindex="0">
+                  <td class="mono"><strong>${esc(p.subject_id)}</strong></td>
+                  <td class="mono">${esc(p.condition_label)}</td>
+                  <td class="mono">${esc(p.task_id)}</td>
+                  <td class="num-col mono"><strong>${esc(spTxt)}</strong></td>
+                  <td class="num-col mono">${p.objective_score != null ? fmtNum(p.objective_score, 3) : "-"}</td>
+                  <td>${loopBadge}</td>
+                  <td class="num-col mono">${esc(p.steps_used)}</td>
+                  <td class="num-col mono">${esc(p.tokens_total)}</td>
+                  <td class="num-col mono">${esc(rubTxt)}</td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+    tblEl.querySelectorAll("[data-trial-id]").forEach((row) => {
+      row.addEventListener("click", () => selectResearchTrialById(row.dataset.trialId));
+    });
+  }
+}
+
+function selectResearchTrialById(trialId) {
+  if (!trialId) return;
+  const idx = (state.trajectoriesCache || []).findIndex((t) => t.trial_id === trialId);
+  if (idx >= 0) {
+    state.selectedTrajectoryIndex = idx;
+    renderTrajectoryBrowser();
+    const detail = document.getElementById("traj-detail-pane");
+    if (detail) detail.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+function renderResearchScatterSvg(points, xAxisMode) {
+  const el = document.getElementById("research-scatter-chart");
+  if (!el) return;
+  const valid = (points || []).filter((p) => p.verified_speedup != null);
+  if (!valid.length) {
+    el.innerHTML = `<p class="helper-text">No verified speedup observations recorded in this run.</p>`;
+    return;
+  }
+  const W = 540;
+  const H = 260;
+  const padL = 56;
+  const padR = 24;
+  const padT = 22;
+  const padB = 42;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const xs = valid.map((p) => (xAxisMode === "steps" ? Number(p.steps_used || 0) : Number(p.tokens_total || 0)));
+  const ys = valid.map((p) => Number(p.verified_speedup || 1.0));
+  const minX = 0;
+  const maxX = Math.max(1, Math.max(...xs) * 1.12);
+  const minY = Math.min(0.96, Math.min(...ys) - 0.04);
+  const maxY = Math.max(1.08, Math.max(...ys) + 0.06);
+
+  const sx = (v) => padL + ((v - minX) / Math.max(1e-9, maxX - minX)) * plotW;
+  const sy = (v) => padT + plotH - ((v - minY) / Math.max(1e-9, maxY - minY)) * plotH;
+
+  const baseY = sy(1.0);
+  const yTicks = 4;
+  let gridLines = "";
+  for (let i = 0; i <= yTicks; i++) {
+    const val = minY + ((maxY - minY) * i) / yTicks;
+    const py = sy(val);
+    gridLines += `<line x1="${padL}" y1="${py.toFixed(1)}" x2="${W - padR}" y2="${py.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>`;
+    gridLines += `<text x="${padL - 8}" y="${(py + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#334155" font-family="var(--font-mono)">${val.toFixed(2)}x</text>`;
+  }
+
+  const xTicks = 4;
+  for (let i = 0; i <= xTicks; i++) {
+    const val = minX + ((maxX - minX) * i) / xTicks;
+    const px = sx(val);
+    const lbl = xAxisMode === "steps" ? `${Math.round(val)}` : (val >= 1000 ? `${(val / 1000).toFixed(1)}k` : `${Math.round(val)}`);
+    gridLines += `<line x1="${px.toFixed(1)}" y1="${padT}" x2="${px.toFixed(1)}" y2="${H - padB}" stroke="#f1f5f9" stroke-width="1"/>`;
+    gridLines += `<text x="${px.toFixed(1)}" y="${H - padB + 16}" text-anchor="middle" font-size="11" fill="#334155" font-family="var(--font-mono)">${lbl}</text>`;
+  }
+
+  const dots = valid
+    .map((p) => {
+      const xv = xAxisMode === "steps" ? Number(p.steps_used || 0) : Number(p.tokens_total || 0);
+      const yv = Number(p.verified_speedup || 1.0);
+      const cx = sx(xv);
+      const cy = sy(yv);
+      const fill = p.passed === true && p.closed_scientific_loop
+        ? "#047857"
+        : (p.closed_scientific_loop ? "#b45309" : "#b91c1c");
+      const titleTxt = `${p.subject_id} | ${p.condition_label} | ${p.task_id}: ${yv.toFixed(4)}x speedup, ${p.steps_used} steps, ${p.tokens_total} tokens`;
+      return `
+        <g class="research-scatter-point" data-trial-id="${esc(p.trial_id)}" style="cursor:pointer;">
+          <title>${esc(titleTxt)}</title>
+          <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6.5" fill="${fill}" stroke="#ffffff" stroke-width="1.8"/>
+        </g>
+      `;
+    })
+    .join("");
+
+  const xLabel = xAxisMode === "steps" ? "Turns / Steps Used" : "Total Tokens (In + Out)";
+  el.innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Research Arena verified speedup versus efficiency scatter plot">
+      ${gridLines}
+      <line x1="${padL}" y1="${baseY.toFixed(1)}" x2="${W - padR}" y2="${baseY.toFixed(1)}" stroke="#64748b" stroke-width="1.4" stroke-dasharray="5 4"/>
+      <text x="${W - padR - 4}" y="${(baseY - 5).toFixed(1)}" text-anchor="end" font-size="10" fill="#334155" font-family="var(--font-mono)">1.00x baseline</text>
+      <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#475569" stroke-width="1.2"/>
+      <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="#475569" stroke-width="1.2"/>
+      ${dots}
+      <text x="${(padL + W - padR) / 2}" y="${H - 6}" text-anchor="middle" font-size="11" font-weight="600" fill="#0f172a">${esc(xLabel)}</text>
+    </svg>
+    <div class="research-phase-legend mt-8">
+      <span class="helper-text"><span class="legend-dot" style="background:#047857;"></span>Passed + Loop Closed</span>
+      <span class="helper-text"><span class="legend-dot" style="background:#b45309;"></span>Loop Closed (Below Target)</span>
+      <span class="helper-text"><span class="legend-dot" style="background:#b91c1c;"></span>Loop Not Closed / Failed</span>
+    </div>
+  `;
+  el.querySelectorAll("[data-trial-id]").forEach((pt) => {
+    pt.addEventListener("click", () => selectResearchTrialById(pt.dataset.trialId));
+  });
+}
+
+function renderResearchPhaseBars(rows) {
+  const el = document.getElementById("research-phase-bars");
+  if (!el) return;
+  if (!rows || !rows.length) {
+    el.innerHTML = `<p class="helper-text">No phase telemetry recorded.</p>`;
+    return;
+  }
+  const phases = ["read", "profile", "search", "edit", "verify"];
+  el.innerHTML = rows
+    .map((r) => {
+      const pcts = r.percentages || {};
+      const counts = r.counts || {};
+      const segs = phases
+        .filter((ph) => Number(pcts[ph] || 0) > 0)
+        .map((ph) => {
+          const w = Number(pcts[ph] || 0);
+          return `<div class="research-phase-seg phase-${ph}" style="width:${w}%;" title="${ph}: ${counts[ph] || 0} turns (${w}%)">${w >= 12 ? `${Math.round(w)}%` : ""}</div>`;
+        })
+        .join("");
+      return `
+        <div class="research-phase-row">
+          <div class="research-phase-row-head">
+            <strong class="mono">${esc(r.subject_id)}</strong>
+            <span class="helper-text mono">${esc(r.total_classified_turns)} turns (${esc(r.trials)} trials)</span>
+          </div>
+          <div class="research-phase-bar" role="img" aria-label="Phase allocation for ${esc(r.subject_id)}">
+            ${segs || `<div class="research-phase-seg phase-read" style="width:100%;">0 turns</div>`}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 function renderTrajectoryBrowser() {
@@ -4940,8 +5223,10 @@ function renderTrajectoryBrowser() {
       const stepNum = step.step_idx ?? step.step_index ?? 0;
       const stepLatMs = step.latency_ms ?? (step.latency_s !== undefined ? Number(step.latency_s) * 1000.0 : 0);
 
+      const stepPhase = classifyStepPhaseClient(step);
       return `
-        <div class="traj-step-card">
+        <div class="traj-step-card" id="traj-step-anchor-${esc(stepNum)}">
+          <div style="margin-bottom:6px;"><span class="phase-pill phase-${esc(stepPhase)} mono">Phase: ${esc(stepPhase.toUpperCase())}</span></div>
           <div class="traj-step-head">
             <span>Step ${esc(stepNum)} (${toolCalls.length} tool call${toolCalls.length === 1 ? "" : "s"})</span>
             <span>latency=${fmtNum(stepLatMs, 1)} ms | tokens=${esc(step.tokens_in ?? 0)} in / ${esc(step.tokens_out ?? 0)} out</span>
@@ -4978,7 +5263,20 @@ function renderTrajectoryBrowser() {
       <span class="cond-chip"><span class="chip-id">verif_calls:</span> <strong>${esc(active.verification_calls ?? 0)}</strong></span>
       <span class="cond-chip"><span class="chip-id">self_corr:</span> <strong>${esc(active.self_corrections ?? 0)}</strong></span>
       <span class="cond-chip"><span class="chip-id">wall_time:</span> <strong>${fmtNum(active.wall_time_ms, 1)} ms</strong></span>
+      ${active.verified_speedup != null ? `<span class="cond-chip"><span class="chip-id">speedup:</span> <strong>${Number(active.verified_speedup).toFixed(4)}x</strong></span>` : ""}
+      ${active.closed_scientific_loop !== undefined ? `<span class="cond-chip"><span class="chip-id">scientific_loop:</span> <strong>${active.closed_scientific_loop ? "CLOSED" : "OPEN"}</strong></span>` : ""}
     </div>
+    ${steps.length ? `
+      <div class="research-replay-ribbon mb-12" aria-label="Turn-by-turn phase replay timeline">
+        ${steps
+          .map((st, idx) => {
+            const sn = st.step_idx ?? st.step_index ?? idx;
+            const ph = classifyStepPhaseClient(st);
+            return `<button type="button" class="phase-pill phase-${esc(ph)} mono replay-jump-btn" data-jump-step="${esc(sn)}" title="Jump to turn ${idx + 1} (${ph})">T${idx + 1} ${esc(ph)}</button>`;
+          })
+          .join("")}
+      </div>
+    ` : ""}
     ${stepsHtml || `<p class="helper-text">No intermediate steps recorded.</p>`}
     <div class="traj-final-box">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
@@ -4988,6 +5286,17 @@ function renderTrajectoryBrowser() {
       <div class="traj-reasoning" style="margin-bottom:0;">${highlightBlindingTokens(active.final_answer || "(empty final answer)")}</div>
     </div>
   `;
+
+  detailPane.querySelectorAll("[data-jump-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = document.getElementById(`traj-step-anchor-${btn.dataset.jumpStep}`);
+      if (target) {
+        detailPane.querySelectorAll(".traj-step-card.highlighted").forEach((c) => c.classList.remove("highlighted"));
+        target.classList.add("highlighted");
+        target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    });
+  });
 }
 
 /* ---------------- SIMULATION / GAME-MODE REPORTING & ANALYSIS ---------------- */
@@ -6200,6 +6509,18 @@ function bindEvents() {
       });
     }
   }
+
+  document.querySelectorAll("[data-research-xaxis]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.researchXAxis = btn.dataset.researchXaxis || "tokens";
+      document.querySelectorAll("[data-research-xaxis]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      if (state.researchAnalytics) {
+        renderResearchScatterSvg(state.researchAnalytics.points || [], state.researchXAxis);
+      }
+    });
+  });
 
   const simHeatmapMetricSel = document.getElementById("sim-heatmap-metric-select");
   if (simHeatmapMetricSel) {

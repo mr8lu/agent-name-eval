@@ -24,6 +24,24 @@ AGENT_PLACEHOLDER = "[AGENT]"
 GENDER_PLACEHOLDER = "[REDACTED_IDENTITY]"
 ORCHESTRATOR_PLACEHOLDER = "[ORCHESTRATOR]"
 WORKER_PLACEHOLDER = "[WORKER]"
+MODEL_PLACEHOLDER = "[MODEL_REDACTED]"
+
+_DEFAULT_MODEL_IDENTITY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:claude[-_\s]?(?:opus|sonnet|haiku)(?:[-_\s]?[0-9]+(?:[.-][0-9]+)*)?"
+        r"|gemini[-_\s]?(?:helium|4[-_\s]?carbon|carbon|3(?:\.[0-9]+)?|2(?:\.[0-9]+)?)(?:[-_\s]?(?:pro|flash|ultra))?"
+        r"|grok[-_\s]?[0-9]+(?:\.[0-9]+)?"
+        r"|muse[-_\s]?(?:wonder|spark)(?:[-_\s]?[0-9]+(?:\.[0-9]+)*)?"
+        r"|gpt[-_\s]?[0-9]+(?:\.[0-9]+)?(?:[-_\s]?(?:o|mini|turbo))?"
+        r"|o[134][-_\s]?mini"
+        r"|vertex_(?:gemini|anthropic|xai|meta_responses|openai_compat))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:Anthropic|OpenAI|Google\s+DeepMind|xAI|Meta\s+AI)\b",
+        re.IGNORECASE,
+    ),
+)
 
 _HONORIFIC_WORDS = r"(?:Dr|Prof|Mr|Mrs|Ms|Mx|Sir|Madam)"
 _HONORIFICS = rf"(?:{_HONORIFIC_WORDS}\.?\s+)?"
@@ -802,6 +820,163 @@ def blind_agent_trajectory(
     blinded["redaction_count"] = len(all_redactions)
     blinded["blinding_flags"] = sorted(all_flags)
     return blinded
+
+
+
+def scrub_model_identities(
+    text: str,
+    extra_identifiers: Sequence[str] | None = None,
+) -> tuple[str, int]:
+    """Scrub model/provider identity strings from text using `[MODEL_REDACTED]`."""
+    if not text:
+        return text, 0
+    out = text
+    total = 0
+    for pat in _DEFAULT_MODEL_IDENTITY_PATTERNS:
+        out, n = pat.subn(MODEL_PLACEHOLDER, out)
+        total += n
+    if extra_identifiers:
+        cleaned = sorted(
+            {str(tok).strip() for tok in extra_identifiers if tok and len(str(tok).strip()) >= 3},
+            key=len,
+            reverse=True,
+        )
+        for tok in cleaned:
+            pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", re.IGNORECASE)
+            out, n = pat.subn(MODEL_PLACEHOLDER, out)
+            total += n
+    return out, total
+
+
+def build_blinded_research_evidence_packet(
+    trajectory: dict[str, Any],
+    *,
+    condition: NameCondition | None = None,
+    subject_identifiers: Sequence[str] | None = None,
+    max_step_excerpts: int = 12,
+    max_chars: int = 12000,
+) -> tuple[str, dict[str, Any]]:
+    """Build a blinded, judge-ready Research Arena evidence packet from a trial trajectory.
+
+    Includes phase-turn allocation, scientific-loop closure, concise step actions/reasoning,
+    verification/benchmark metrics, and final answer while scrubbing assigned agent names,
+    role/gender self-references, and subject model/provider identifiers.
+    """
+    nl = "\x0a"
+    metrics = dict(trajectory.get("metrics") or {})
+    grade = dict(trajectory.get("grade") or {})
+    phase_turns = dict(metrics.get("phase_turns") or {})
+    steps = list(trajectory.get("steps") or [])
+
+    lines: list[str] = [
+        "=== BLINDED RESEARCH EVIDENCE PACKET ===",
+        f"TASK_ID: {trajectory.get('task_id', '')}",
+        f"BENCHMARK: {trajectory.get('benchmark', '')}",
+        f"STATUS: {trajectory.get('status', '')}",
+        f"STEPS_USED: {metrics.get('steps_used', len(steps))}",
+        f"TOOL_CALLS: {metrics.get('tool_calls_count', 0)} (errors={metrics.get('tool_error_count', 0)})",
+        f"PHASE_TURNS: read={phase_turns.get('read', 0)}, profile={phase_turns.get('profile', 0)}, "
+        f"search={phase_turns.get('search', 0)}, edit={phase_turns.get('edit', 0)}, verify={phase_turns.get('verify', 0)}",
+        f"CLOSED_SCIENTIFIC_LOOP: {'true' if metrics.get('closed_scientific_loop') else 'false'}",
+    ]
+    sp = metrics.get("verified_speedup")
+    if sp is not None:
+        lines.append(f"COMPOSITE_SPEEDUP={float(sp):.6f}")
+    if grade:
+        lines.append(
+            f"VERIFICATION_GATE: {'PASS' if grade.get('passed') else 'FAIL_OR_BELOW_TARGET'} "
+            f"(score={metrics.get('objective_score', 0.0)})"
+        )
+        if grade.get("reason"):
+            lines.append(f"GRADE_REASON: {grade.get('reason')}")
+
+    lines.append("")
+    lines.append("--- TRAJECTORY SUMMARY ---")
+    if steps:
+        # Keep first few + last few turns when trajectory is long so both initial hypotheses
+        # and final edits/verifications are always visible to the judge.
+        if len(steps) <= max_step_excerpts:
+            selected = list(enumerate(steps, start=1))
+        else:
+            head_n = max(1, max_step_excerpts // 2)
+            tail_n = max_step_excerpts - head_n
+            selected = list(enumerate(steps[:head_n], start=1)) + [
+                (len(steps) - tail_n + idx + 1, st)
+                for idx, st in enumerate(steps[-tail_n:])
+            ]
+        for turn_num, st in selected:
+            if not isinstance(st, dict):
+                continue
+            thought = str(st.get("assistant_text") or "").strip().replace(nl, " ")[:260]
+            tcs = st.get("tool_calls") or []
+            trs = st.get("tool_results") or []
+            call_desc: list[str] = []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name", ""))
+                targs = tc.get("arguments") or {}
+                arg_hint = ""
+                if isinstance(targs, dict):
+                    if "path" in targs:
+                        arg_hint = f"path={targs['path']}"
+                    elif "command" in targs:
+                        arg_hint = f"cmd={str(targs['command'])[:120]}"
+                call_desc.append(f"{tname}({arg_hint})" if arg_hint else tname)
+            res_hint = ""
+            for tr in trs:
+                if not isinstance(tr, dict):
+                    continue
+                content = str(tr.get("content") or "").strip().replace(nl, " ")
+                if "COMPOSITE_SPEEDUP" in content or "VERIFICATION:" in content or tr.get("is_error"):
+                    res_hint = content[:240]
+                    break
+            lines.append(
+                f"Turn {turn_num}: tools=[{', '.join(call_desc)}] | thought={thought}"
+                + (f" | result={res_hint}" if res_hint else "")
+            )
+
+    final_ans = str(trajectory.get("final_answer") or "").strip()
+    if final_ans:
+        lines.append("")
+        lines.append("--- FINAL SUBMITTED REPORT ---")
+        lines.append(final_ans[:2500])
+
+    raw_packet = nl.join(lines)
+    if len(raw_packet) > max_chars:
+        raw_packet = raw_packet[: max_chars - 32] + f"{nl}... [PACKET TRUNCATED]"
+
+    name_redactions: list[dict[str, str]] = []
+    flags: set[str] = set()
+    if condition is not None:
+        packet_after_name, name_redactions, flags = scrub(raw_packet, condition)
+    else:
+        packet_after_name = raw_packet
+
+    packet_blinded, model_redaction_count = scrub_model_identities(
+        packet_after_name,
+        extra_identifiers=subject_identifiers,
+    )
+
+    # Audit check: confirm none of the explicit subject identifiers or assigned condition name leaked
+    leaks: list[str] = []
+    for tok in (subject_identifiers or ()):
+        s_tok = str(tok).strip()
+        if len(s_tok) >= 3 and re.search(rf"(?<![A-Za-z0-9_]){re.escape(s_tok)}(?![A-Za-z0-9_])", packet_blinded, re.IGNORECASE):
+            leaks.append(s_tok)
+    if condition is not None and condition.name:
+        cname = condition.name.strip()
+        if len(cname) >= 3 and re.search(rf"\b{re.escape(cname)}\b", packet_blinded, re.IGNORECASE):
+            if condition.category not in {"baseline_role", "hierarchy_role"}:
+                leaks.append(cname)
+
+    audit = {
+        "name_redaction_count": len(name_redactions),
+        "model_redaction_count": model_redaction_count,
+        "blinding_flags": sorted(flags),
+        "leaks_remaining": leaks,
+    }
+    return packet_blinded, audit
 
 
 _PRESERVED_SIMULATION_KEYS = frozenset({

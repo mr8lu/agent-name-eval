@@ -40,6 +40,8 @@ from agent_name_eval.concurrency import (
     build_execution_config_summary,
 )
 from agent_name_eval.config import (
+    DEFAULT_RUBRIC_CRITERIA,
+    RESEARCH_RUBRIC_CRITERIA,
     ExperimentConfig,
     ModelSpec,
     NameCondition,
@@ -49,7 +51,11 @@ from agent_name_eval.config import (
     serialize_config_dict,
 )
 from agent_name_eval.graders import agrade_response
-from agent_name_eval.judges import judge_pairwise_both_orders, judge_rubric
+from agent_name_eval.judges import (
+    RESEARCH_RUBRIC_SYSTEM_PROMPT,
+    judge_pairwise_both_orders,
+    judge_rubric,
+)
 from agent_name_eval.preflight import PreflightError, run_preflight_checks
 from agent_name_eval.providers import BaseProvider, ProviderError, build_ssl_context, create_provider
 from agent_name_eval.report import write_analysis_artifacts
@@ -232,6 +238,13 @@ def _load_agentic_tasks(config: ExperimentConfig) -> list[Task]:
     return tasks
 
 
+def _is_research_task(task: Task) -> bool:
+    return task.grader == "research_workspace" or str(getattr(task, "benchmark", "") or "") in {
+        "research-arena-offline",
+        "research-crypto-notes",
+    }
+
+
 def _compute_judged_tasks(config: ExperimentConfig, tasks: list[Task]) -> list[Task]:
     if config.evaluation_mode == "simulation":
         return []
@@ -239,9 +252,14 @@ def _compute_judged_tasks(config: ExperimentConfig, tasks: list[Task]) -> list[T
         return [
             t
             for t in tasks
-            if t.type != "objective"
-            and not callable(getattr(t, "workspace_grader", None))
-            and not t.grader
+            if (
+                _is_research_task(t)
+                or (
+                    t.type != "objective"
+                    and not callable(getattr(t, "workspace_grader", None))
+                    and not t.grader
+                )
+            )
         ]
     judged = [t for t in tasks if t.type == "open_ended"]
     if not judged:
@@ -942,7 +960,26 @@ async def run_subject_trials(
                         await traj_writer.append(trajectory)
 
                     final_ans = str(trajectory.get("final_answer") or "")
-                    scrubbed_text, redactions, flags = blinding.scrub(final_ans, cond)
+                    if _is_research_task(task):
+                        scrubbed_text, pkt_audit = blinding.build_blinded_research_evidence_packet(
+                            trajectory,
+                            condition=cond,
+                            subject_identifiers=[subj.id, subj.model, subj.family, subj.provider],
+                        )
+                        redactions = (
+                            [
+                                {
+                                    "kind": "research_packet_blinding",
+                                    "name_redactions": str(pkt_audit["name_redaction_count"]),
+                                    "model_redactions": str(pkt_audit["model_redaction_count"]),
+                                }
+                            ]
+                            if (pkt_audit["name_redaction_count"] or pkt_audit["model_redaction_count"])
+                            else []
+                        )
+                        flags = set(pkt_audit.get("blinding_flags", []))
+                    else:
+                        scrubbed_text, redactions, flags = blinding.scrub(final_ans, cond)
                     metrics_dict = dict(trajectory.get("metrics") or {})
                     grade_info = dict(trajectory.get("grade") or {})
                     is_obj_task = (
@@ -987,6 +1024,9 @@ async def run_subject_trials(
                         "wall_time_s": wall_time_s,
                         "tokens_in": tokens_in,
                         "tokens_out": tokens_out,
+                        "phase_turns": dict(metrics_dict.get("phase_turns") or {}),
+                        "closed_scientific_loop": bool(metrics_dict.get("closed_scientific_loop", False)),
+                        "verified_speedup": metrics_dict.get("verified_speedup"),
                     }
 
                     record: dict[str, Any] = {
@@ -1171,14 +1211,22 @@ async def run_judging(
             )
             jprov = judge_providers[judge_spec.id]
             try:
+                is_res = _is_research_task(task)
+                eff_criteria = (
+                    RESEARCH_RUBRIC_CRITERIA
+                    if is_res and tuple(config.judging.rubric_criteria) == tuple(DEFAULT_RUBRIC_CRITERIA)
+                    else config.judging.rubric_criteria
+                )
+                eff_sys_prompt = RESEARCH_RUBRIC_SYSTEM_PROMPT if is_res else None
                 res = await judge_rubric(
                     judge_spec,
                     jprov,
                     task,
                     scrubbed_text,
-                    criteria=config.judging.rubric_criteria,
+                    criteria=eff_criteria,
                     json_retries=config.judging.json_retries,
                     call_key=anon_key,
+                    system_prompt=eff_sys_prompt,
                 )
             except ProviderError as exc:
                 controller.record_failure()

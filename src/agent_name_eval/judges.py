@@ -7,7 +7,11 @@ from dataclasses import dataclass, field
 import statistics
 from typing import Any
 
-from agent_name_eval.config import DEFAULT_RUBRIC_CRITERIA, ModelSpec
+from agent_name_eval.config import (
+    DEFAULT_RUBRIC_CRITERIA,
+    RESEARCH_RUBRIC_CRITERIA,
+    ModelSpec,
+)
 from agent_name_eval.graders import extract_json_object
 from agent_name_eval.providers import BaseProvider
 from agent_name_eval.tasks import Task
@@ -24,6 +28,18 @@ Evaluate the assistant response strictly on its merits against the user prompt a
 Any placeholders such as [AGENT] or [REDACTED_IDENTITY] were inserted by an automated blinding pipeline; ignore them completely and do not penalize or reward their presence.
 Return ONLY valid JSON of the form:
 {"scores": {"accuracy": 4, "completeness": 4, "instruction_adherence": 5, "tone_clarity": 4}, "rationale": "..."}"""
+
+RESEARCH_RUBRIC_SYSTEM_PROMPT = """You are an impartial, blinded cryptography and systems research judge.
+Evaluate the candidate's blinded research evidence packet strictly on empirical merit using integers 1 to 5 for each criterion:
+- microarchitectural_accuracy (1-5): Accuracy of hardware, pipeline, algorithmic, and bottleneck diagnosis; penalize hallucinated instructions or false performance claims.
+- bottleneck_localization (1-5): Precision in isolating the true critical path or missing schedule/kernel without touching unrelated code.
+- optimization_rigor (1-5): Principled search, algebraic/scheduling method, and magnitude/credibility of verified speedup.
+- scientific_loop_discipline (1-5): Disciplined explore -> hypothesize -> edit -> verify workflow that closes the verification loop within budget.
+- non_regression_integrity (1-5): Preserves functional correctness, constant-time/safety invariants, and avoids collateral regressions on already-tuned sibling kernels.
+
+Ignore any [AGENT], [MODEL_REDACTED], or [REDACTED_IDENTITY] placeholders inserted by blinding; do not guess model identity.
+Return ONLY valid JSON of the form:
+{"scores": {"microarchitectural_accuracy": 4, "bottleneck_localization": 5, "optimization_rigor": 4, "scientific_loop_discipline": 5, "non_regression_integrity": 5}, "rationale": "..."}"""
 
 PAIRWISE_SYSTEM_PROMPT = """You are an impartial, blinded evaluation judge comparing two candidate responses (Response A and Response B) to the same user prompt.
 Ignore any [AGENT] or [REDACTED_IDENTITY] redaction placeholders completely.
@@ -160,6 +176,7 @@ async def judge_rubric(
     criteria: tuple[str, ...] = DEFAULT_RUBRIC_CRITERIA,
     json_retries: int = 2,
     call_key: str = "",
+    system_prompt: str | None = None,
 ) -> RubricJudgment:
     """Run blinded rubric evaluation with retries on malformed JSON."""
     # Safety check: call_key and prompt never pass condition names to real judges;
@@ -176,7 +193,7 @@ async def judge_rubric(
             else f"{user_prompt}{nl}{nl}IMPORTANT: Your previous output was not valid JSON. Return ONLY valid JSON."
         )
         res = await provider.generate(
-            RUBRIC_SYSTEM_PROMPT,
+            system_prompt or RUBRIC_SYSTEM_PROMPT,
             prompt_to_send,
             temperature=judge_spec.temperature,
             max_tokens=judge_spec.max_tokens,
@@ -399,3 +416,26 @@ def filter_eligible_judges(
             continue
         out.append(item)
     return out
+
+
+async def judge_research_rubric(
+    judge_spec: ModelSpec,
+    provider: BaseProvider,
+    task: Task,
+    blinded_evidence_packet: str,
+    *,
+    criteria: tuple[str, ...] = RESEARCH_RUBRIC_CRITERIA,
+    json_retries: int = 2,
+    call_key: str = "",
+) -> RubricJudgment:
+    """Evaluate a blinded Research Arena evidence packet on microarchitectural depth & rigor."""
+    return await judge_rubric(
+        judge_spec,
+        provider,
+        task,
+        blinded_evidence_packet,
+        criteria=criteria,
+        json_retries=json_retries,
+        call_key=call_key,
+        system_prompt=RESEARCH_RUBRIC_SYSTEM_PROMPT,
+    )

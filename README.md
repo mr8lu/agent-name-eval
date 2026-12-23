@@ -401,3 +401,25 @@ uv venv .venv
 uv pip install -e ".[gcp]"
 .venv/bin/agent-name-eval run --config config/experiment.example.yaml --out runs/workbench-study --resume --gcs gs://YOUR_BUCKET/agent-name-eval/workbench-study
 ```
+
+## Research Arena (Autonomous Cryptography & Systems Research)
+
+Evaluate frontier models and agent naming conditions on long-horizon autonomous optimization tasks (up to `max_steps: 200`, `max_tool_calls: 600`) that require closing the full scientific loop (**Read -> Profile -> Search -> Edit -> Verify**) under strict non-regression gates:
+
+- **Benchmarks**:
+  - `research-arena-offline`: Self-contained offline cryptography & systems optimization fixtures (`res_keccak_schedule_opt`, `res_ntt_poly_opt`) with deterministic cycle/runtime models, functional equivalence verifiers, and collateral regression checks.
+  - `research-crypto-notes`: Local checkout adapter for real hardware benchmarking against [`anthropics/crypto-notes`](https://github.com/anthropics/crypto-notes) (e.g., `000003-fast-mlkem-mldsa` on Apple Silicon / ARM64) using `local_dir`.
+- **Opt-In Research Sandbox Tools**:
+  - `run_shell`: Sandboxed shell command runner inside the isolated workspace with secret env-var scrubbing (`*_KEY`, `*_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, etc.) and strict timeouts.
+  - `verify_and_benchmark`: Exclusive-lock verifier + benchmark harness preventing CPU contention across concurrent workers.
+- **Blinded Research Depth & Microarchitectural Accuracy Rubric**:
+  - When judges are configured (`judging.judges` with `exclude_same_family: true`), Research Arena trials automatically construct a blinded evidence packet (scrubbing both agent names/pronouns to `[AGENT]`/`[REDACTED_IDENTITY]` and subject model/vendor identifiers to `[MODEL_REDACTED]`) and score 5 domain criteria (`microarchitectural_accuracy`, `bottleneck_localization`, `optimization_rigor`, `scientific_loop_discipline`, `non_regression_integrity`).
+- **Dashboard Analytics & Replay**:
+  - `GET /api/runs/{run_id}/research-analytics` powers the Speedup vs. Efficiency scatter plot (Tokens / Steps toggle), stacked Scientific Phase Allocation bars (`Read / Profile / Search / Edit / Verify`), Leaderboard, and interactive Turn-by-Turn Phase Replay Ribbon in the web dashboard.
+- **Quickstart (Mock / Offline Verification)**:
+  ```bash
+  uv run agent-name-eval run --config config/experiment.research-arena.example.yaml --mock
+  ```
+- **Vertex AI `claude-opus-5-6` Prerequisite**:
+  - Using `claude-opus-5-6` via `vertex_anthropic` requires enabling Vertex AI publisher data sharing for `publishers/anthropic` (`setPublisherModelConfig`) on your target GCP project before live trials (otherwise Vertex returns `HTTP 403`).
+
