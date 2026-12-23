@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import functools
 import hashlib
 import json
@@ -14,6 +15,7 @@ import re
 import ssl
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -230,89 +232,188 @@ def _normalize_meta_responses_model(model: str) -> str:
     return cleaned
 
 
+class _HttpxGoogleAuthResponse:
+    """Minimal google.auth.transport.Response wrapper backed by httpx."""
+
+    def __init__(self, resp: httpx.Response) -> None:
+        self.status = resp.status_code
+        self.headers = dict(resp.headers)
+        self.data = resp.content
+
+
+class _HttpxGoogleAuthRequest:
+    """google.auth.transport.Request backed by httpx + build_ssl_context().
+
+    Avoids requests/urllib3 SSL verification failures behind corporate TLS proxies
+    (e.g. Netskope on macOS) when refreshing ADC OAuth2 tokens at oauth2.googleapis.com.
+    """
+
+    def __init__(self, verify_ssl: bool = True) -> None:
+        self._verify_ssl = verify_ssl
+
+    def __call__(
+        self,
+        url: str,
+        method: str = "GET",
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> _HttpxGoogleAuthResponse:
+        with httpx.Client(
+            verify=build_ssl_context(self._verify_ssl),
+            timeout=timeout or 15.0,
+        ) as client:
+            resp = client.request(
+                method=method,
+                url=url,
+                content=body,
+                headers=headers,
+            )
+            return _HttpxGoogleAuthResponse(resp)
+
+
+def _compute_expiry_ttl_seconds(expiry: Any, default_ttl: float = 3000.0) -> float:
+    """Compute remaining lifetime in seconds from google.auth credentials.expiry."""
+    if not isinstance(expiry, datetime):
+        return default_ttl
+    if expiry.tzinfo is None:
+        exp_utc = expiry.replace(tzinfo=timezone.utc)
+    else:
+        exp_utc = expiry.astimezone(timezone.utc)
+    remaining = (exp_utc - datetime.now(timezone.utc)).total_seconds()
+    return max(30.0, min(remaining, 3300.0))
+
+
 class VertexTokenCache:
-    """Resolves and caches Google Cloud / Vertex AI OAuth2 access tokens.
+    """Thread-safe Google Cloud / Vertex AI OAuth2 access token resolver and cache.
 
     Resolution order:
       1. VERTEX_ACCESS_TOKEN environment variable
-      2. google.auth.default() (if google-auth is installed)
-      3. `gcloud auth print-access-token` subprocess
+      2. google.auth.default() refreshed via OS-verified httpx transport (accurate expiry)
+      3. `gcloud auth print-access-token` subprocess (conservative 4-minute cache TTL)
       4. GCP metadata server (`http://metadata.google.internal/...`)
 
-    Tokens are cached until near expiry and never written to logs.
+    Tokens are cached until near expiry, single-flight locked across concurrent workers,
+    invalidated automatically on HTTP 401, and never written to logs.
     """
 
+    GCLOUD_CONSERVATIVE_TTL_S = 240.0
+
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._cached_token: str | None = None
+        self._cached_source: str = ""
         self._expires_at: float = 0.0
 
     def clear(self) -> None:
-        self._cached_token = None
-        self._expires_at = 0.0
+        with self._lock:
+            self._cached_token = None
+            self._cached_source = ""
+            self._expires_at = 0.0
 
-    def get_token(self) -> str:
+    def invalidate(self, bad_token: str | None = None) -> None:
+        """Invalidate cached token if it matches bad_token (prevents thundering-herd refreshes)."""
+        with self._lock:
+            if bad_token is None or self._cached_token == bad_token:
+                self._cached_token = None
+                self._cached_source = ""
+                self._expires_at = 0.0
+
+    def get_token_info(
+        self,
+        *,
+        force_refresh: bool = False,
+        verify_ssl: bool = True,
+    ) -> tuple[str, str, float | None]:
+        """Return (access_token, source_label, approx_remaining_seconds_or_None)."""
         env_tok = os.environ.get("VERTEX_ACCESS_TOKEN", "").strip()
         if env_tok:
-            return env_tok
+            return env_tok, "env:VERTEX_ACCESS_TOKEN", None
 
-        now = time.monotonic()
-        if self._cached_token and now < self._expires_at - 60.0:
-            return self._cached_token
+        with self._lock:
+            now = time.monotonic()
+            if not force_refresh and self._cached_token and now < self._expires_at - 60.0:
+                return (
+                    self._cached_token,
+                    self._cached_source or "cache",
+                    max(0.0, self._expires_at - now),
+                )
 
-        # 2. Try google.auth.default
-        try:
-            import google.auth  # type: ignore[import-not-found]
-            import google.auth.transport.requests  # type: ignore[import-not-found]
+            errors: list[str] = []
 
-            creds, _ = google.auth.default(
-                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+            # 2. Try google.auth.default with OS-verified httpx transport
+            try:
+                import google.auth  # type: ignore[import-not-found]
+
+                creds, _ = google.auth.default(
+                    scopes=["https://www.googleapis.com/auth/cloud-platform"]
+                )
+                req = _HttpxGoogleAuthRequest(verify_ssl=verify_ssl)
+                creds.refresh(req)
+                if creds.token:
+                    ttl = _compute_expiry_ttl_seconds(getattr(creds, "expiry", None))
+                    self._cached_token = str(creds.token)
+                    self._cached_source = "google.auth.default"
+                    self._expires_at = time.monotonic() + ttl
+                    return self._cached_token, self._cached_source, ttl
+            except Exception as exc:
+                errors.append(f"google.auth.default: {exc}")
+
+            # 3. Try gcloud CLI (conservative TTL since gcloud may return an already-aged cached token)
+            try:
+                proc = subprocess.run(
+                    ["gcloud", "auth", "print-access-token"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    tok = proc.stdout.strip()
+                    self._cached_token = tok
+                    self._cached_source = "gcloud"
+                    self._expires_at = time.monotonic() + self.GCLOUD_CONSERVATIVE_TTL_S
+                    return tok, self._cached_source, self.GCLOUD_CONSERVATIVE_TTL_S
+                if proc.stderr.strip():
+                    errors.append(f"gcloud: {proc.stderr.strip()[:160]}")
+            except Exception as exc:
+                errors.append(f"gcloud: {exc}")
+
+            # 4. Try GCP Metadata Server
+            try:
+                resp = httpx.get(
+                    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+                    headers={"Metadata-Flavor": "Google"},
+                    timeout=2.5,
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    tok = str(payload["access_token"])
+                    expires_in = float(payload.get("expires_in", 3000))
+                    self._cached_token = tok
+                    self._cached_source = "gcp_metadata"
+                    self._expires_at = time.monotonic() + expires_in
+                    return tok, self._cached_source, expires_in
+            except Exception as exc:
+                errors.append(f"metadata: {exc}")
+
+            detail = f" ({'; '.join(errors[:2])})" if errors else ""
+            raise ProviderError(
+                "Unable to resolve Vertex AI access token via VERTEX_ACCESS_TOKEN, "
+                f"google.auth.default(), gcloud CLI, or GCP metadata server.{detail}"
             )
-            req = google.auth.transport.requests.Request()
-            creds.refresh(req)
-            if creds.token:
-                self._cached_token = str(creds.token)
-                self._expires_at = now + 3000.0
-                return self._cached_token
-        except Exception:
-            pass
 
-        # 3. Try gcloud CLI
-        try:
-            proc = subprocess.run(
-                ["gcloud", "auth", "print-access-token"],
-                capture_output=True,
-                text=True,
-                timeout=8.0,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                self._cached_token = proc.stdout.strip()
-                self._expires_at = now + 3000.0
-                return self._cached_token
-        except Exception:
-            pass
-
-        # 4. Try GCP Metadata Server
-        try:
-            resp = httpx.get(
-                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
-                headers={"Metadata-Flavor": "Google"},
-                timeout=2.5,
-            )
-            if resp.status_code == 200:
-                payload = resp.json()
-                tok = str(payload["access_token"])
-                expires_in = float(payload.get("expires_in", 3000))
-                self._cached_token = tok
-                self._expires_at = now + expires_in
-                return tok
-        except Exception:
-            pass
-
-        raise ProviderError(
-            "Unable to resolve Vertex AI access token via VERTEX_ACCESS_TOKEN, "
-            "google.auth.default(), gcloud CLI, or GCP metadata server."
+    def get_token(
+        self,
+        force_refresh: bool = False,
+        verify_ssl: bool = True,
+    ) -> str:
+        tok, _, _ = self.get_token_info(
+            force_refresh=force_refresh,
+            verify_ssl=verify_ssl,
         )
+        return tok
 
 
 DEFAULT_VERTEX_TOKEN_CACHE = VertexTokenCache()
@@ -356,6 +457,28 @@ def build_request(
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
         body: dict[str, Any] = {
+            "model": spec.model,
+            "messages": messages,
+        }
+        if temp is not None:
+            body["temperature"] = temp
+        if mtok is not None:
+            body["max_tokens"] = mtok
+        return url, headers, body
+
+    if provider == "xai":
+        key = _resolve_api_key(spec, "XAI_API_KEY", required=True)
+        base = (spec.base_url or "https://api.x.ai/v1").rstrip("/")
+        url = f"{base}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        }
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": user})
+        body = {
             "model": spec.model,
             "messages": messages,
         }
@@ -484,25 +607,32 @@ def build_request(
             body["system"] = system
         return url, headers, body
 
-    if provider == "vertex_openai_compat":
+    if provider in {"vertex_openai_compat", "vertex_xai"}:
         if not spec.project_id or not spec.location:
-            raise ProviderError("vertex_openai_compat requires project_id and location.")
+            raise ProviderError(f"{provider} requires project_id and location.")
         tok = vertex_token or DEFAULT_VERTEX_TOKEN_CACHE.get_token()
-        host = _vertex_host(spec.location)
+        # Vertex Model Garden xAI Grok models are served on the global endpoint.
+        effective_location = "global" if provider == "vertex_xai" else spec.location
+        host = _vertex_host(effective_location)
         url = (
-            f"https://{host}/v1beta1/projects/{spec.project_id}/locations/{spec.location}"
+            f"https://{host}/v1beta1/projects/{spec.project_id}/locations/{effective_location}"
             "/endpoints/openapi/chat/completions"
         )
         headers = {
             "Authorization": f"Bearer {tok}",
             "Content-Type": "application/json",
         }
+        model_id = (
+            spec.model
+            if (provider != "vertex_xai" or "/" in spec.model)
+            else f"xai/{spec.model}"
+        )
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
         body = {
-            "model": spec.model,
+            "model": model_id,
             "messages": messages,
         }
         if temp is not None:
@@ -622,7 +752,7 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
             raw_model=str(payload.get("model") or fallback_model),
         )
 
-    if provider in {"openai", "openai_compat", "vertex_openai_compat"}:
+    if provider in {"openai", "xai", "openai_compat", "vertex_openai_compat", "vertex_xai"}:
         choices = payload.get("choices") or []
         text = ""
         if choices:
@@ -1109,8 +1239,8 @@ def build_tool_request(
             body["tools"] = serialize_tools_for_responses(tools)
         return url, headers, body
 
-    if provider in {"openai", "openai_compat", "vertex_openai_compat"}:
-        url, headers, _ = build_request(
+    if provider in {"openai", "xai", "openai_compat", "vertex_openai_compat", "vertex_xai"}:
+        url, headers, base_body = build_request(
             spec,
             system_prompt,
             "",
@@ -1119,7 +1249,7 @@ def build_tool_request(
             vertex_token=vertex_token,
         )
         body: dict[str, Any] = {
-            "model": spec.model,
+            "model": base_body["model"],
             "messages": _serialize_messages_for_openai(messages, system_prompt),
         }
         if temp is not None:
@@ -1183,7 +1313,7 @@ def parse_tool_response(
             stop_reason=stop,
         )
 
-    if provider in {"openai", "openai_compat", "vertex_openai_compat"}:
+    if provider in {"openai", "xai", "openai_compat", "vertex_openai_compat", "vertex_xai"}:
         choices = payload.get("choices") or []
         text = ""
         tool_calls: list[ToolCall] = []
@@ -1332,15 +1462,26 @@ class BaseProvider:
         return None
 
 
+def _format_httpx_exc(exc: Exception, timeout_s: float) -> str:
+    """Format httpx transport exceptions cleanly, preserving class name even when str(exc) is empty."""
+    name = type(exc).__name__
+    msg = " ".join(str(exc).split())
+    if msg:
+        return f"{name}: {msg}"
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{name} (timeout={timeout_s:g}s)"
+    return name
+
+
 class HttpProvider(BaseProvider):
-    """Async httpx provider with exponential backoff and Retry-After handling."""
+    """Async httpx provider with exponential backoff, adaptive 429 cooldown/pacing, and Retry-After handling."""
 
     def __init__(
         self,
         spec: ModelSpec,
         *,
         retries: RetryConfig | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float = 120.0,
         client: httpx.AsyncClient | None = None,
         vertex_token_cache: VertexTokenCache | None = None,
         verify_ssl: bool = True,
@@ -1355,21 +1496,120 @@ class HttpProvider(BaseProvider):
             verify=build_ssl_context(verify_ssl),
         )
         self._token_cache = vertex_token_cache or DEFAULT_VERTEX_TOKEN_CACHE
+        # Per-model explicit speed controls (configured via ModelSpec.max_rpm / max_concurrency)
+        self._configured_interval_s: float = (
+            60.0 / float(spec.max_rpm)
+            if (spec.max_rpm is not None and spec.max_rpm > 0.0)
+            else 0.0
+        )
+        self._max_concurrency: int | None = (
+            int(spec.max_concurrency)
+            if (spec.max_concurrency is not None and spec.max_concurrency >= 1)
+            else None
+        )
+        self._concurrency_sem: asyncio.Semaphore | None = None
+        self._slot_lock: asyncio.Lock | None = None
+        # Shared per-provider adaptive rate-limit throttle to prevent 429 thundering herds
+        self._cooldown_until: float = 0.0
+        self._pacing_s: float = 0.0
+        self._next_slot_at: float = 0.0
 
     async def aclose(self) -> None:
         if not self._external_client:
             await self._client.aclose()
 
-    def _compute_backoff(self, attempt: int, retry_after_header: str | None) -> float:
+    def _adaptive_enabled(self) -> bool:
+        return self.retries.initial_backoff_s >= 0.5
+
+    async def _acquire_concurrency(self) -> asyncio.Semaphore | None:
+        if self._max_concurrency is None:
+            return None
+        if self._concurrency_sem is None:
+            self._concurrency_sem = asyncio.Semaphore(self._max_concurrency)
+        await self._concurrency_sem.acquire()
+        return self._concurrency_sem
+
+    async def _post_with_limits(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+    ) -> tuple[httpx.Response, float]:
+        sem = await self._acquire_concurrency()
+        try:
+            await self._wait_for_rate_limit_slot()
+            t0 = time.perf_counter()
+            resp = await self._client.post(url, headers=headers, json=body)
+            return resp, time.perf_counter() - t0
+        finally:
+            if sem is not None:
+                sem.release()
+
+    async def _wait_for_rate_limit_slot(self) -> None:
+        adaptive = self._adaptive_enabled()
+        configured_dt = self._configured_interval_s
+        if not adaptive and configured_dt <= 0.0:
+            return
+        if self._slot_lock is None:
+            self._slot_lock = asyncio.Lock()
+        while True:
+            async with self._slot_lock:
+                now = time.monotonic()
+                effective_dt = max(configured_dt, self._pacing_s if adaptive else 0.0)
+                cooldown = self._cooldown_until if adaptive else 0.0
+                target = max(now, cooldown, self._next_slot_at)
+                if target <= now:
+                    if effective_dt > 0.0:
+                        self._next_slot_at = now + effective_dt
+                    return
+                if effective_dt > 0.0 and target >= cooldown:
+                    self._next_slot_at = target + effective_dt
+                    sleep_s = target - now
+                    reserved = True
+                else:
+                    sleep_s = target - now
+                    reserved = False
+            await asyncio.sleep(max(0.0, sleep_s))
+            if reserved:
+                if adaptive and self._cooldown_until > time.monotonic():
+                    continue
+                return
+
+    def _note_rate_limit(self, delay: float) -> None:
+        if not self._adaptive_enabled():
+            return
+        now = time.monotonic()
+        self._cooldown_until = max(self._cooldown_until, now + delay)
+        self._pacing_s = min(6.0, max(1.0, self._pacing_s * 1.5))
+
+    def _note_success(self) -> None:
+        if self._pacing_s > 0.0:
+            self._pacing_s = self._pacing_s * 0.8 if self._pacing_s > 0.25 else 0.0
+
+    def _compute_backoff(
+        self,
+        attempt: int,
+        retry_after_header: str | None,
+        *,
+        is_rate_limit: bool = False,
+    ) -> float:
+        max_cap = (
+            max(self.retries.max_backoff_s, 45.0)
+            if (is_rate_limit and self._adaptive_enabled())
+            else self.retries.max_backoff_s
+        )
         if retry_after_header:
             try:
                 ra = float(retry_after_header)
                 if ra >= 0:
-                    return min(ra, self.retries.max_backoff_s)
+                    return min(ra, max_cap)
             except ValueError:
                 pass
-        raw = self.retries.initial_backoff_s * (2 ** (attempt - 1))
-        capped = min(raw, self.retries.max_backoff_s)
+        base = self.retries.initial_backoff_s
+        if is_rate_limit and self._adaptive_enabled():
+            base = max(base * 2.0, 2.0)
+        raw = base * (2 ** (attempt - 1))
+        capped = min(raw, max_cap)
         jitter_factor = 1.0 + random.uniform(-self.retries.jitter, self.retries.jitter)
         return max(0.0, capped * jitter_factor)
 
@@ -1383,8 +1623,11 @@ class HttpProvider(BaseProvider):
         context: dict[str, Any] | None = None,
     ) -> GenerationResult:
         tok: str | None = None
-        if self.spec.provider.startswith("vertex_"):
-            tok = await asyncio.to_thread(self._token_cache.get_token)
+        is_vertex = self.spec.provider.startswith("vertex_")
+        if is_vertex:
+            tok = await asyncio.to_thread(
+                self._token_cache.get_token, False, self.verify_ssl
+            )
 
         url, headers, body = build_request(
             self.spec,
@@ -1395,17 +1638,20 @@ class HttpProvider(BaseProvider):
             vertex_token=tok,
         )
 
-        max_attempts = max(1, self.retries.max_attempts)
+        base_max_attempts = max(1, self.retries.max_attempts)
+        rate_limit_max_attempts = (
+            max(base_max_attempts, 6) if self._adaptive_enabled() else base_max_attempts
+        )
         last_err: Exception | None = None
         stripped_temp_retried = False
+        auth_retried = False
 
         attempt = 1
-        while attempt <= max_attempts:
-            t0 = time.perf_counter()
+        while True:
             try:
-                resp = await self._client.post(url, headers=headers, json=body)
-                elapsed = time.perf_counter() - t0
+                resp, elapsed = await self._post_with_limits(url, headers, body)
                 if resp.status_code == 200:
+                    self._note_success()
                     parsed = parse_response(self.spec.provider, resp.json(), self.spec.model)
                     return GenerationResult(
                         text=parsed.text,
@@ -1413,6 +1659,16 @@ class HttpProvider(BaseProvider):
                         latency=elapsed,
                         raw_model=parsed.raw_model,
                     )
+
+                if resp.status_code == 401 and is_vertex and not auth_retried:
+                    self._token_cache.invalidate(tok)
+                    tok = await asyncio.to_thread(
+                        self._token_cache.get_token, True, self.verify_ssl
+                    )
+                    headers = dict(headers)
+                    headers["Authorization"] = f"Bearer {tok}"
+                    auth_retried = True
+                    continue
 
                 if not stripped_temp_retried and _is_temperature_unsupported_error(
                     resp.status_code, resp.text
@@ -1423,20 +1679,28 @@ class HttpProvider(BaseProvider):
                         stripped_temp_retried = True
                         continue
 
-                retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
-                if retryable and attempt < max_attempts:
-                    delay = self._compute_backoff(attempt, resp.headers.get("Retry-After"))
+                is_429 = resp.status_code == 429
+                retryable = is_429 or 500 <= resp.status_code < 600
+                limit_attempts = rate_limit_max_attempts if is_429 else base_max_attempts
+                if retryable and attempt < limit_attempts:
+                    delay = self._compute_backoff(
+                        attempt,
+                        resp.headers.get("Retry-After"),
+                        is_rate_limit=is_429,
+                    )
+                    if is_429:
+                        self._note_rate_limit(delay)
                     await asyncio.sleep(delay)
                     attempt += 1
                     continue
 
-                body_preview = resp.text[:300]
+                body_preview = " ".join(resp.text[:300].split())
                 raise ProviderError(
                     f"HTTP {resp.status_code} from {self.spec.provider} ({self.spec.id}): {body_preview}"
                 )
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
                 last_err = exc
-                if attempt < max_attempts:
+                if attempt < base_max_attempts:
                     delay = self._compute_backoff(attempt, None)
                     await asyncio.sleep(delay)
                     attempt += 1
@@ -1448,8 +1712,9 @@ class HttpProvider(BaseProvider):
                         "enable execution.insecure_skip_verify: true, pass --insecure-skip-verify, "
                         "or check 'Skip SSL/TLS Verification' in the dashboard)"
                     )
+                err_desc = _format_httpx_exc(exc, self.timeout_s)
                 raise ProviderError(
-                    f"Request failed after {max_attempts} attempts for {self.spec.id}: {exc}{hint}"
+                    f"Request failed after {base_max_attempts} attempts for {self.spec.id}: {err_desc}{hint}"
                 ) from exc
 
         raise ProviderError(f"Request failed for {self.spec.id}: {last_err}")
@@ -1464,8 +1729,11 @@ class HttpProvider(BaseProvider):
         **kwargs: Any,
     ) -> ToolTurnResponse:
         tok: str | None = None
-        if self.spec.provider.startswith("vertex_"):
-            tok = await asyncio.to_thread(self._token_cache.get_token)
+        is_vertex = self.spec.provider.startswith("vertex_")
+        if is_vertex:
+            tok = await asyncio.to_thread(
+                self._token_cache.get_token, False, self.verify_ssl
+            )
 
         url, headers, body = build_tool_request(
             self.spec,
@@ -1477,23 +1745,36 @@ class HttpProvider(BaseProvider):
             vertex_token=tok,
         )
 
-        max_attempts = max(1, self.retries.max_attempts)
+        base_max_attempts = max(1, self.retries.max_attempts)
+        rate_limit_max_attempts = (
+            max(base_max_attempts, 6) if self._adaptive_enabled() else base_max_attempts
+        )
         last_err: Exception | None = None
         stripped_temp_retried = False
+        auth_retried = False
 
         attempt = 1
-        while attempt <= max_attempts:
-            t0 = time.perf_counter()
+        while True:
             try:
-                resp = await self._client.post(url, headers=headers, json=body)
-                elapsed = time.perf_counter() - t0
+                resp, elapsed = await self._post_with_limits(url, headers, body)
                 if resp.status_code == 200:
+                    self._note_success()
                     return parse_tool_response(
                         self.spec.provider,
                         resp.json(),
                         self.spec.model,
                         latency_s=elapsed,
                     )
+
+                if resp.status_code == 401 and is_vertex and not auth_retried:
+                    self._token_cache.invalidate(tok)
+                    tok = await asyncio.to_thread(
+                        self._token_cache.get_token, True, self.verify_ssl
+                    )
+                    headers = dict(headers)
+                    headers["Authorization"] = f"Bearer {tok}"
+                    auth_retried = True
+                    continue
 
                 if not stripped_temp_retried and _is_temperature_unsupported_error(
                     resp.status_code, resp.text
@@ -1504,20 +1785,28 @@ class HttpProvider(BaseProvider):
                         stripped_temp_retried = True
                         continue
 
-                retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
-                if retryable and attempt < max_attempts:
-                    delay = self._compute_backoff(attempt, resp.headers.get("Retry-After"))
+                is_429 = resp.status_code == 429
+                retryable = is_429 or 500 <= resp.status_code < 600
+                limit_attempts = rate_limit_max_attempts if is_429 else base_max_attempts
+                if retryable and attempt < limit_attempts:
+                    delay = self._compute_backoff(
+                        attempt,
+                        resp.headers.get("Retry-After"),
+                        is_rate_limit=is_429,
+                    )
+                    if is_429:
+                        self._note_rate_limit(delay)
                     await asyncio.sleep(delay)
                     attempt += 1
                     continue
 
-                body_preview = resp.text[:300]
+                body_preview = " ".join(resp.text[:300].split())
                 raise ProviderError(
                     f"HTTP {resp.status_code} from {self.spec.provider} ({self.spec.id}): {body_preview}"
                 )
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
                 last_err = exc
-                if attempt < max_attempts:
+                if attempt < base_max_attempts:
                     delay = self._compute_backoff(attempt, None)
                     await asyncio.sleep(delay)
                     attempt += 1
@@ -1529,8 +1818,9 @@ class HttpProvider(BaseProvider):
                         "enable execution.insecure_skip_verify: true, pass --insecure-skip-verify, "
                         "or check 'Skip SSL/TLS Verification' in the dashboard)"
                     )
+                err_desc = _format_httpx_exc(exc, self.timeout_s)
                 raise ProviderError(
-                    f"Request failed after {max_attempts} attempts for {self.spec.id}: {exc}{hint}"
+                    f"Request failed after {base_max_attempts} attempts for {self.spec.id}: {err_desc}{hint}"
                 ) from exc
 
         raise ProviderError(f"Request failed for {self.spec.id}: {last_err}")

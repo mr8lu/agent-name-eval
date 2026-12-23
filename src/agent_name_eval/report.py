@@ -719,6 +719,83 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
             _append_comparison_table(lines, ag_beh_rows)
             lines.append("")
 
+    # Subject Model Comparison
+    model_comp = analysis.get("model_comparison")
+    if isinstance(model_comp, dict) and model_comp.get("subjects"):
+        sec += 1
+        lines.append(f"## {sec}. Subject Model Comparison")
+        lines.append("")
+        lines.append(
+            "| Subject ID | Family | Model | Responses | Obj Pass | Rubric Mean | Rubric SD | "
+            "Pairwise Win | Cond Spread (Rubric) | Mean Latency (s) |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for srow in model_comp["subjects"]:
+            lines.append(
+                f"| `{srow['subject_id']}` | `{srow.get('family', '')}` | `{srow.get('model', '')}` | "
+                f"{srow.get('n_responses', 0)} | {_fmt(srow.get('objective_pass_rate'))} | "
+                f"{_fmt(srow.get('rubric_mean'))} | {_fmt(srow.get('rubric_std'))} | "
+                f"{_fmt(srow.get('pairwise_win_rate'))} | {_fmt(srow.get('condition_spread_rubric'))} | "
+                f"{_fmt(srow.get('mean_latency_s'), 2)} |"
+            )
+        lines.append("")
+        mc_rows = model_comp.get("pairwise_contrasts") or []
+        if mc_rows:
+            lines.append("### Paired Model-vs-Model Contrasts (Shared Condition x Task x Repeat)")
+            lines.append("")
+            lines.append(
+                "| Subject A | Subject B | Metric | N Pairs | Mean A | Mean B | Delta (A-B) | 95% CI | p-value | BH q-value | Sig |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for crow in mc_rows:
+                ci = f"[{_fmt(crow.get('ci_low'))}, {_fmt(crow.get('ci_high'))}]"
+                sig = "YES" if crow.get("significant_fdr_05") else "no"
+                lines.append(
+                    f"| `{crow['subject_a']}` | `{crow['subject_b']}` | `{crow['metric']}` | "
+                    f"{crow.get('n_pairs', 0)} | {_fmt(crow.get('mean_a'))} | {_fmt(crow.get('mean_b'))} | "
+                    f"{_fmt(crow.get('mean_delta'))} | {ci} | {_fmt(crow.get('p_value'), 4)} | "
+                    f"{_fmt(crow.get('q_value'), 4)} | {sig} |"
+                )
+            lines.append("")
+
+    # Judge Panel Comparison
+    judge_comp = analysis.get("judge_comparison")
+    if isinstance(judge_comp, dict) and judge_comp.get("judges"):
+        sec += 1
+        lines.append(f"## {sec}. Judge Panel Comparison & Calibration")
+        lines.append("")
+        lines.append(
+            "| Judge ID | Family | Model | Rubric N | Rubric Mean | Rubric SD | Pairwise N | "
+            "Pairwise Win | Order Inconsist. | Parse Fail Rate | Cond Spread |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for jrow in judge_comp["judges"]:
+            lines.append(
+                f"| `{jrow['judge_id']}` | `{jrow.get('family', '')}` | `{jrow.get('model', '')}` | "
+                f"{jrow.get('n_rubric', 0)} | {_fmt(jrow.get('rubric_mean'))} | {_fmt(jrow.get('rubric_std'))} | "
+                f"{jrow.get('n_pairwise', 0)} | {_fmt(jrow.get('pairwise_win_rate'))} | "
+                f"{_fmt(jrow.get('order_inconsistency_rate'))} | {_fmt(jrow.get('parse_failure_rate'))} | "
+                f"{_fmt(jrow.get('condition_spread_rubric'))} |"
+            )
+        lines.append("")
+        jc_rows = judge_comp.get("pairwise_contrasts") or []
+        if jc_rows:
+            lines.append("### Paired Judge-vs-Judge Calibration & Agreement Contrasts")
+            lines.append("")
+            lines.append(
+                "| Judge A | Judge B | Metric | N Pairs | Mean A | Mean B | Delta (A-B) | MAD | Pearson r | Exact Agree | p-value | BH q-value |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for crow in jc_rows:
+                lines.append(
+                    f"| `{crow['judge_a']}` | `{crow['judge_b']}` | `{crow['metric']}` | "
+                    f"{crow.get('n_pairs', 0)} | {_fmt(crow.get('mean_a'))} | {_fmt(crow.get('mean_b'))} | "
+                    f"{_fmt(crow.get('mean_delta'))} | {_fmt(crow.get('mad'))} | "
+                    f"{_fmt(crow.get('pearson_r'))} | {_fmt(crow.get('exact_agreement_rate'))} | "
+                    f"{_fmt(crow.get('p_value'), 4)} | {_fmt(crow.get('q_value'), 4)} |"
+                )
+            lines.append("")
+
     nl = "\x0a"
     return nl.join(lines) + nl
 

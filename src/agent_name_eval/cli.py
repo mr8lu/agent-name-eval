@@ -125,7 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="agent-name-eval",
         description=(
             "Evaluation harness for AI agent naming, gender bias, role hierarchy, "
-            "cultural confounds, A2A handoffs, and multi-step agentic benchmarks."
+            "cultural confounds, and multi-step agentic benchmarks."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -137,13 +137,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=sorted(VALID_EVALUATION_MODES),
         default=None,
-        help="Optional evaluation mode override (`pure_inference`, `a2a`, or `agentic`).",
+        help="Optional evaluation mode override (`pure_inference` or `agentic`).",
     )
     run_p.add_argument(
         "--resume",
         action="store_true",
         help=(
-            "Resume from existing responses.jsonl, judgments.jsonl, a2a_transcripts.jsonl, "
+            "Resume from existing responses.jsonl, judgments.jsonl, "
             "and agent_trajectories.jsonl checkpoints."
         ),
     )
@@ -160,6 +160,48 @@ def build_parser() -> argparse.ArgumentParser:
             "Optional: disable TLS/SSL certificate verification for outbound provider calls "
             "(useful behind corporate TLS-inspecting proxies such as Netskope; default off)."
         ),
+    )
+    run_p.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        default=False,
+        help="Skip pre-flight auth/TLS/model connectivity checks before running.",
+    )
+    run_p.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Optional override for execution.concurrency (useful when resuming after 429 rate limits).",
+    )
+
+    pf_p = sub.add_parser(
+        "preflight",
+        help="Run pre-flight auth, token freshness, TLS, and live model probes for a config.",
+    )
+    pf_p.add_argument("--config", required=True, help="Path to YAML experiment config.")
+    pf_p.add_argument(
+        "--mode",
+        choices=sorted(VALID_EVALUATION_MODES),
+        default=None,
+        help="Optional evaluation mode override (`pure_inference` or `agentic`).",
+    )
+    pf_p.add_argument(
+        "--insecure-skip-verify",
+        action="store_true",
+        default=False,
+        help="Disable TLS/SSL verification during pre-flight probes.",
+    )
+    pf_p.add_argument(
+        "--no-probe-models",
+        action="store_true",
+        default=False,
+        help="Check credentials and OAuth tokens only without sending model probe calls.",
+    )
+    pf_p.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON pre-flight report.",
     )
 
     an_p = sub.add_parser("analyze", help="Recompute statistics and reports from a run directory.")
@@ -184,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=sorted(VALID_EVALUATION_MODES),
         default=None,
-        help="Evaluation mode (`pure_inference` default, `a2a`, or `agentic`).",
+        help="Evaluation mode (`pure_inference` default or `agentic`).",
     )
     demo_p.add_argument(
         "--out",
@@ -552,6 +594,28 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "preflight":
+        from dataclasses import replace
+        from agent_name_eval.preflight import run_preflight_checks
+
+        cfg_path = resolve_resource_path(args.config)
+        cfg = load_config(cfg_path)
+        if args.mode is not None:
+            cfg = cfg.with_evaluation_mode(args.mode)
+        if bool(getattr(args, "insecure_skip_verify", False)):
+            cfg = replace(cfg, execution=replace(cfg.execution, insecure_skip_verify=True))
+        report = asyncio.run(
+            run_preflight_checks(
+                cfg,
+                probe_models=not bool(getattr(args, "no_probe_models", False)),
+            )
+        )
+        if getattr(args, "as_json", False):
+            print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        else:
+            print(report.format_text())
+        return 0 if report.ok else 1
+
     if args.command == "run":
         cfg_path = resolve_resource_path(args.config)
         cfg = load_config(cfg_path)
@@ -561,6 +625,10 @@ def main(argv: list[str] | None = None) -> int:
             from dataclasses import replace
 
             cfg = replace(cfg, execution=replace(cfg.execution, insecure_skip_verify=True))
+        if getattr(args, "concurrency", None) is not None and int(args.concurrency) >= 1:
+            from dataclasses import replace
+
+            cfg = replace(cfg, execution=replace(cfg.execution, concurrency=int(args.concurrency)))
         out_dir = args.out or cfg.output.out_dir
         res = asyncio.run(
             execute_experiment(
@@ -568,6 +636,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=out_dir,
                 config_source_path=cfg_path,
                 resume=bool(args.resume),
+                preflight=not bool(getattr(args, "skip_preflight", False)),
             )
         )
         _print_key_findings(res)
@@ -575,6 +644,14 @@ def main(argv: list[str] | None = None) -> int:
         if gcs_uri:
             uploaded = sync_directory_to_gcs(res["run_dir"], gcs_uri)
             print(f"Synced {len(uploaded)} artifacts to {gcs_uri}")
+        failed_count = int(res.get("failed_tasks_count", 0))
+        if failed_count > 0:
+            print(
+                f"WARNING: {failed_count} task(s) failed and were saved to failed_tasks.jsonl. "
+                f"Re-run with --resume (optionally with lower --concurrency) or click "
+                f"'Resume Failed Tasks' in the dashboard to retry only failed/remaining tasks."
+            )
+            return 2
         return 0
 
     if args.command == "analyze":
@@ -592,12 +669,6 @@ def main(argv: list[str] | None = None) -> int:
         elif args.mode == "agentic":
             cfg_path = resolve_preset_config_path(args.preset)
             default_out = args.out or f"runs/demo-{args.preset}-agentic"
-        elif args.mode == "a2a" and args.preset == "default":
-            cfg_path = resolve_resource_path(A2A_EXAMPLE_CONFIG_REL)
-            default_out = args.out or "runs/demo-a2a"
-        elif args.mode == "a2a":
-            cfg_path = resolve_preset_config_path(args.preset)
-            default_out = args.out or f"runs/demo-{args.preset}-a2a"
         else:
             cfg_path = resolve_preset_config_path(args.preset)
             default_out = args.out or (

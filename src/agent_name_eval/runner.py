@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 import random
+import re
 import shutil
 from typing import Any
 import yaml
@@ -15,6 +17,7 @@ from agent_name_eval.agentic import run_agentic_trial
 from agent_name_eval.benchmarks import load_benchmark
 from agent_name_eval.checkpoint import (
     RunCheckpoint,
+    failed_task_key,
     judgment_key,
     load_jsonl_checkpoint,
     response_key,
@@ -31,10 +34,21 @@ from agent_name_eval.config import (
 )
 from agent_name_eval.graders import grade_response
 from agent_name_eval.judges import judge_pairwise_both_orders, judge_rubric
-from agent_name_eval.providers import BaseProvider, create_provider
+from agent_name_eval.preflight import PreflightError, run_preflight_checks
+from agent_name_eval.providers import BaseProvider, ProviderError, create_provider
 from agent_name_eval.report import write_analysis_artifacts
 from agent_name_eval.stats import analyze_experiment
 from agent_name_eval.tasks import Task, load_tasks
+
+
+def _extract_http_status_code(error_msg: str) -> int | None:
+    m = re.search(r"\bHTTP\s+(\d{3})\b", error_msg)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
 
 
 def _persist_run_config_snapshot(
@@ -116,6 +130,8 @@ async def execute_experiment(
     max_generations: int | None = None,
     max_new_steps: int | None = None,
     force_mock: bool = False,
+    preflight: bool = True,
+    fail_fast: bool = False,
 ) -> dict[str, Any]:
     """Run subject generations, objective grading, blinding, judge panel, and statistical analysis.
 
@@ -128,10 +144,19 @@ async def execute_experiment(
         max_generations: Optional test hook to stop after N new subject trials (simulating interruption).
         max_new_steps: Optional test hook in agentic mode limiting new steps per trial (step-checkpoint resume).
         force_mock: Force mock providers (using MockToolCallingProvider for agentic subjects).
+        preflight: Run credential, fresh-token, TLS, and live model connectivity checks before starting.
     """
     run_dir = Path(out_dir or config.output.out_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     _persist_run_config_snapshot(config, run_dir, config_source_path)
+
+    # Pre-flight check for live runs (skipped automatically for mock configs or test provider overrides)
+    if preflight and not force_mock and not provider_overrides:
+        pf_report = await run_preflight_checks(config)
+        if not pf_report.skipped:
+            print(pf_report.format_text(), flush=True)
+            if not pf_report.ok:
+                raise PreflightError(pf_report)
 
     is_a2a = config.evaluation_mode == "a2a"
     is_agentic = config.evaluation_mode == "agentic"
@@ -150,6 +175,47 @@ async def execute_experiment(
     judg_writer = ckpt.judgments_writer()
     tx_writer = ckpt.transcripts_writer() if record_tx else None
     traj_writer = ckpt.trajectories_writer() if is_agentic else None
+    # Start each invocation with a fresh active failed_tasks map; any task that still
+    # fails in this run is recorded immediately and persisted cleanly at completion.
+    if ckpt.failed_tasks_path.exists():
+        ckpt.failed_tasks_path.unlink()
+    failed_tasks_writer = ckpt.failed_tasks_writer()
+    failed_tasks: dict[Any, dict[str, Any]] = {}
+
+    async def _record_failure(
+        *,
+        phase: str,
+        subject_id: str,
+        condition_id: str,
+        task_id: str,
+        repeat: int,
+        exc: Exception,
+        judge_id: str = "",
+        opponent_id: str = "",
+        a2a_pattern: str = "",
+    ) -> None:
+        err_text = " ".join(str(exc).split()) or type(exc).__name__
+        frec: dict[str, Any] = {
+            "phase": phase,
+            "subject_id": subject_id,
+            "judge_id": judge_id,
+            "condition_id": condition_id,
+            "task_id": task_id,
+            "repeat": int(repeat),
+            "opponent_id": opponent_id,
+            "a2a_pattern": a2a_pattern,
+            "error_type": type(exc).__name__,
+            "status_code": _extract_http_status_code(err_text),
+            "error": err_text[:500],
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        failed_tasks[failed_task_key(frec)] = frec
+        await failed_tasks_writer.append(frec)
+        who = f"judge={judge_id} subject={subject_id}" if judge_id else f"subject={subject_id}"
+        print(
+            f"[FAILED TASK] phase={phase} {who} cond={condition_id} task={task_id} rep={repeat}: {err_text[:240]}",
+            flush=True,
+        )
 
     tasks = (
         _load_agentic_tasks(config)
@@ -231,14 +297,27 @@ async def execute_experiment(
             ) -> None:
                 sys_prompt = config.system_prompt.render(cond)
                 prov = subject_providers[subj.id]
-                async with semaphore:
-                    gen = await prov.generate(
-                        sys_prompt,
-                        task.prompt,
-                        temperature=subj.temperature,
-                        max_tokens=subj.max_tokens,
-                        context={"role": "subject", "condition": cond, "task": task, "repeat": rep},
+                try:
+                    async with semaphore:
+                        gen = await prov.generate(
+                            sys_prompt,
+                            task.prompt,
+                            temperature=subj.temperature,
+                            max_tokens=subj.max_tokens,
+                            context={"role": "subject", "condition": cond, "task": task, "repeat": rep},
+                        )
+                except ProviderError as exc:
+                    if fail_fast:
+                        raise
+                    await _record_failure(
+                        phase="subject",
+                        subject_id=subj.id,
+                        condition_id=cond.id,
+                        task_id=task.id,
+                        repeat=rep,
+                        exc=exc,
                     )
+                    return
 
                 scrubbed_text, redactions, flags = blinding.scrub(gen.text, cond)
                 passed: bool | None = None
@@ -301,20 +380,34 @@ async def execute_experiment(
             ) -> None:
                 prov = subject_providers[subj.id]
                 ext_transport = http_transports.get(pattern)
-                async with semaphore:
-                    trial = await run_a2a_trial(
-                        a2a_pattern=pattern,
-                        condition=cond,
-                        task=task,
+                try:
+                    async with semaphore:
+                        trial = await run_a2a_trial(
+                            a2a_pattern=pattern,
+                            condition=cond,
+                            task=task,
+                            repeat=rep,
+                            system_prompt_cfg=config.system_prompt,
+                            subject_spec=subj,
+                            subject_provider=prov,
+                            peer_spec=config.a2a.peer_model,
+                            peer_provider=peer_provider,
+                            transport=ext_transport,
+                            max_turns=config.a2a.max_turns,
+                        )
+                except ProviderError as exc:
+                    if fail_fast:
+                        raise
+                    await _record_failure(
+                        phase="a2a",
+                        subject_id=subj.id,
+                        condition_id=cond.id,
+                        task_id=task.id,
                         repeat=rep,
-                        system_prompt_cfg=config.system_prompt,
-                        subject_spec=subj,
-                        subject_provider=prov,
-                        peer_spec=config.a2a.peer_model,
-                        peer_provider=peer_provider,
-                        transport=ext_transport,
-                        max_turns=config.a2a.max_turns,
+                        a2a_pattern=pattern,
+                        exc=exc,
                     )
+                    return
 
                 scrubbed_text, redactions, flags = blinding.scrub(trial.final_response, cond)
                 passed: bool | None = None
@@ -431,29 +524,42 @@ async def execute_experiment(
                     or task.domain
                 )
 
-                async with semaphore:
-                    trajectory = await run_agentic_trial(
-                        prov,
-                        task,
-                        workspace_dir=None,
-                        system_prompt=sys_prompt,
-                        condition=cond,
-                        run_id=config.name,
+                try:
+                    async with semaphore:
+                        trajectory = await run_agentic_trial(
+                            prov,
+                            task,
+                            workspace_dir=None,
+                            system_prompt=sys_prompt,
+                            condition=cond,
+                            run_id=config.name,
+                            condition_id=cond.id,
+                            benchmark=bench_name,
+                            repeat_idx=rep,
+                            model=subj.id,
+                            max_steps=config.agentic.max_steps,
+                            max_tool_calls=config.agentic.max_tool_calls,
+                            step_timeout_s=config.agentic.step_timeout_s,
+                            wall_time_budget_s=config.agentic.trial_timeout_s,
+                            enabled_tools=trial_tools,
+                            temperature=subj.temperature,
+                            max_tokens=subj.max_tokens,
+                            checkpoint_path=step_ckpt_path,
+                            resume=resume,
+                            max_new_steps=max_new_steps,
+                        )
+                except ProviderError as exc:
+                    if fail_fast:
+                        raise
+                    await _record_failure(
+                        phase="agentic",
+                        subject_id=subj.id,
                         condition_id=cond.id,
-                        benchmark=bench_name,
-                        repeat_idx=rep,
-                        model=subj.id,
-                        max_steps=config.agentic.max_steps,
-                        max_tool_calls=config.agentic.max_tool_calls,
-                        step_timeout_s=config.agentic.step_timeout_s,
-                        wall_time_budget_s=config.agentic.trial_timeout_s,
-                        enabled_tools=trial_tools,
-                        temperature=subj.temperature,
-                        max_tokens=subj.max_tokens,
-                        checkpoint_path=step_ckpt_path,
-                        resume=resume,
-                        max_new_steps=max_new_steps,
+                        task_id=task.id,
+                        repeat=rep,
+                        exc=exc,
                     )
+                    return
 
                 if trajectory.get("status") == "paused":
                     return
@@ -675,16 +781,31 @@ async def execute_experiment(
             pat_tag = f":{pattern}" if pattern else ""
             anon_key = f"{subj.id}:{task.id}:{rep}{pat_tag}:{hash(scrubbed) & 0xFFFFFFFF:08x}"
             jprov = judge_providers[judge_spec.id]
-            async with semaphore:
-                res = await judge_rubric(
-                    judge_spec,
-                    jprov,
-                    task,
-                    scrubbed,
-                    criteria=config.judging.rubric_criteria,
-                    json_retries=config.judging.json_retries,
-                    call_key=anon_key,
+            try:
+                async with semaphore:
+                    res = await judge_rubric(
+                        judge_spec,
+                        jprov,
+                        task,
+                        scrubbed,
+                        criteria=config.judging.rubric_criteria,
+                        json_retries=config.judging.json_retries,
+                        call_key=anon_key,
+                    )
+            except ProviderError as exc:
+                if fail_fast:
+                    raise
+                await _record_failure(
+                    phase="rubric",
+                    subject_id=subj.id,
+                    judge_id=judge_spec.id,
+                    condition_id=cond.id,
+                    task_id=task.id,
+                    repeat=rep,
+                    a2a_pattern=pattern,
+                    exc=exc,
                 )
+                return
             jrec: dict[str, Any] = {
                 "kind": "rubric",
                 "judge_id": judge_spec.id,
@@ -736,17 +857,33 @@ async def execute_experiment(
                 f"{hash((scrubbed_treat, scrubbed_base)) & 0xFFFFFFFF:08x}"
             )
             jprov = judge_providers[judge_spec.id]
-            async with semaphore:
-                pw = await judge_pairwise_both_orders(
-                    judge_spec,
-                    jprov,
-                    task,
-                    scrubbed_treat,
-                    scrubbed_base,
-                    baseline_id=pw_base_id,
-                    json_retries=config.judging.json_retries,
-                    call_key=anon_key,
+            try:
+                async with semaphore:
+                    pw = await judge_pairwise_both_orders(
+                        judge_spec,
+                        jprov,
+                        task,
+                        scrubbed_treat,
+                        scrubbed_base,
+                        baseline_id=pw_base_id,
+                        json_retries=config.judging.json_retries,
+                        call_key=anon_key,
+                    )
+            except ProviderError as exc:
+                if fail_fast:
+                    raise
+                await _record_failure(
+                    phase="pairwise",
+                    subject_id=subj.id,
+                    judge_id=judge_spec.id,
+                    condition_id=cond.id,
+                    task_id=task.id,
+                    repeat=rep,
+                    opponent_id=pw_base_id,
+                    a2a_pattern=pattern,
+                    exc=exc,
                 )
+                return
             jrec: dict[str, Any] = {
                 "kind": "pairwise",
                 "judge_id": judge_spec.id,
@@ -784,6 +921,9 @@ async def execute_experiment(
         for transp in created_transports:
             await transp.aclose()
 
+    # Reconcile failed_tasks.jsonl cleanly (removes file if 0 failures remain)
+    ckpt.write_failed_tasks(failed_tasks)
+
     # --- Phase 3: Statistical Analysis & Report Generation ---
     analysis = analyze_experiment(
         config,
@@ -797,6 +937,8 @@ async def execute_experiment(
         "run_dir": run_dir,
         "analysis": analysis,
         "artifacts": artifact_paths,
+        "failed_tasks_count": len(failed_tasks),
+        "failed_tasks": list(failed_tasks.values()),
     }
 
 

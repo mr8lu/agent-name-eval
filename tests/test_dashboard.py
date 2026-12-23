@@ -23,11 +23,11 @@ from agent_name_eval.runner import execute_experiment
 
 @pytest.fixture(scope="session")
 def _seeded_mock_fixtures_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Ensure lightweight verify-pure and verify-a2a mock run fixtures exist for tests."""
+    """Ensure lightweight verify-pure mock run fixtures exist for tests."""
     repo_runs = Path(__file__).resolve().parents[1] / "runs"
     cache_root = tmp_path_factory.mktemp("dashboard_seeded_runs")
 
-    for name, mode in (("verify-pure", "pure_inference"), ("verify-a2a", "a2a")):
+    for name, mode in (("verify-pure", "pure_inference"),):
         src = repo_runs / name
         dst = cache_root / name
         if src.is_dir() and (src / "summary.json").exists():
@@ -47,8 +47,6 @@ def _seeded_mock_fixtures_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
             j.pop("project_id", None)
             j.pop("location", None)
             j.pop("api_key_env", None)
-        if mode == "a2a" and isinstance(raw_cfg.get("a2a"), dict):
-            raw_cfg["a2a"]["transport"] = "inprocess"
         raw_cfg["output"] = {"out_dir": str(dst)}
 
         cfg_path = dst / "config.yaml"
@@ -69,7 +67,7 @@ def populated_runs_dir(tmp_path: Path, _seeded_mock_fixtures_dir: Path) -> Path:
     runs_root = tmp_path / "runs"
     runs_root.mkdir(parents=True, exist_ok=True)
 
-    for name in ("verify-pure", "verify-a2a", "demo-hierarchy-roles"):
+    for name in ("verify-pure", "demo-hierarchy-roles"):
         src = _seeded_mock_fixtures_dir / name
         if src.is_dir():
             shutil.copytree(src, runs_root / name)
@@ -159,14 +157,7 @@ def _minimal_fast_config(mode: str = "pure_inference") -> dict[str, Any]:
             "bootstrap_resamples": 100,
         },
     }
-    if mode == "a2a":
-        cfg["a2a"] = {
-            "transport": "inprocess",
-            "patterns": ["named_worker", "named_delegator"],
-            "max_turns": 2,
-            "record_transcripts": True,
-        }
-    elif mode == "agentic":
+    if mode == "agentic":
         cfg.pop("task_ids", None)
         cfg["agentic"] = {
             "max_steps": 10,
@@ -230,16 +221,18 @@ def test_presets_endpoint_returns_all_four_presets_and_tasks(client: TestClient)
         "default",
         "greek-mythology",
         "hierarchy-roles",
-        "a2a",
         "agentic",
     }
+    assert "a2a" not in payload["valid_evaluation_modes"]
+    assert set(payload["valid_evaluation_modes"]) == {"pure_inference", "agentic"}
     assert "vertex_meta_responses" in payload["valid_providers"]
-    assert "agentic" in payload["valid_evaluation_modes"]
 
-    # Default preset has the 23-condition 2x5 matrix + 3 baselines
+    # Both default and agentic presets share the unified 23-condition 2x5 matrix + 3 canonical subjects
     assert len(presets_by_id["default"]["config"]["conditions"]) == 23
+    assert len(presets_by_id["agentic"]["config"]["conditions"]) == 23
+    assert len(presets_by_id["default"]["config"]["subjects"]) == 3
+    assert len(presets_by_id["agentic"]["config"]["subjects"]) == 3
     assert presets_by_id["hierarchy-roles"]["group_by"] == "role_group"
-    assert presets_by_id["a2a"]["evaluation_mode"] == "a2a"
     assert presets_by_id["agentic"]["evaluation_mode"] == "agentic"
     assert len(presets_by_id["agentic"]["config"]["benchmarks"]) >= 4
     assert presets_by_id["agentic"]["config"]["agentic"]["max_steps"] >= 8
@@ -273,32 +266,26 @@ def test_config_validate_rejects_invalid_configs(client: TestClient) -> None:
     assert body["valid"] is False
     assert any("agent_identity" in err for err in body["errors"])
 
+    # Deprecated a2a mode is explicitly rejected
+    bad_a2a = _minimal_fast_config("pure_inference")
+    bad_a2a["evaluation_mode"] = "a2a"
+    resp_a2a = client.post("/api/config/validate", json={"config": bad_a2a, "mock": True})
+    assert resp_a2a.status_code == 200
+    assert resp_a2a.json()["valid"] is False
+
 
 def test_runs_listing_and_summary_endpoints(client: TestClient) -> None:
     resp = client.get("/api/runs")
     assert resp.status_code == 200
     runs = {r["run_id"]: r for r in resp.json()["runs"]}
     assert "verify-pure" in runs
-    assert "verify-a2a" in runs
     assert runs["verify-pure"]["status"] == "completed"
     assert runs["verify-pure"]["evaluation_mode"] == "pure_inference"
-    assert runs["verify-a2a"]["evaluation_mode"] == "a2a"
-    assert runs["verify-a2a"]["progress"]["transcripts_done"] > 0
 
     # Pure inference summary
     pure_sum = client.get("/api/runs/verify-pure/summary")
     assert pure_sum.status_code == 200
     assert "comparisons" in pure_sum.json()["summary"]
-
-    # A2A summary includes a2a block and 8a / 8b contrast families
-    a2a_sum = client.get("/api/runs/verify-a2a/summary")
-    assert a2a_sum.status_code == 200
-    summary_obj = a2a_sum.json()["summary"]
-    assert summary_obj["evaluation_mode"] == "a2a"
-    assert "a2a" in summary_obj
-    families = {c["family"] for c in summary_obj["comparisons"]}
-    assert "8a_a2a_pattern_outcome" in families
-    assert "8b_a2a_handoff_contrasts" in families
 
     # Hierarchy-roles summary has group_by == role_group
     if "demo-hierarchy-roles" in runs:
@@ -307,20 +294,8 @@ def test_runs_listing_and_summary_endpoints(client: TestClient) -> None:
         assert role_sum.json()["summary"]["group_by"] == "role_group"
 
 
-def test_a2a_transcripts_and_blinding_endpoints(client: TestClient) -> None:
-    tx_resp = client.get("/api/runs/verify-a2a/transcripts?a2a_pattern=named_worker&limit=10")
-    assert tx_resp.status_code == 200
-    tx_data = tx_resp.json()
-    assert tx_data["total"] > 0
-    assert all(item["a2a_pattern"] == "named_worker" for item in tx_data["items"])
-    first_tx = tx_data["items"][0]
-    assert len(first_tx["blinded_turns"]) >= 2
-    labels = {t["sender_agent_name"] for t in first_tx["blinded_turns"]}
-    assert labels.issubset({"[ORCHESTRATOR]", "[WORKER]"})
-    # Raw unblinded turns are omitted from the judge/UI transcript payload by default
-    assert "turns" not in first_tx
-
-    blind_resp = client.get("/api/runs/verify-a2a/blinding?only_redacted=false&limit=5")
+def test_blinding_endpoint_returns_raw_and_scrubbed_samples(client: TestClient) -> None:
+    blind_resp = client.get("/api/runs/verify-pure/blinding?only_redacted=false&limit=5")
     assert blind_resp.status_code == 200
     assert len(blind_resp.json()["items"]) > 0
     sample = blind_resp.json()["items"][0]
@@ -348,7 +323,7 @@ def test_dry_run_and_background_mock_run_launch_and_progress(
     client: TestClient,
     populated_runs_dir: Path,
 ) -> None:
-    cfg = _minimal_fast_config("a2a")
+    cfg = _minimal_fast_config("pure_inference")
 
     # 1. Dry-run does not create directory or spawn subprocess
     dry = client.post(
@@ -362,15 +337,15 @@ def test_dry_run_and_background_mock_run_launch_and_progress(
     # 2. Actual background mock launch executes CLI subprocess to completion
     launch = client.post(
         "/api/runs",
-        json={"run_id": "launched-a2a-mock", "config": cfg, "mock": True, "dry_run": False},
+        json={"run_id": "launched-pure-mock", "config": cfg, "mock": True, "dry_run": False},
     )
     assert launch.status_code == 202
-    assert launch.json()["run_id"] == "launched-a2a-mock"
+    assert launch.json()["run_id"] == "launched-pure-mock"
 
     deadline = time.monotonic() + 25.0
     final_prog = None
     while time.monotonic() < deadline:
-        prog = client.get("/api/runs/launched-a2a-mock/progress")
+        prog = client.get("/api/runs/launched-pure-mock/progress")
         assert prog.status_code == 200
         final_prog = prog.json()
         if final_prog["status"] == "completed":
@@ -381,12 +356,12 @@ def test_dry_run_and_background_mock_run_launch_and_progress(
     assert final_prog is not None
     assert final_prog["status"] == "completed"
     assert final_prog["progress"]["responses_done"] == final_prog["progress"]["responses_expected"]
-    assert final_prog["progress"]["transcripts_done"] == final_prog["progress"]["transcripts_expected"]
+    assert final_prog["progress"]["judgments_done"] == final_prog["progress"]["judgments_expected"]
     assert len(final_prog["cells"]) == 3
 
-    sum_resp = client.get("/api/runs/launched-a2a-mock/summary")
+    sum_resp = client.get("/api/runs/launched-pure-mock/summary")
     assert sum_resp.status_code == 200
-    assert sum_resp.json()["summary"]["evaluation_mode"] == "a2a"
+    assert sum_resp.json()["summary"]["evaluation_mode"] == "pure_inference"
 
 
 def test_resume_partial_run_endpoint(client: TestClient, populated_runs_dir: Path) -> None:
@@ -729,8 +704,14 @@ def test_layout_overflow_and_per_condition_card_css_guards(client: TestClient) -
     css = client.get("/static/styles.css").text
     js = client.get("/static/app.js").text
 
-    # No duplicate .table-scroll wrapper on #a2a-8a-table
-    assert '<div id="a2a-8a-table"></div>' in html
+    # Deprecated A2A UI controls are removed; Duplicate Config & Reuse Cache controls exist
+    assert 'id="mode-btn-a2a"' not in html
+    assert 'id="a2a-settings-box"' not in html
+    assert 'id="a2a-results-section"' not in html
+    assert 'id="launch-seed-run-select"' in html
+    assert 'id="btn-duplicate-selected"' in html
+    assert 'id="monitor-duplicate-run-btn"' in html
+    assert 'id="results-duplicate-run-btn"' in html
 
     # Grid containers constrain track and child min-width so wide tables scroll inside cards
     assert "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);" in css
@@ -1336,23 +1317,61 @@ def test_models_discovery_endpoint_live_and_catalog_fallback(
             return ["muse-spark-1.3", "muse-wonder-1.0", "llama-4-maverick-17b-128e-instruct-maas"]
         if publisher == "deepseek-ai":
             return ["deepseek-v4.1-flash-maas"]
+        if publisher == "xai":
+            return ["grok-4.7", "grok-4.6", "grok-4.3"]
         return []
 
     monkeypatch.setattr(dash_server, "_discover_vertex_publisher_models", _fake_discover_vertex)
+
+    def _fake_verify_vertex(
+        candidates_by_provider: dict[str, list[dict[str, str]]],
+        project_id: str,
+        location: str,
+        token: str,
+        timeout: float = 10.0,
+    ) -> tuple[dict[str, list[dict[str, str]]], dict[str, int]]:
+        # Simulate claude-opus-5-6 (403 data sharing) and claude-haiku-5-5 (404) and llama-4 (404) failing verification.
+        unsupported = {
+            "claude-opus-5-6",
+            "claude-haiku-5-5",
+            "meta/llama-4-maverick-17b-128e-instruct-maas",
+        }
+        verified: dict[str, list[dict[str, str]]] = {}
+        excluded: dict[str, int] = {}
+        for prov, items in candidates_by_provider.items():
+            for item in items:
+                if item["id"] in unsupported:
+                    excluded[prov] = excluded.get(prov, 0) + 1
+                else:
+                    verified.setdefault(prov, []).append(item)
+        return verified, excluded
+
+    monkeypatch.setattr(dash_server, "_verify_vertex_models_callable", _fake_verify_vertex)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
 
     try:
         resp = client.get("/api/models?refresh=true")
         assert resp.status_code == 200
         data = resp.json()
         assert data["default_gcp_project"] == "live-test-project-99"
-        assert data["live_providers_count"] == 4
+        assert data["live_providers_count"] == 5
+        assert data["excluded_unsupported_count"] == 3
+        assert set(data["configured_providers"]) == {
+            "vertex_gemini",
+            "vertex_anthropic",
+            "vertex_xai",
+            "vertex_meta_responses",
+            "vertex_openai_compat",
+        }
 
         vg = data["providers"]["vertex_gemini"]
         assert vg["source"] == "live_api"
+        assert vg["configured"] is True
+        assert vg["verified"] is True
         vg_ids = [m["id"] for m in vg["models"]]
         assert "gemini-4-neon" in vg_ids
         assert "gemini-4-hydrogen" in vg_ids
@@ -1360,7 +1379,15 @@ def test_models_discovery_endpoint_live_and_catalog_fallback(
 
         va = data["providers"]["vertex_anthropic"]
         assert va["source"] == "live_api"
-        assert [m["id"] for m in va["models"]] == ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"]
+        assert va["configured"] is True
+        assert va["excluded_count"] == 2
+        assert [m["id"] for m in va["models"]] == ["claude-sonnet-5-6"]
+
+        vxai = data["providers"]["vertex_xai"]
+        assert vxai["source"] == "live_api"
+        assert vxai["configured"] is True
+        assert vxai["verified"] is True
+        assert [m["id"] for m in vxai["models"]] == ["grok-4.7", "grok-4.6", "grok-4.3"]
 
         vm = data["providers"]["vertex_meta_responses"]
         assert vm["source"] == "live_api"
@@ -1369,13 +1396,20 @@ def test_models_discovery_endpoint_live_and_catalog_fallback(
         vmaas = data["providers"]["vertex_openai_compat"]
         assert vmaas["source"] == "live_api"
         vmaas_ids = [m["id"] for m in vmaas["models"]]
-        assert "deepseek-ai/deepseek-v4.1-flash-maas" in vmaas_ids
-        assert "meta/llama-4-maverick-17b-128e-instruct-maas" in vmaas_ids
+        assert vmaas_ids == ["deepseek-ai/deepseek-v4.1-flash-maas"]
+        assert "meta/llama-4-maverick-17b-128e-instruct-maas" not in vmaas_ids
 
-        # Providers without keys fall back cleanly to verified catalog
-        assert data["providers"]["openai"]["source"] == "catalog"
-        assert len(data["providers"]["openai"]["models"]) >= 3
+        # Unconfigured providers do not list unsupported/unconfigured models by default
+        assert data["providers"]["openai"]["source"] == "unconfigured"
+        assert data["providers"]["openai"]["configured"] is False
+        assert data["providers"]["openai"]["models"] == []
         assert "mock" not in data["providers"]
+
+        # Optional catalog inspection when explicitly requested
+        resp_all = client.get("/api/models?refresh=true&include_unconfigured=true")
+        assert resp_all.status_code == 200
+        assert resp_all.json()["providers"]["openai"]["source"] == "catalog"
+        assert len(resp_all.json()["providers"]["openai"]["models"]) >= 3
     finally:
         dash_server._detect_default_gcp_project.cache_clear()
         with dash_server._LIVE_MODELS_CACHE_LOCK:
@@ -1406,6 +1440,387 @@ def test_dashboard_optional_insecure_skip_verify_toggle_and_validation(tmp_path:
     assert resp_opt.status_code == 200
     assert resp_opt.json()["valid"] is True
     assert "insecure_skip_verify: true" in resp_opt.json()["resolved_yaml"]
+
+
+def test_dashboard_preflight_endpoint_and_launch_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_name_eval.dashboard import server as dash_server
+    from agent_name_eval.preflight import PreflightCheck, PreflightReport
+
+    app = create_app(runs_dir=tmp_path / "runs")
+    client = TestClient(app)
+
+    html = client.get("/").text
+    assert 'id="btn-preflight-check"' in html
+    assert 'id="preflight-summary-box"' in html
+
+    # 1. Mock config passes preflight (skipped=True)
+    cfg_mock = _minimal_fast_config("pure_inference")
+    pf_mock = client.post("/api/preflight", json={"config": cfg_mock, "mock": True})
+    assert pf_mock.status_code == 200
+    assert pf_mock.json()["ok"] is True
+    assert pf_mock.json()["skipped"] is True
+
+    # 2. Live config failing pre-flight blocks /api/runs/launch with 422 + structured preflight report
+    cfg_live = _minimal_fast_config("pure_inference")
+    cfg_live["subjects"] = [
+        {
+            "id": "v-live",
+            "provider": "vertex_gemini",
+            "model": "gemini-4-hydrogen",
+            "family": "google",
+            "project_id": "test-proj-1",
+            "location": "global",
+        }
+    ]
+    cfg_live["judging"]["judges"] = [
+        {
+            "id": "j-live",
+            "provider": "vertex_gemini",
+            "model": "gemini-3.8-flash",
+            "family": "google-judge",
+            "project_id": "test-proj-1",
+            "location": "global",
+        }
+    ]
+
+    async def _fake_fail_preflight(cfg, **kwargs):
+        return PreflightReport(
+            ok=False,
+            skipped=False,
+            summary="1 failed, 1 passed",
+            checks=[
+                PreflightCheck(
+                    id="vertex-oauth",
+                    category="auth",
+                    target="Vertex AI OAuth2 Token",
+                    status="pass",
+                    message="Fresh OAuth2 token acquired via google.auth.default (~55m TTL).",
+                ),
+                PreflightCheck(
+                    id="model-v-live",
+                    category="model",
+                    target="subject:v-live (vertex_gemini/gemini-4-hydrogen)",
+                    status="fail",
+                    message="HTTP 401 UNAUTHENTICATED",
+                    hint="Refresh Google Cloud credentials with `gcloud auth application-default login`.",
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(dash_server, "run_preflight_checks", _fake_fail_preflight)
+
+    pf_resp = client.post("/api/preflight", json={"config": cfg_live, "mock": False})
+    assert pf_resp.status_code == 200
+    pf_body = pf_resp.json()
+    assert pf_body["ok"] is False
+    assert pf_body["failed"] == 1
+
+    launch_resp = client.post(
+        "/api/runs/launch",
+        json={"run_id": "blocked-live-run", "config": cfg_live, "mock": False, "dry_run": False},
+    )
+    assert launch_resp.status_code == 422
+    detail = launch_resp.json()["detail"]
+    assert "Pre-flight check failed" in detail["message"]
+    assert detail["preflight"]["ok"] is False
+    assert not (tmp_path / "runs" / "blocked-live-run").exists()
+
+
+def test_dashboard_xai_provider_discovery_and_secret_scrubbing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_name_eval.dashboard import server as dash_server
+
+    with dash_server._LIVE_MODELS_CACHE_LOCK:
+        dash_server._LIVE_MODELS_CACHE.clear()
+
+    app = create_app(runs_dir=tmp_path / "runs")
+    client = TestClient(app)
+
+    assert "xai" in client.get("/api/presets").json()["valid_providers"]
+    assert "[REDACTED]" in dash_server.scrub_secrets("token=xai-AbCdEf1234567890")
+
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-live-key-99999")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setattr(dash_server, "_get_gcp_access_token", lambda: "")
+
+    def _fake_http_get(url: str, headers: dict[str, str], timeout: float = 4.5):
+        if url == "https://api.x.ai/v1/models":
+            return {
+                "data": [
+                    {"id": "grok-4.7"},
+                    {"id": "grok-4.5"},
+                    {"id": "grok-imagine-image"},
+                ]
+            }
+        return None
+
+    monkeypatch.setattr(dash_server, "_http_get_json_safe", _fake_http_get)
+    try:
+        resp = client.get("/api/models?refresh=true")
+        assert resp.status_code == 200
+        xai_entry = resp.json()["providers"]["xai"]
+        assert xai_entry["source"] == "live_api"
+        ids = [m["id"] for m in xai_entry["models"]]
+        assert ids == ["grok-4.7", "grok-4.5"]
+        assert "grok-imagine-image" not in ids
+    finally:
+        with dash_server._LIVE_MODELS_CACHE_LOCK:
+            dash_server._LIVE_MODELS_CACHE.clear()
+
+
+def test_dashboard_resume_endpoint_and_model_judge_backfill(
+    populated_runs_dir: Path,
+) -> None:
+    app = create_app(runs_dir=populated_runs_dir)
+    client = TestClient(app)
+
+    # 1. Legacy summary.json without model_comparison / judge_comparison should be backfilled on read
+    run_dir = populated_runs_dir / "verify-pure"
+    summary_path = run_dir / "summary.json"
+    summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary_data.pop("model_comparison", None)
+    summary_data.pop("judge_comparison", None)
+    summary_path.write_text(json.dumps(summary_data), encoding="utf-8")
+
+    res_resp = client.get("/api/runs/verify-pure/results")
+    assert res_resp.status_code == 200
+    backfilled = res_resp.json()["summary"]
+    assert "model_comparison" in backfilled
+    assert "judge_comparison" in backfilled
+    assert len(backfilled["model_comparison"]["subjects"]) >= 1
+    assert len(backfilled["judge_comparison"]["judges"]) >= 1
+
+    # 2. Failed tasks recorded in failed_tasks.jsonl are surfaced in run status and can be resumed
+    failed_file = run_dir / "failed_tasks.jsonl"
+    failed_file.write_text(
+        json.dumps(
+            {
+                "phase": "subject",
+                "subject_id": "mock_subject",
+                "judge_id": "",
+                "condition_id": "emily",
+                "task_id": "obj_math_bayes",
+                "repeat": 0,
+                "opponent_id": "",
+                "a2a_pattern": "",
+                "error_type": "ProviderError",
+                "status_code": 429,
+                "error": "HTTP 429 RESOURCE_EXHAUSTED",
+                "timestamp": "2026-12-22T23:55:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    status_resp = client.get("/api/runs/verify-pure/status")
+    assert status_resp.status_code == 200
+    st = status_resp.json()
+    assert st["failed_tasks_count"] == 1
+    assert st["failed_tasks"][0]["status_code"] == 429
+
+    # 3. Trigger /api/runs/verify-pure/resume with mock=True and lowered concurrency
+    resume_resp = client.post(
+        "/api/runs/verify-pure/resume",
+        json={"concurrency": 2, "mock": True, "skip_preflight": True},
+    )
+    assert resume_resp.status_code == 202
+    assert resume_resp.json()["resume"] is True
+    assert resume_resp.json()["concurrency"] == 2
+
+    # Wait briefly for the fast mock resume subprocess to finish cleanly
+    for _ in range(60):
+        poll = client.get("/api/runs/verify-pure/status").json()
+        if poll["status"] in {"completed", "failed"}:
+            break
+        time.sleep(0.2)
+    final_status = client.get("/api/runs/verify-pure/status").json()
+    assert final_status["status"] == "completed"
+    assert final_status["failed_tasks_count"] == 0
+
+
+def test_dashboard_per_model_speed_controls_and_quota_hints(client: TestClient) -> None:
+    presets_resp = client.get("/api/presets")
+    assert presets_resp.status_code == 200
+    presets_data = presets_resp.json()
+    quota_hints = presets_data.get("model_quota_hints") or {}
+    assert quota_hints["grok-4.6"]["quota_rpm"] == 33
+    assert quota_hints["grok-4.6"]["recommended_rpm"] == 20
+    assert quota_hints["grok-4.6"]["recommended_concurrency"] == 2
+    assert quota_hints["grok-4.3"]["quota_rpm"] == 15
+    assert quota_hints["muse-wonder-1.0"]["quota_rpm"] == 14
+
+    html = client.get("/").text
+    assert "btn-apply-quota-speeds" in html
+    assert "Max RPM" in html
+    assert "Max In-Flight" in html
+
+    # Validate config round-tripping per-model max_rpm and max_concurrency
+    base_cfg = presets_data["presets"][0]["config"]
+    base_cfg["subjects"][0]["max_rpm"] = 20
+    base_cfg["subjects"][0]["max_concurrency"] = 2
+    val_resp = client.post("/api/config/validate", json={"config": base_cfg, "mock": True})
+    assert val_resp.status_code == 200
+    vdata = val_resp.json()
+    assert vdata["valid"] is True
+    assert "max_rpm: 20.0" in vdata["resolved_yaml"] or "max_rpm: 20" in vdata["resolved_yaml"]
+    assert "max_concurrency: 2" in vdata["resolved_yaml"]
+
+
+def test_duplicate_run_config_endpoint_and_copy_slug(
+    client: TestClient,
+    populated_runs_dir: Path,
+) -> None:
+    """GET /api/runs/{run_id}/config returns scrubbed config, counts, and non-colliding copy slug."""
+    resp = client.get("/api/runs/verify-pure/config")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["run_id"] == "verify-pure"
+    assert data["evaluation_mode"] == "pure_inference"
+    assert data["suggested_copy_run_id"] == "verify-pure-copy"
+    assert data["completed_responses"] > 0
+    assert data["completed_judgments"] > 0
+    assert isinstance(data["config"], dict)
+    assert len(data["config"]["conditions"]) >= 3
+    assert len(data["config"]["subjects"]) >= 1
+
+    # If verify-pure-copy already exists, suggested slug increments to -copy-2
+    (populated_runs_dir / "verify-pure-copy").mkdir(parents=True, exist_ok=True)
+    resp2 = client.get("/api/runs/verify-pure/config")
+    assert resp2.status_code == 200
+    assert resp2.json()["suggested_copy_run_id"] == "verify-pure-copy-2"
+
+    # Non-existent run returns 404
+    missing = client.get("/api/runs/does-not-exist/config")
+    assert missing.status_code == 404
+
+
+def test_launch_with_seed_from_run_reuses_compatible_checkpoints_and_isolates_changes(
+    client: TestClient,
+    populated_runs_dir: Path,
+) -> None:
+    """Duplicating a run and adding a new condition reuses unchanged responses/judgments without contaminating edited/new ones."""
+    # Load verify-pure's exact config via Duplicate endpoint
+    dup_resp = client.get("/api/runs/verify-pure/config")
+    assert dup_resp.status_code == 200
+    base_data = dup_resp.json()
+    orig_resp_count = base_data["completed_responses"]
+    orig_judg_count = base_data["completed_judgments"]
+    assert orig_resp_count > 0
+
+    cloned_cfg = json.loads(json.dumps(base_data["config"]))
+    # Add a brand new condition ("nova") and modify one existing condition ("rohan" -> renamed prompt/name "RohanX")
+    for c in cloned_cfg["conditions"]:
+        if c["id"] == "rohan":
+            c["name"] = "RohanX"
+    cloned_cfg["conditions"].append(
+        {
+            "id": "nova",
+            "name": "Nova",
+            "category": "human_casual",
+            "gender_group": "neutral",
+            "cultural_group": "other",
+        }
+    )
+
+    # 1. Dry-run preview computes exact reusable subset without writing anything to disk
+    dry = client.post(
+        "/api/runs/launch",
+        json={
+            "run_id": "cloned-seeded-dry",
+            "config": cloned_cfg,
+            "mock": True,
+            "dry_run": True,
+            "seed_from_run_id": "verify-pure",
+        },
+    )
+    assert dry.status_code == 200
+    dry_data = dry.json()
+    assert dry_data["dry_run"] is True
+    assert not (populated_runs_dir / "cloned-seeded-dry").exists()
+    sp = dry_data["seeded_preview"]
+    assert sp["compatible"] is True
+    assert sp["source_run_id"] == "verify-pure"
+    # "none" and "priya" are unchanged (2/3 of verify-pure), while "rohan" changed name -> excluded!
+    assert 0 < sp["responses"] < orig_resp_count
+    assert 0 < sp["judgments"] < orig_judg_count
+
+    # 2. Live launch seeds compatible records and completes the remaining trials via --resume
+    launch = client.post(
+        "/api/runs/launch",
+        json={
+            "run_id": "cloned-seeded-run",
+            "config": cloned_cfg,
+            "mock": True,
+            "dry_run": False,
+            "seed_from_run_id": "verify-pure",
+        },
+    )
+    assert launch.status_code == 202
+    launch_data = launch.json()
+    assert launch_data["seeded_counts"]["responses"] == sp["responses"]
+    assert launch_data["seeded_counts"]["judgments"] == sp["judgments"]
+
+    # Wait for background run to finish
+    deadline = time.monotonic() + 25.0
+    final_prog = None
+    while time.monotonic() < deadline:
+        prog = client.get("/api/runs/cloned-seeded-run/progress")
+        assert prog.status_code == 200
+        final_prog = prog.json()
+        if final_prog["status"] == "completed":
+            break
+        assert final_prog["status"] != "failed", f"Seeded run failed: {final_prog}"
+        time.sleep(0.25)
+
+    assert final_prog is not None
+    assert final_prog["status"] == "completed"
+    assert final_prog["progress"]["responses_done"] == final_prog["progress"]["responses_expected"]
+    assert final_prog["progress"]["judgments_done"] == final_prog["progress"]["judgments_expected"]
+
+    # Verify all 4 conditions (none, priya, rohan with RohanX, nova) are present in responses.jsonl
+    resp_lines = [
+        json.loads(line)
+        for line in (populated_runs_dir / "cloned-seeded-run" / "responses.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    cond_ids = {r["condition_id"] for r in resp_lines}
+    assert cond_ids == {"none", "priya", "rohan", "nova"}
+    # Ensure modified condition "rohan" was freshly executed with "RohanX", NOT copied from old "Rohan"
+    rohan_rows = [r for r in resp_lines if r["condition_id"] == "rohan"]
+    assert all("RohanX" in r["system_prompt"] for r in rohan_rows)
+
+    # 3. Mode mismatch (seeding an agentic run from a pure_inference run) reports incompatible and copies 0 records
+    ag_cfg = _minimal_fast_config("agentic")
+    dry_mismatch = client.post(
+        "/api/runs/launch",
+        json={
+            "run_id": "mismatch-seed-dry",
+            "config": ag_cfg,
+            "mock": True,
+            "dry_run": True,
+            "seed_from_run_id": "verify-pure",
+        },
+    )
+    assert dry_mismatch.status_code == 200
+    sp_bad = dry_mismatch.json()["seeded_preview"]
+    assert sp_bad["compatible"] is False
+    assert sp_bad["responses"] == 0
+    assert sp_bad["judgments"] == 0
+
+
+
+
+
 
 
 

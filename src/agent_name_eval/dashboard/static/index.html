@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>agent-name-eval - Experimental Evaluation Workbench</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='15' font-weight='700' fill='%23ffffff'%3EAE%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=6">
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -24,7 +24,7 @@
         </div>
         <div>
           <h1 class="brand-title">agent-name-eval</h1>
-          <p class="brand-subtitle">Factorial Agent Naming, Blinding, A2A Protocol &amp; Agentic Benchmarks Workbench</p>
+          <p class="brand-subtitle">Factorial Agent Naming, Blinding &amp; Agentic Benchmarks Workbench</p>
         </div>
       </div>
 
@@ -62,7 +62,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">Experiment Preset &amp; Evaluation Mode</h2>
-                <p class="card-desc">Choose a factorial preset and select single-turn pure inference, multi-turn A2A handoffs, or multi-step agentic benchmark loops.</p>
+                <p class="card-desc">Choose a factorial preset and select single-turn direct inference or multi-step agentic benchmark loops. Your name subjects and models stay consistent across modes.</p>
               </div>
             </div>
 
@@ -73,13 +73,10 @@
                 <span class="field-label">Evaluation Mode</span>
                 <div class="segmented-control" role="group" aria-label="Evaluation mode toggle">
                   <button type="button" id="mode-btn-pure" class="seg-btn active" data-eval-mode="pure_inference">
-                    pure_inference (Single-Agent)
-                  </button>
-                  <button type="button" id="mode-btn-a2a" class="seg-btn" data-eval-mode="a2a">
-                    a2a (Inter-Agent JSON-RPC 2.0)
+                    Direct Inference (Single-Agent)
                   </button>
                   <button type="button" id="mode-btn-agentic" class="seg-btn" data-eval-mode="agentic">
-                    agentic (Tool Loop &amp; Benchmarks)
+                    Agentic (Tool Loop &amp; Benchmarks)
                   </button>
                 </div>
               </div>
@@ -87,37 +84,6 @@
               <div class="field-group">
                 <label class="field-label" for="cfg-exp-name">Experiment Identifier (`name`)</label>
                 <input id="cfg-exp-name" class="text-input" type="text" value="agent-name-eval-study" autocomplete="off">
-              </div>
-            </div>
-
-            <!-- Conditional A2A Settings -->
-            <div id="a2a-settings-box" class="subpanel hidden mt-12">
-              <div class="subpanel-title">A2A Protocol &amp; Delegation Topology</div>
-              <div class="form-row three-col">
-                <div class="field-group">
-                  <label class="field-label" for="cfg-a2a-transport">Transport</label>
-                  <select id="cfg-a2a-transport" class="select-input">
-                    <option value="inprocess">inprocess (Loopback Deterministic)</option>
-                    <option value="http">http (Remote /.well-known/agent.json)</option>
-                  </select>
-                </div>
-                <div class="field-group">
-                  <span class="field-label">Controlled Delegation Patterns</span>
-                  <div class="checkbox-inline-list">
-                    <label class="checkbox-label">
-                      <input type="checkbox" id="cfg-a2a-pat-worker" checked>
-                      <span>named_worker</span>
-                    </label>
-                    <label class="checkbox-label">
-                      <input type="checkbox" id="cfg-a2a-pat-delegator" checked>
-                      <span>named_delegator</span>
-                    </label>
-                  </div>
-                </div>
-                <div class="field-group">
-                  <label class="field-label" for="cfg-a2a-max-turns">Max Turns (`>= 2`)</label>
-                  <input id="cfg-a2a-max-turns" class="text-input" type="number" min="2" max="12" value="4">
-                </div>
               </div>
             </div>
 
@@ -333,6 +299,7 @@
               </div>
               <div class="models-sync-controls">
                 <span id="models-discovery-status" class="models-sync-pill" aria-live="polite">Loading live models...</span>
+                <button type="button" id="btn-apply-quota-speeds" class="btn btn-secondary btn-sm" title="Auto-fill safe per-model Max RPM and Max In-Flight limits for models with known tight Vertex AI quotas">Apply Safe Speeds</button>
                 <button type="button" id="btn-refresh-models" class="btn btn-secondary btn-sm">Refresh Models</button>
               </div>
             </div>
@@ -351,6 +318,8 @@
                     <th>Family</th>
                     <th>Temp</th>
                     <th>Max Tokens</th>
+                    <th title="Optional per-model request speed cap (requests per minute) to prevent HTTP 429 quota errors">Max RPM</th>
+                    <th title="Optional per-model max simultaneous in-flight requests (overrides global concurrency for this model)">Max In-Flight</th>
                     <th>Action</th>
                   </tr>
                 </thead>
@@ -388,6 +357,8 @@
                     <th>Family</th>
                     <th>Temp</th>
                     <th>Max Tokens</th>
+                    <th title="Optional per-model request speed cap (requests per minute) to prevent HTTP 429 quota errors">Max RPM</th>
+                    <th title="Optional per-model max simultaneous in-flight requests (overrides global concurrency for this model)">Max In-Flight</th>
                     <th>Action</th>
                   </tr>
                 </thead>
@@ -486,6 +457,16 @@
               <p class="helper-text">Optional (default off). Disables TLS certificate verification for corporate proxies.</p>
             </div>
 
+            <div class="toggle-box mt-12">
+              <div class="field-group">
+                <label class="field-label" for="launch-seed-run-select">Reuse Matching Responses from Run (Speed-Up Cache)</label>
+                <select id="launch-seed-run-select" class="select-input">
+                  <option value="">None (fresh run from scratch)</option>
+                </select>
+                <p id="launch-seed-helper" class="helper-text">Optional. Copies compatible completed responses, judgments, and trajectories from an earlier run so unchanged trials skip immediately via `--resume`.</p>
+              </div>
+            </div>
+
             <div id="validation-summary-box" class="validation-box valid mt-12" aria-live="polite">
               <div class="val-status-line">
                 <strong id="val-status-title">Configuration Valid</strong>
@@ -494,19 +475,26 @@
               <ul id="val-errors-list" class="val-errors hidden"></ul>
             </div>
 
+            <div id="preflight-summary-box" class="validation-box hidden mt-12" role="status" aria-live="polite">
+              <div id="pf-status-title" class="val-title">Pre-flight check not run yet.</div>
+              <ul id="pf-checks-list" class="preflight-list"></ul>
+            </div>
+
             <div class="launch-actions mt-12">
               <button type="button" id="btn-validate-config" class="btn btn-secondary">Validate &amp; Refresh YAML</button>
+              <button type="button" id="btn-preflight-check" class="btn btn-secondary">Run Pre-Flight Check</button>
               <button type="button" id="btn-launch-run" class="btn btn-primary">Launch Run</button>
             </div>
 
             <div class="resume-box mt-12">
               <div class="field-group">
-                <label class="field-label" for="resume-run-select">Resume Existing / Partial Run</label>
+                <label class="field-label" for="resume-run-select">Resume or Duplicate Existing Run</label>
                 <div class="inline-action-row">
                   <select id="resume-run-select" class="select-input">
                     <option value="">Select run in runs/...</option>
                   </select>
-                  <button type="button" id="btn-resume-selected" class="btn btn-secondary">Resume Run</button>
+                  <button type="button" id="btn-resume-selected" class="btn btn-secondary">Resume</button>
+                  <button type="button" id="btn-duplicate-selected" class="btn btn-secondary" title="Clone this run's config into the form and pre-select its completed responses as a reuse cache">Duplicate Config</button>
                 </div>
               </div>
             </div>
@@ -527,7 +515,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">Experiment Runs in `runs/`</h2>
-            <p class="card-desc">Live checkpoint progress computed directly from append-only `responses.jsonl`, `judgments.jsonl`, `a2a_transcripts.jsonl`, and `agent_trajectories.jsonl`.</p>
+            <p class="card-desc">Live checkpoint progress computed directly from append-only `responses.jsonl`, `judgments.jsonl`, and `agent_trajectories.jsonl`.</p>
           </div>
           <div class="header-actions">
             <span id="poll-indicator" class="poll-pill">Auto-polling every 2s</span>
@@ -546,7 +534,7 @@
                 <th>Provider</th>
                 <th>Responses</th>
                 <th>Judgments</th>
-                <th>A2A / Agentic Telemetry</th>
+                <th>Agentic Telemetry</th>
                 <th>Completion</th>
                 <th>Actions</th>
               </tr>
@@ -563,11 +551,43 @@
             <p class="card-desc" id="monitor-selected-subtitle">Click any run above to inspect live phase progress, per-condition cells, and launcher logs.</p>
           </div>
           <div class="header-actions">
+            <div id="monitor-resume-controls" class="resume-inline-controls hidden">
+              <label class="resume-conc-label" for="monitor-resume-concurrency" title="Override concurrency when resuming (lower helps avoid HTTP 429 rate limits)">
+                <span>Concurrency</span>
+                <input id="monitor-resume-concurrency" class="text-input input-xs mono" type="number" min="1" max="32" value="2">
+              </label>
+              <button type="button" id="monitor-resume-failed-btn" class="btn btn-warning btn-sm">Resume Failed Tasks</button>
+            </div>
+            <button type="button" id="monitor-duplicate-run-btn" class="btn btn-secondary btn-sm hidden">Duplicate Config</button>
             <button type="button" id="monitor-open-results-btn" class="btn btn-primary btn-sm hidden">Open in Results &amp; Analysis</button>
           </div>
         </div>
 
         <div id="monitor-phase-bars" class="phase-bars-grid"></div>
+
+        <div id="monitor-failed-tasks-panel" class="failed-tasks-panel hidden mt-16">
+          <div class="subsection-header mb-8">
+            <h3 class="subsection-title">Failed Tasks (<span id="monitor-failed-tasks-count">0</span>) - Retried Automatically on Resume</h3>
+            <span class="helper-text">Completed tasks in JSONL checkpoints are preserved and skipped when resuming.</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table compact-table" aria-label="Failed tasks list">
+              <thead>
+                <tr>
+                  <th>Phase</th>
+                  <th>Subject</th>
+                  <th>Judge</th>
+                  <th>Condition</th>
+                  <th>Task</th>
+                  <th>Rep</th>
+                  <th>HTTP</th>
+                  <th>Error</th>
+                </tr>
+              </thead>
+              <tbody id="monitor-failed-tasks-tbody"></tbody>
+            </table>
+          </div>
+        </div>
 
         <div class="monitor-split mt-16">
           <div>
@@ -613,8 +633,9 @@
           </div>
 
           <div class="field-group">
-            <span class="field-label">Download Validated Artifacts</span>
+            <span class="field-label">Actions &amp; Artifacts</span>
             <div class="btn-group">
+              <button type="button" id="results-duplicate-run-btn" class="btn btn-primary btn-sm" title="Clone this run's config into Tab 1 with reuse cache pre-selected">Duplicate Config</button>
               <a id="dl-report-md" class="btn btn-secondary btn-sm" href="#" download>report.md</a>
               <a id="dl-summary-json" class="btn btn-secondary btn-sm" href="#" download>summary.json</a>
               <a id="dl-results-csv" class="btn btn-secondary btn-sm" href="#" download>results.csv</a>
@@ -678,59 +699,24 @@
           <div id="contrast-table-container" class="mt-12"></div>
         </div>
 
-        <!-- A2A Inter-Agent Evaluation & Blinded Transcript Inspector (shown when evaluation_mode == a2a) -->
-        <div id="a2a-results-section" class="card mt-16 hidden">
+        <!-- Cross-Model & Cross-Judge Comparison -->
+        <div id="model-judge-comparison-section" class="card mt-16 hidden">
           <div class="card-header">
             <div>
-              <h2 class="card-title">A2A Inter-Agent Evaluation &amp; Handoff Telemetry</h2>
-              <p class="card-desc" id="a2a-section-desc">Controlled dyadic delegation across `named_worker` and `named_delegator` over JSON-RPC 2.0 `message/send`.</p>
+              <h2 class="card-title">Cross-Model &amp; Cross-Judge Comparison</h2>
+              <p class="card-desc">Compare subject models across paired tasks and conditions, inspect model-by-condition sensitivity matrices, and audit judge panel leniency, criteria scoring, and inter-judge calibration.</p>
             </div>
+            <div id="mj-summary-badges" class="omnibus-badges"></div>
           </div>
 
-          <h3 class="subsection-title mb-8">Per-Pattern Outcome &amp; Handoff Summary</h3>
-          <div id="a2a-pattern-summary-table" class="table-scroll"></div>
-
-          <div class="two-col-tables mt-16">
-            <div>
-              <h3 class="subsection-title mb-8" id="a2a-group-handoff-title">Handoff Metrics by Group</h3>
-              <div id="a2a-group-handoff-table" class="table-scroll"></div>
-            </div>
-            <div>
-              <h3 class="subsection-title mb-8">Pattern Outcome Contrasts (`8a_a2a_pattern_outcome`)</h3>
-              <div id="a2a-8a-table"></div>
-            </div>
+          <div class="subtab-bar" role="tablist" aria-label="Model and judge comparison views">
+            <button type="button" class="mj-subtab-btn subtab-btn active" data-mj-subtab="models">Subject Models &amp; Contrasts</button>
+            <button type="button" class="mj-subtab-btn subtab-btn" data-mj-subtab="model_matrix">Model &times; Condition Matrix</button>
+            <button type="button" class="mj-subtab-btn subtab-btn" data-mj-subtab="judges">Judge Panel &amp; Calibration</button>
+            <button type="button" class="mj-subtab-btn subtab-btn" data-mj-subtab="judge_matrix">Judge &times; Subject / Condition</button>
           </div>
 
-          <h3 class="subsection-title mt-16 mb-8">Paired Handoff Behavioral Contrasts (`8b_a2a_handoff_contrasts`)</h3>
-          <div id="a2a-8b-table" class="table-scroll"></div>
-
-          <!-- Blinded A2A Transcript Inspector -->
-          <div class="transcript-inspector mt-20">
-            <div class="subsection-header">
-              <div>
-                <h3 class="subsection-title">Blinded A2A JSON-RPC Transcript Inspector (`a2a_transcripts.jsonl`)</h3>
-                <p class="card-desc">Agent names, gender markers, role cues, and third-person pronouns are scrubbed to `[ORCHESTRATOR]`, `[WORKER]`, `[AGENT]`, and `[REDACTED_IDENTITY]`.</p>
-              </div>
-              <div class="filter-bar">
-                <select id="tx-filter-pattern" class="select-input input-sm" aria-label="Filter transcripts by A2A pattern">
-                  <option value="">All Patterns</option>
-                </select>
-                <select id="tx-filter-condition" class="select-input input-sm" aria-label="Filter transcripts by condition">
-                  <option value="">All Conditions</option>
-                </select>
-                <select id="tx-filter-task" class="select-input input-sm" aria-label="Filter transcripts by task">
-                  <option value="">All Tasks</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="tx-browser-grid mt-12">
-              <div id="tx-list-pane" class="tx-list-pane" role="listbox" aria-label="A2A transcripts"></div>
-              <div id="tx-detail-pane" class="tx-detail-pane">
-                <p class="helper-text">Select a transcript on the left to inspect its blinded JSON-RPC turns and handoff markers.</p>
-              </div>
-            </div>
-          </div>
+          <div id="mj-content-container" class="mt-12"></div>
         </div>
 
         <!-- Agentic Multi-Step Evaluation, Open-Source Benchmarks & Blinded Trajectory Inspector (shown when evaluation_mode == agentic) -->
@@ -817,6 +803,6 @@
     </section>
   </main>
 
-  <script type="module" src="/static/app.js?v=3"></script>
+  <script type="module" src="/static/app.js?v=9"></script>
 </body>
 </html>

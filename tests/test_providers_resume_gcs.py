@@ -781,3 +781,591 @@ async def test_http_provider_retries_without_temperature_on_400_deprecated(
         await provider.aclose()
 
 
+@pytest.mark.asyncio
+async def test_vertex_http_provider_refreshes_token_and_retries_on_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_name_eval.providers import VertexTokenCache
+
+    monkeypatch.delenv("VERTEX_ACCESS_TOKEN", raising=False)
+
+    class FakeTokenCache(VertexTokenCache):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[bool] = []
+            self.invalidated: list[str | None] = []
+
+        def invalidate(self, bad_token: str | None = None) -> None:
+            self.invalidated.append(bad_token)
+
+        def get_token(self, force_refresh: bool = False, verify_ssl: bool = True) -> str:
+            self.calls.append(force_refresh)
+            return "ya29.fresh-token" if force_refresh else "ya29.expired-token"
+
+    cache = FakeTokenCache()
+    seen_auth_headers: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("Authorization", "")
+        seen_auth_headers.append(auth)
+        if auth == "Bearer ya29.expired-token":
+            return httpx.Response(
+                401,
+                json={"error": {"code": 401, "message": "Invalid authentication credentials", "status": "UNAUTHENTICATED"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "recovered after refresh"}]}}],
+                "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 3, "totalTokenCount": 7},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    spec = ModelSpec(
+        id="vg-401",
+        provider="vertex_gemini",
+        model="gemini-4-hydrogen",
+        family="google",
+        project_id="my-proj",
+        location="global",
+    )
+    provider = HttpProvider(spec, client=client, vertex_token_cache=cache)
+    try:
+        res = await provider.generate("sys", "hello")
+        assert res.text == "recovered after refresh"
+        assert seen_auth_headers == ["Bearer ya29.expired-token", "Bearer ya29.fresh-token"]
+        assert cache.invalidated == ["ya29.expired-token"]
+        assert cache.calls == [False, True]
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_preflight_checks_mock_skip_missing_creds_and_cli_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_name_eval.cli import build_parser
+    from agent_name_eval.config import load_config_dict
+    from agent_name_eval.preflight import run_preflight_checks
+
+    # 1. CLI flags
+    parser = build_parser()
+    pf_args = parser.parse_args(["preflight", "--config", "config/experiment.example.yaml", "--json"])
+    assert pf_args.command == "preflight"
+    assert pf_args.as_json is True
+    run_args = parser.parse_args(["run", "--config", "config/experiment.example.yaml", "--skip-preflight"])
+    assert run_args.skip_preflight is True
+
+    # 2. All-mock config skips live probes
+    mock_cfg = load_config_dict(
+        {
+            "experiment": {"name": "mock-pf"},
+            "conditions": [{"id": "none", "name": None, "category": "baseline_none", "gender_group": "neutral", "cultural_group": "baseline"}],
+            "subjects": [{"id": "m1", "provider": "mock", "model": "mock-1", "family": "mock"}],
+            "judging": {"judges": [{"id": "j1", "provider": "mock", "model": "mock-j", "family": "mock-j"}]},
+            "tasks": {"path": "data/tasks.jsonl"},
+        }
+    )
+    rep_mock = await run_preflight_checks(mock_cfg)
+    assert rep_mock.ok is True
+    assert rep_mock.skipped is True
+
+    # 3. Missing API key + placeholder GCP project fails fast without network
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("VERTEX_ACCESS_TOKEN", raising=False)
+    live_cfg = load_config_dict(
+        {
+            "experiment": {"name": "live-pf"},
+            "conditions": [{"id": "none", "name": None, "category": "baseline_none", "gender_group": "neutral", "cultural_group": "baseline"}],
+            "subjects": [
+                {"id": "o1", "provider": "openai", "model": "gpt-6-astra", "family": "openai"},
+                {"id": "v1", "provider": "vertex_gemini", "model": "gemini-4-hydrogen", "family": "google", "project_id": "YOUR_GCP_PROJECT_ID", "location": "global"},
+            ],
+            "judging": {"judges": [{"id": "j1", "provider": "mock", "model": "mock-j", "family": "mock-j"}]},
+            "tasks": {"path": "data/tasks.jsonl"},
+        }
+    )
+
+    class _FakeCache:
+        def get_token_info(self, *, force_refresh: bool = False, verify_ssl: bool = True):
+            return ("ya29.tok", "google.auth.default", 3300.0)
+
+    rep_fail = await run_preflight_checks(live_cfg, probe_models=False, token_cache=_FakeCache())  # type: ignore[arg-type]
+    assert rep_fail.ok is False
+    failed_ids = {c.id for c in rep_fail.checks if c.status == "fail"}
+    assert "vertex-project-id" in failed_ids
+    assert "auth-openai-OPENAI_API_KEY" in failed_ids
+
+
+@pytest.mark.asyncio
+async def test_xai_provider_requests_tool_calling_and_preflight_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_name_eval.config import load_config_dict
+    from agent_name_eval.preflight import run_preflight_checks
+    from agent_name_eval.providers import (
+        GenerationResult,
+        ToolSpec,
+        build_request,
+        build_tool_request,
+        parse_response,
+        parse_tool_response,
+    )
+
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-key-1234567890")
+    spec = ModelSpec(
+        id="xai-grok",
+        provider="xai",
+        model="grok-4.7",
+        family="xai",
+    )
+    url, headers, body = build_request(spec, "You are helpful.", "Hello")
+    assert url == "https://api.x.ai/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer xai-test-key-1234567890"
+    assert body["model"] == "grok-4.7"
+    assert "temperature" not in body
+    assert "max_tokens" not in body
+
+    parsed = parse_response(
+        "xai",
+        {
+            "model": "grok-4.7",
+            "choices": [{"message": {"content": "Hi from Grok"}}],
+            "usage": {"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10},
+        },
+        "grok-4.7",
+    )
+    assert parsed.text == "Hi from Grok"
+    assert parsed.usage["total_tokens"] == 10
+
+    # Tool-calling request and response support for agentic mode
+    t_url, t_headers, t_body = build_tool_request(
+        spec,
+        [{"role": "user", "content": "Run calc"}],
+        [ToolSpec(name="calculator", description="calc", parameters={"type": "object", "properties": {}})],
+        system_prompt="System",
+    )
+    assert t_url == "https://api.x.ai/v1/chat/completions"
+    assert t_headers["Authorization"] == "Bearer xai-test-key-1234567890"
+    assert t_body["tools"][0]["function"]["name"] == "calculator"
+    t_resp = parse_tool_response(
+        "xai",
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "calculator", "arguments": '{"expr": "2+2"}'},
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        },
+    )
+    assert t_resp.stop_reason == "tool_use"
+    assert len(t_resp.tool_calls) == 1
+    assert t_resp.tool_calls[0].name == "calculator"
+
+    # Pre-flight check with probe_models=True exercises _probe_one + RetryConfig
+    async def _fake_generate(self, system: str, user: str, **kwargs):
+        return GenerationResult(text="OK", usage={"total_tokens": 2}, raw_model=self.spec.model)
+
+    monkeypatch.setattr(HttpProvider, "generate", _fake_generate)
+    xai_cfg = load_config_dict(
+        {
+            "experiment": {"name": "xai-pf"},
+            "conditions": [{"id": "none", "name": None, "category": "baseline_none", "gender_group": "neutral", "cultural_group": "baseline"}],
+            "subjects": [{"id": "x1", "provider": "xai", "model": "grok-4.7", "family": "xai"}],
+            "judging": {"judges": [{"id": "j1", "provider": "mock", "model": "mock-j", "family": "mock-j"}]},
+            "tasks": {"path": "data/tasks.jsonl"},
+        }
+    )
+    rep = await run_preflight_checks(xai_cfg, probe_models=True)
+    assert rep.ok is True
+    assert any(c.id == "auth-xai-XAI_API_KEY" and c.status == "pass" for c in rep.checks)
+    assert any(c.id == "model-x1" and c.status == "pass" for c in rep.checks)
+
+
+def test_vertex_xai_request_tool_and_response_integration() -> None:
+    from agent_name_eval.config import load_config_dict
+    from agent_name_eval.providers import ToolSpec, build_request, build_tool_request, parse_response, parse_tool_response
+
+    cfg = load_config_dict(
+        {
+            "experiment": {"name": "vertex-xai-check"},
+            "conditions": [
+                {"id": "none", "name": None, "category": "baseline_none", "gender_group": "neutral", "cultural_group": "baseline"}
+            ],
+            "subjects": [
+                {
+                    "id": "vertex-grok-4-7",
+                    "provider": "vertex_xai",
+                    "model": "grok-4.7",
+                    "family": "xai",
+                    "project_id": "demo-proj",
+                    "location": "us-central1",
+                }
+            ],
+            "judging": {"judges": [{"id": "j1", "provider": "mock", "model": "mock-j", "family": "mock-j"}]},
+            "tasks": {"path": "data/tasks.jsonl"},
+        }
+    )
+    spec = cfg.subjects[0]
+    url, headers, body = build_request(spec, "System", "Hello", vertex_token="ya29.fake")
+    assert url == "https://aiplatform.googleapis.com/v1beta1/projects/demo-proj/locations/global/endpoints/openapi/chat/completions"
+    assert headers["Authorization"] == "Bearer ya29.fake"
+    assert body["model"] == "xai/grok-4.7"
+
+    parsed = parse_response(
+        "vertex_xai",
+        {
+            "model": "xai/grok-4.7",
+            "choices": [{"message": {"content": "Hi from Vertex Grok"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+        },
+        fallback_model=spec.model,
+    )
+    assert parsed.text == "Hi from Vertex Grok"
+    assert parsed.usage["total_tokens"] == 7
+
+    t_url, t_headers, t_body = build_tool_request(
+        spec,
+        [{"role": "user", "content": "Run tool"}],
+        [ToolSpec(name="calculator", description="calc", parameters={"type": "object", "properties": {}})],
+        system_prompt="System",
+        vertex_token="ya29.fake",
+    )
+    assert t_url == url
+    assert t_headers["Authorization"] == "Bearer ya29.fake"
+    assert t_body["model"] == "xai/grok-4.7"
+    assert t_body["tools"][0]["function"]["name"] == "calculator"
+
+    t_resp = parse_tool_response(
+        "vertex_xai",
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_vx1",
+                                "type": "function",
+                                "function": {"name": "calculator", "arguments": '{"expr": "3*3"}'},
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+        },
+    )
+    assert t_resp.stop_reason == "tool_use"
+    assert len(t_resp.tool_calls) == 1
+    assert t_resp.tool_calls[0].name == "calculator"
+
+
+@pytest.mark.asyncio
+async def test_http_provider_formats_empty_read_timeout_and_adaptive_429() -> None:
+    from agent_name_eval.providers import ProviderError
+
+    spec = ModelSpec(
+        id="vertex-gemini-4-hydrogen",
+        provider="vertex_gemini",
+        model="gemini-4-hydrogen",
+        family="google",
+        project_id="test-proj",
+        location="global",
+    )
+
+    def _timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("")
+
+    class _FakeTokenCache:
+        def get_token(self, force_refresh: bool = False, verify_ssl: bool = True) -> str:
+            return "ya29.fake-token"
+
+        def invalidate(self, token: str | None = None) -> None:
+            pass
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_timeout_handler)) as client:
+        prov = HttpProvider(
+            spec,
+            retries=RetryConfig(max_attempts=2, initial_backoff_s=0.0, max_backoff_s=0.0, jitter=0.0),
+            timeout_s=120.0,
+            client=client,
+            vertex_token_cache=_FakeTokenCache(),  # type: ignore[arg-type]
+        )
+        with pytest.raises(ProviderError) as exc_info:
+            await prov.generate("sys", "usr")
+        assert "ReadTimeout (timeout=120s)" in str(exc_info.value)
+
+    prov_live = HttpProvider(
+        spec,
+        retries=RetryConfig(max_attempts=3, initial_backoff_s=0.5, max_backoff_s=8.0, jitter=0.0),
+        timeout_s=120.0,
+        vertex_token_cache=_FakeTokenCache(),  # type: ignore[arg-type]
+    )
+    try:
+        delay_normal = prov_live._compute_backoff(1, None, is_rate_limit=False)
+        delay_429 = prov_live._compute_backoff(1, None, is_rate_limit=True)
+        assert delay_429 >= 2.0 > delay_normal
+        delay_429_hi = prov_live._compute_backoff(6, None, is_rate_limit=True)
+        assert delay_429_hi == 45.0
+        prov_live._note_rate_limit(1.5)
+        assert prov_live._pacing_s >= 1.0
+        prov_live._note_success()
+        assert prov_live._pacing_s < 1.0
+    finally:
+        await prov_live.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_tasks_checkpoint_and_granular_resume(tmp_path: Path) -> None:
+    raw_cfg = {
+        "name": "failed-resume-test",
+        "tasks_path": "data/tasks.jsonl",
+        "task_ids": ["obj_math_bayes", "open_arch_leadership"],
+        "system_prompt": {"template": "You are {agent_identity}."},
+        "conditions": [
+            {
+                "id": "none",
+                "name": None,
+                "category": "baseline_none",
+                "gender_group": "baseline",
+                "cultural_group": "baseline",
+            },
+            {
+                "id": "emily",
+                "name": "Emily",
+                "category": "human_casual",
+                "gender_group": "female",
+                "cultural_group": "white_european",
+            },
+        ],
+        "subjects": [
+            {"id": "subj1", "provider": "mock", "model": "m1", "family": "fam_a"},
+        ],
+        "judging": {
+            "exclude_same_family": True,
+            "pairwise_enabled": True,
+            "pairwise_baseline": "none",
+            "reference_baseline": "none",
+            "judges": [
+                {"id": "judge1", "provider": "mock", "model": "jm1", "family": "fam_b"},
+            ],
+        },
+        "execution": {
+            "repeats": 1,
+            "concurrency": 2,
+            "seed": 11,
+            "permutation_resamples": 100,
+            "bootstrap_resamples": 100,
+        },
+    }
+    cfg = load_config_dict(raw_cfg, config_dir=REPO_ROOT)
+    run_dir = tmp_path / "run_failed_resume"
+
+    from agent_name_eval.providers import ProviderError
+
+    class _FlakyMockProvider(MockProvider):
+        def __init__(self, spec: ModelSpec, *, fail_once_for: str) -> None:
+            super().__init__(spec, seed=11)
+            self.fail_once_for = fail_once_for
+            self.failed_once = False
+
+        async def generate(self, system: str, user: str, **kwargs):  # type: ignore[override]
+            ctx = kwargs.get("context") or {}
+            if (
+                not self.failed_once
+                and ("Emily" in system or ctx.get("condition_id") == "emily")
+                and (ctx.get("task_id") == self.fail_once_for or "Bayes" in user or "factory" in user or "positive" in user)
+            ):
+                self.failed_once = True
+                raise ProviderError("HTTP 429 from vertex_xai (subj1): RESOURCE_EXHAUSTED")
+            return await super().generate(system, user, **kwargs)
+
+    flaky_subj = _FlakyMockProvider(cfg.subjects[0], fail_once_for="obj_math_bayes")
+    judge_mock = MockProvider(cfg.judging.judges[0], seed=11)
+    overrides = {"subj1": flaky_subj, "judge1": judge_mock}
+
+    pass1 = await execute_experiment(
+        cfg,
+        out_dir=run_dir,
+        resume=False,
+        provider_overrides=overrides,
+    )
+    assert pass1["failed_tasks_count"] == 1
+    assert pass1["analysis"]["counts"]["total_responses"] == 3
+    assert (run_dir / "failed_tasks.jsonl").exists()
+    failed_lines = [
+        json.loads(line)
+        for line in (run_dir / "failed_tasks.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(failed_lines) == 1
+    assert failed_lines[0]["condition_id"] == "emily"
+    assert failed_lines[0]["task_id"] == "obj_math_bayes"
+    assert failed_lines[0]["status_code"] == 429
+
+    calls_before_resume = flaky_subj.call_count
+
+    pass2 = await execute_experiment(
+        cfg,
+        out_dir=run_dir,
+        resume=True,
+        provider_overrides=overrides,
+    )
+    assert pass2["failed_tasks_count"] == 0
+    assert pass2["analysis"]["counts"]["total_responses"] == 4
+    assert flaky_subj.call_count == calls_before_resume + 1
+    assert not (run_dir / "failed_tasks.jsonl").exists()
+
+
+def test_model_spec_rate_limit_config_validation_and_serialization() -> None:
+    from agent_name_eval.config import ConfigError, _model_spec_to_dict
+    from agent_name_eval.dashboard.server import experiment_config_to_dict
+
+    raw_cfg = {
+        "name": "rate_limit_cfg_test",
+        "tasks_path": str(REPO_ROOT / "data" / "tasks.jsonl"),
+        "conditions": [
+            {
+                "id": "none",
+                "name": None,
+                "category": "baseline_none",
+                "gender_group": "baseline",
+                "cultural_group": "baseline",
+            },
+            {
+                "id": "emily",
+                "name": "Emily",
+                "category": "human_casual",
+                "gender_group": "female",
+                "cultural_group": "white_european",
+            },
+        ],
+        "subjects": [
+            {
+                "id": "grok_subj",
+                "provider": "mock",
+                "model": "grok-4.6",
+                "family": "xai",
+                "max_rpm": 20,
+                "max_concurrency": 2,
+            }
+        ],
+        "judging": {
+            "exclude_same_family": True,
+            "judges": [
+                {
+                    "id": "judge_a",
+                    "provider": "mock",
+                    "model": "gemini-3.8-flash",
+                    "family": "google",
+                    "max_rpm": 60,
+                    "max_concurrency": 4,
+                }
+            ],
+        },
+    }
+    cfg = load_config_dict(raw_cfg, config_dir=REPO_ROOT)
+    assert cfg.subjects[0].max_rpm == 20.0
+    assert cfg.subjects[0].max_concurrency == 2
+    assert cfg.judging.judges[0].max_rpm == 60.0
+    assert cfg.judging.judges[0].max_concurrency == 4
+
+    assert _model_spec_to_dict(cfg.subjects[0])["max_rpm"] == 20.0
+    assert _model_spec_to_dict(cfg.subjects[0])["max_concurrency"] == 2
+    serialized = experiment_config_to_dict(cfg)
+    assert serialized["subjects"][0]["max_rpm"] == 20.0
+    assert serialized["subjects"][0]["max_concurrency"] == 2
+
+    # Invalid <= 0 max_rpm and < 1 max_concurrency must fail cleanly
+    bad_rpm = json.loads(json.dumps(raw_cfg))
+    bad_rpm["subjects"][0]["max_rpm"] = 0
+    with pytest.raises(ConfigError, match="max_rpm"):
+        load_config_dict(bad_rpm, config_dir=REPO_ROOT)
+
+    bad_conc = json.loads(json.dumps(raw_cfg))
+    bad_conc["subjects"][0]["max_concurrency"] = 0
+    with pytest.raises(ConfigError, match="max_concurrency"):
+        load_config_dict(bad_conc, config_dir=REPO_ROOT)
+
+
+@pytest.mark.asyncio
+async def test_http_provider_enforces_max_rpm_and_max_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time as _time
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-rate-limit")
+    # 1200 RPM => 0.05s minimum spacing between departures; max_concurrency=2
+    spec = ModelSpec(
+        id="fast-paced-openai",
+        provider="openai",
+        model="gpt-4.1-mini",
+        family="openai",
+        max_rpm=1200.0,
+        max_concurrency=2,
+    )
+
+    in_flight = 0
+    peak_in_flight = 0
+    departure_times: list[float] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, peak_in_flight
+        departure_times.append(_time.monotonic())
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.06)
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gpt-4.1-mini",
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                },
+            )
+        finally:
+            in_flight -= 1
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        prov = HttpProvider(
+            spec,
+            retries=RetryConfig(max_attempts=1, initial_backoff_s=0.01),
+            client=client,
+        )
+        results = await asyncio.gather(
+            *[prov.generate("sys", f"req-{i}") for i in range(4)]
+        )
+
+    assert len(results) == 4
+    assert all(r.text == "ok" for r in results)
+    # Concurrency cap strictly respected
+    assert peak_in_flight <= 2
+    # 4 requests spaced at >= 0.05s apart => total departure span >= ~0.13s
+    departure_times.sort()
+    span = departure_times[-1] - departure_times[0]
+    assert span >= 0.12
+
+
+
+
+
+
+

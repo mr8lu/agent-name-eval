@@ -61,6 +61,20 @@ def judgment_key(rec: dict[str, Any]) -> tuple[Any, ...]:
     return base
 
 
+def failed_task_key(rec: dict[str, Any]) -> tuple[Any, ...]:
+    """Canonical key for failed_tasks.jsonl: (phase, subject_id, judge_id, condition_id, task_id, repeat, opponent, a2a_pattern)."""
+    return (
+        str(rec.get("phase", "")),
+        str(rec.get("subject_id", "")),
+        str(rec.get("judge_id", "")),
+        str(rec.get("condition_id", "")),
+        str(rec.get("task_id", "")),
+        int(rec.get("repeat", 0)),
+        str(rec.get("opponent_id", "")),
+        str(rec.get("a2a_pattern", "")),
+    )
+
+
 def load_jsonl_checkpoint(
     path: str | Path,
     key_fn: Callable[[dict[str, Any]], Any],
@@ -158,6 +172,7 @@ class RunCheckpoint:
         self.judgments_path = self.run_dir / "judgments.jsonl"
         self.transcripts_path = self.run_dir / "a2a_transcripts.jsonl"
         self.trajectories_path = self.run_dir / "agent_trajectories.jsonl"
+        self.failed_tasks_path = self.run_dir / "failed_tasks.jsonl"
         self.agentic_checkpoints_dir = self.run_dir / "agentic_checkpoints"
 
     def step_checkpoint_path(
@@ -183,11 +198,36 @@ class RunCheckpoint:
             self.judgments_path,
             self.transcripts_path,
             self.trajectories_path,
+            self.failed_tasks_path,
         ):
             if path.exists():
                 path.unlink()
         if self.agentic_checkpoints_dir.exists():
             shutil.rmtree(self.agentic_checkpoints_dir)
+
+    def load_failed_tasks(self, *, repair_truncated: bool = True) -> dict[Any, dict[str, Any]]:
+        if not self.failed_tasks_path.exists():
+            return {}
+        return load_jsonl_checkpoint(
+            self.failed_tasks_path,
+            failed_task_key,
+            repair_truncated=repair_truncated,
+        )
+
+    def write_failed_tasks(self, records: dict[Any, dict[str, Any]] | list[dict[str, Any]]) -> None:
+        items = list(records.values()) if isinstance(records, dict) else list(records)
+        if not items:
+            if self.failed_tasks_path.exists():
+                self.failed_tasks_path.unlink()
+            return
+        tmp = self.failed_tasks_path.with_suffix(".jsonl.tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            for rec in items:
+                fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\x0a")
+        tmp.replace(self.failed_tasks_path)
+
+    def failed_tasks_writer(self) -> JsonlCheckpointWriter:
+        return JsonlCheckpointWriter(self.failed_tasks_path)
 
     def load_responses(self, *, repair_truncated: bool = True) -> dict[Any, dict[str, Any]]:
         return load_jsonl_checkpoint(

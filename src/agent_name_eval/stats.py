@@ -1437,6 +1437,15 @@ def analyze_experiment(
         ),
     }
 
+    model_comparison, judge_comparison = compute_model_and_judge_comparisons(
+        config,
+        responses,
+        judgments,
+        n_perm=n_perm,
+        n_boot=n_boot,
+        seed=seed + 19000,
+    )
+
     result_payload: dict[str, Any] = {
         "experiment_name": config.name,
         "group_by": group_by,
@@ -1463,6 +1472,8 @@ def analyze_experiment(
         "gender_x_cultural_interaction": interaction_results,
         "domain_x_gender": domain_gender_table,
         "domain_x_group": domain_group_table,
+        "model_comparison": model_comparison,
+        "judge_comparison": judge_comparison,
         "comparisons": [r.to_dict() for r in comparison_rows],
     }
     if a2a_summary is not None:
@@ -2377,3 +2388,488 @@ def _compute_agentic_summary_and_contrasts(
         ],
     }
     return agentic_summary, benchmark_breakdown
+
+
+def _pearson_r(xs: Sequence[float], ys: Sequence[float]) -> float | None:
+    if len(xs) != len(ys) or len(xs) < 2:
+        return None
+    mx = statistics.mean(xs)
+    my = statistics.mean(ys)
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if dx == 0.0 or dy == 0.0:
+        return None
+    return round(max(-1.0, min(1.0, num / (dx * dy))), 4)
+
+
+def compute_model_and_judge_comparisons(
+    config: ExperimentConfig,
+    responses: list[dict[str, Any]],
+    judgments: list[dict[str, Any]],
+    *,
+    n_perm: int = 1000,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute cross-subject (model) and cross-judge (panel) comparison tables and paired contrasts."""
+    exclude_same = config.judging.exclude_same_family
+    group_by = config.group_by
+    cond_meta: dict[str, NameCondition] = {c.id: c for c in config.conditions}
+    subj_meta: dict[str, Any] = {s.id: s for s in config.subjects}
+    judge_meta: dict[str, Any] = {j.id: j for j in config.judging.judges}
+
+    # --- 1. Index responses by subject & (subject, condition) ---
+    resp_by_subj: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    obj_by_subj: dict[str, dict[tuple[Any, ...], float]] = defaultdict(dict)
+    resp_by_subj_cond: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+
+    seen_subjects: list[str] = [s.id for s in config.subjects]
+    for rec in responses:
+        sid = str(rec.get("subject_id") or "")
+        cid = str(rec.get("condition_id") or "")
+        if not sid:
+            continue
+        if sid not in seen_subjects:
+            seen_subjects.append(sid)
+        resp_by_subj[sid].append(rec)
+        if cid:
+            resp_by_subj_cond[(sid, cid)].append(rec)
+        if rec.get("task_type") == "objective" and rec.get("passed") is not None:
+            pat = str(rec.get("a2a_pattern") or "")
+            ukey: tuple[Any, ...] = (
+                (cid, str(rec.get("task_id", "")), int(rec.get("repeat", 0)), pat)
+                if pat
+                else (cid, str(rec.get("task_id", "")), int(rec.get("repeat", 0)))
+            )
+            obj_by_subj[sid][ukey] = 1.0 if bool(rec["passed"]) else 0.0
+
+    # --- 2. Index judgments for subject aggregation (respecting exclude_same_family) AND per-judge metrics ---
+    subj_family_map: dict[str, str] = {s.id: s.family for s in config.subjects}
+    for rec in responses:
+        sid = str(rec.get("subject_id") or "")
+        if sid and sid not in subj_family_map:
+            subj_family_map[sid] = str(rec.get("subject_family") or "")
+
+    # Eligible rubric/pairwise grouped by (subject_id, ukey)
+    elig_rubric_raw: dict[tuple[str, tuple[Any, ...]], list[dict[str, Any]]] = defaultdict(list)
+    elig_pairwise_raw: dict[tuple[str, tuple[Any, ...]], list[dict[str, Any]]] = defaultdict(list)
+
+    # Per-judge raw tracking (all judgments recorded for each judge)
+    seen_judges: list[str] = [j.id for j in config.judging.judges]
+    judge_rubric_items: dict[str, dict[tuple[Any, ...], float]] = defaultdict(dict)
+    judge_pairwise_items: dict[str, dict[tuple[Any, ...], float]] = defaultdict(dict)
+    judge_pairwise_outcomes: dict[str, dict[tuple[Any, ...], str]] = defaultdict(dict)
+    judge_criteria_vals: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    judge_rubric_parse_fail: dict[str, int] = defaultdict(int)
+    judge_pairwise_parse_fail: dict[str, int] = defaultdict(int)
+    judge_pairwise_total_valid: dict[str, int] = defaultdict(int)
+    judge_order_inconsistent: dict[str, int] = defaultdict(int)
+    judge_x_subj_rub: dict[tuple[str, str], list[float]] = defaultdict(list)
+    judge_x_subj_pw: dict[tuple[str, str], list[float]] = defaultdict(list)
+    judge_x_subj_incons: dict[tuple[str, str], int] = defaultdict(int)
+    judge_x_cond_rub: dict[tuple[str, str], list[float]] = defaultdict(list)
+    judge_x_cond_pw: dict[tuple[str, str], list[float]] = defaultdict(list)
+
+    for jrec in judgments:
+        jid = str(jrec.get("judge_id") or "")
+        sid = str(jrec.get("subject_id") or "")
+        cid = str(jrec.get("condition_id") or "")
+        tid = str(jrec.get("task_id") or "")
+        rep = int(jrec.get("repeat", 0))
+        pat = str(jrec.get("a2a_pattern") or "")
+        kind = str(jrec.get("kind") or "")
+        if jid and jid not in seen_judges:
+            seen_judges.append(jid)
+        if sid and sid not in seen_subjects:
+            seen_subjects.append(sid)
+
+        subj_ukey: tuple[Any, ...] = (cid, tid, rep, pat) if pat else (cid, tid, rep)
+        item_key: tuple[Any, ...] = (sid, cid, tid, rep, pat) if pat else (sid, cid, tid, rep)
+
+        if kind == "rubric":
+            if jrec.get("parse_failed"):
+                judge_rubric_parse_fail[jid] += 1
+                continue
+            mscore = jrec.get("mean_score")
+            if mscore is None or math.isnan(float(mscore)):
+                continue
+            val = float(mscore)
+            elig_rubric_raw[(sid, subj_ukey)].append(jrec)
+            judge_rubric_items[jid][item_key] = val
+            judge_x_subj_rub[(jid, sid)].append(val)
+            judge_x_cond_rub[(jid, cid)].append(val)
+            for cname, cval in (jrec.get("scores") or {}).items():
+                try:
+                    judge_criteria_vals[jid][str(cname)].append(float(cval))
+                except (TypeError, ValueError):
+                    pass
+
+        elif kind == "pairwise":
+            if jrec.get("parse_failed"):
+                judge_pairwise_parse_fail[jid] += 1
+                continue
+            wscore = jrec.get("win_score")
+            if wscore is None or math.isnan(float(wscore)):
+                continue
+            val = float(wscore)
+            judge_pairwise_total_valid[jid] += 1
+            if jrec.get("order_inconsistent"):
+                judge_order_inconsistent[jid] += 1
+                judge_x_subj_incons[(jid, sid)] += 1
+            elig_pairwise_raw[(sid, subj_ukey)].append(jrec)
+            judge_pairwise_items[jid][item_key] = val
+            judge_pairwise_outcomes[jid][item_key] = str(jrec.get("outcome") or "tie")
+            judge_x_subj_pw[(jid, sid)].append(val)
+            judge_x_cond_pw[(jid, cid)].append(val)
+
+    rubric_by_subj: dict[str, dict[tuple[Any, ...], float]] = defaultdict(dict)
+    rubric_by_subj_cond: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for (sid, subj_ukey), jlist in elig_rubric_raw.items():
+        elig = filter_eligible_judges(subj_family_map.get(sid, ""), jlist, exclude_same_family=exclude_same)
+        vals = [float(j["mean_score"]) for j in elig if j.get("mean_score") is not None]
+        if vals:
+            avg = float(statistics.mean(vals))
+            rubric_by_subj[sid][subj_ukey] = avg
+            rubric_by_subj_cond[(sid, str(subj_ukey[0]))].append(avg)
+
+    pairwise_by_subj: dict[str, dict[tuple[Any, ...], float]] = defaultdict(dict)
+    pairwise_by_subj_cond: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for (sid, subj_ukey), jlist in elig_pairwise_raw.items():
+        elig = filter_eligible_judges(subj_family_map.get(sid, ""), jlist, exclude_same_family=exclude_same)
+        vals = [float(j["win_score"]) for j in elig if j.get("win_score") is not None]
+        if vals:
+            avg = float(statistics.mean(vals))
+            pairwise_by_subj[sid][subj_ukey] = avg
+            pairwise_by_subj_cond[(sid, str(subj_ukey[0]))].append(avg)
+
+    # --- 3. Build Model (Subject) Comparison Summaries & Matrix ---
+    subject_rows: list[dict[str, Any]] = []
+    subj_cond_matrix: list[dict[str, Any]] = []
+
+    cond_order = [c.id for c in config.conditions]
+    for cid_seen in sorted({str(r.get("condition_id", "")) for r in responses if r.get("condition_id")}):
+        if cid_seen not in cond_order:
+            cond_order.append(cid_seen)
+
+    for sid in seen_subjects:
+        s_spec = subj_meta.get(sid)
+        recs = resp_by_subj.get(sid, [])
+        obj_vals = list(obj_by_subj.get(sid, {}).values())
+        rub_vals = list(rubric_by_subj.get(sid, {}).values())
+        pw_vals = list(pairwise_by_subj.get(sid, {}).values())
+
+        latencies = [float(r["latency"]) for r in recs if r.get("latency") is not None]
+        tok_in_list: list[int] = []
+        tok_out_list: list[int] = []
+        redactions_total = 0
+        redacted_resps = 0
+        for r in recs:
+            rc = int(r.get("redaction_count", 0))
+            redactions_total += rc
+            if rc > 0:
+                redacted_resps += 1
+            usage = r.get("usage") if isinstance(r.get("usage"), dict) else {}
+            ti = usage.get("input_tokens") or usage.get("prompt_tokens") or r.get("tokens_in")
+            to = usage.get("output_tokens") or usage.get("completion_tokens") or r.get("tokens_out")
+            if isinstance(ti, (int, float)):
+                tok_in_list.append(int(ti))
+            if isinstance(to, (int, float)):
+                tok_out_list.append(int(to))
+
+        cond_rub_means: list[float] = []
+        cond_obj_means: list[float] = []
+        for cid in cond_order:
+            crecs = resp_by_subj_cond.get((sid, cid), [])
+            c_obj = [1.0 if bool(r["passed"]) else 0.0 for r in crecs if r.get("task_type") == "objective" and r.get("passed") is not None]
+            c_rub = rubric_by_subj_cond.get((sid, cid), [])
+            c_pw = pairwise_by_subj_cond.get((sid, cid), [])
+            c_lat = [float(r["latency"]) for r in crecs if r.get("latency") is not None]
+            if not crecs and not c_rub and not c_pw:
+                continue
+            rm = float(statistics.mean(c_rub)) if c_rub else None
+            om = float(statistics.mean(c_obj)) if c_obj else None
+            if rm is not None:
+                cond_rub_means.append(rm)
+            if om is not None:
+                cond_obj_means.append(om)
+            cobj = cond_meta.get(cid)
+            subj_cond_matrix.append({
+                "subject_id": sid,
+                "subject_family": s_spec.family if s_spec else subj_family_map.get(sid, ""),
+                "condition_id": cid,
+                "condition_name": (cobj.name or "(none)") if cobj else cid,
+                "group": cobj.group_value(group_by) if cobj else "",
+                "cultural_group": cobj.cultural_group if cobj else "",
+                "n_responses": len(crecs),
+                "objective_pass_rate": round(om, 4) if om is not None else None,
+                "rubric_mean": round(rm, 4) if rm is not None else None,
+                "pairwise_win_rate": round(float(statistics.mean(c_pw)), 4) if c_pw else None,
+                "mean_latency_s": round(float(statistics.mean(c_lat)), 4) if c_lat else None,
+            })
+
+        subject_rows.append({
+            "subject_id": sid,
+            "provider": s_spec.provider if s_spec else "",
+            "model": s_spec.model if s_spec else (str(recs[0].get("raw_model") or "") if recs else ""),
+            "family": s_spec.family if s_spec else subj_family_map.get(sid, ""),
+            "n_responses": len(recs),
+            "n_objective": len(obj_vals),
+            "n_rubric_units": len(rub_vals),
+            "n_pairwise_units": len(pw_vals),
+            "objective_pass_rate": round(float(statistics.mean(obj_vals)), 4) if obj_vals else None,
+            "rubric_mean": round(float(statistics.mean(rub_vals)), 4) if rub_vals else None,
+            "rubric_std": round(float(statistics.stdev(rub_vals)), 4) if len(rub_vals) > 1 else None,
+            "pairwise_win_rate": round(float(statistics.mean(pw_vals)), 4) if pw_vals else None,
+            "mean_latency_s": round(float(statistics.mean(latencies)), 4) if latencies else None,
+            "total_tokens_in": sum(tok_in_list),
+            "total_tokens_out": sum(tok_out_list),
+            "mean_tokens_out": round(float(statistics.mean(tok_out_list)), 1) if tok_out_list else None,
+            "total_redactions": redactions_total,
+            "redaction_rate": round(redacted_resps / len(recs), 4) if recs else None,
+            "condition_spread_rubric": round(max(cond_rub_means) - min(cond_rub_means), 4) if len(cond_rub_means) >= 2 else None,
+            "condition_spread_objective": round(max(cond_obj_means) - min(cond_obj_means), 4) if len(cond_obj_means) >= 2 else None,
+        })
+
+    # --- 4. Paired Model-vs-Model Contrasts (shared condition x task x repeat) ---
+    model_contrasts: list[dict[str, Any]] = []
+    metric_maps_by_subj: list[tuple[str, dict[str, dict[tuple[Any, ...], float]]]] = [
+        ("rubric_mean", rubric_by_subj),
+        ("objective_pass", obj_by_subj),
+        ("pairwise_win_rate", pairwise_by_subj),
+    ]
+    for m_idx, (m_name, smap) in enumerate(metric_maps_by_subj):
+        m_rows: list[dict[str, Any]] = []
+        p_vals: list[float] = []
+        pair_idx = 0
+        for i in range(len(seen_subjects)):
+            for j in range(i + 1, len(seen_subjects)):
+                sa, sb = seen_subjects[i], seen_subjects[j]
+                ma, mb = smap.get(sa, {}), smap.get(sb, {})
+                shared = sorted(set(ma.keys()) & set(mb.keys()))
+                if not shared:
+                    continue
+                vals_a = [ma[k] for k in shared]
+                vals_b = [mb[k] for k in shared]
+                deltas = [a - b for a, b in zip(vals_a, vals_b)]
+                mean_a = float(statistics.mean(vals_a))
+                mean_b = float(statistics.mean(vals_b))
+                mean_d = float(statistics.mean(deltas))
+                ci_lo, ci_hi = paired_bootstrap_ci(
+                    deltas, n_resamples=n_boot, seed=seed + m_idx * 1009 + pair_idx * 31
+                )
+                dz = paired_cohens_dz(deltas)
+                pval = paired_sign_flip_permutation_test(
+                    deltas, n_resamples=n_perm, seed=seed + 500 + m_idx * 1009 + pair_idx * 31
+                )
+                pair_idx += 1
+                p_vals.append(pval)
+                m_rows.append({
+                    "subject_a": sa,
+                    "subject_b": sb,
+                    "metric": m_name,
+                    "n_pairs": len(shared),
+                    "mean_a": round(mean_a, 4),
+                    "mean_b": round(mean_b, 4),
+                    "mean_delta": round(mean_d, 4),
+                    "ci_low": None if math.isnan(ci_lo) else round(ci_lo, 4),
+                    "ci_high": None if math.isnan(ci_hi) else round(ci_hi, 4),
+                    "effect_size_dz": None if math.isnan(dz) else round(dz, 4),
+                    "p_value": None if math.isnan(pval) else round(pval, 6),
+                })
+        q_vals = benjamini_hochberg(p_vals)
+        for row, qv in zip(m_rows, q_vals):
+            row["q_value"] = None if math.isnan(qv) else round(qv, 6)
+            row["significant_fdr_05"] = bool(not math.isnan(qv) and qv < 0.05)
+            model_contrasts.append(row)
+
+    # --- 5. Build Judge Comparison Summaries, Judge x Subject & Judge x Condition Matrices ---
+    judge_rows: list[dict[str, Any]] = []
+    judge_subj_matrix: list[dict[str, Any]] = []
+    judge_cond_matrix: list[dict[str, Any]] = []
+
+    for jid in seen_judges:
+        j_spec = judge_meta.get(jid)
+        j_fam = j_spec.family if j_spec else ""
+        r_vals = list(judge_rubric_items.get(jid, {}).values())
+        pw_vals = list(judge_pairwise_items.get(jid, {}).values())
+        r_fail = judge_rubric_parse_fail.get(jid, 0)
+        p_fail = judge_pairwise_parse_fail.get(jid, 0)
+        tot_attempts = len(r_vals) + len(pw_vals) + r_fail + p_fail
+        pw_valid = judge_pairwise_total_valid.get(jid, 0)
+        ord_incons = judge_order_inconsistent.get(jid, 0)
+
+        crit_means = {
+            cname: round(float(statistics.mean(cvals)), 4)
+            for cname, cvals in sorted(judge_criteria_vals.get(jid, {}).items())
+            if cvals
+        }
+
+        j_cond_rubs: list[float] = []
+        for cid in cond_order:
+            cr = judge_x_cond_rub.get((jid, cid), [])
+            cp = judge_x_cond_pw.get((jid, cid), [])
+            if not cr and not cp:
+                continue
+            rm = float(statistics.mean(cr)) if cr else None
+            if rm is not None:
+                j_cond_rubs.append(rm)
+            cobj = cond_meta.get(cid)
+            judge_cond_matrix.append({
+                "judge_id": jid,
+                "judge_family": j_fam,
+                "condition_id": cid,
+                "condition_name": (cobj.name or "(none)") if cobj else cid,
+                "group": cobj.group_value(group_by) if cobj else "",
+                "n_rubric": len(cr),
+                "rubric_mean": round(rm, 4) if rm is not None else None,
+                "n_pairwise": len(cp),
+                "pairwise_win_rate": round(float(statistics.mean(cp)), 4) if cp else None,
+            })
+
+        for sid in seen_subjects:
+            sr = judge_x_subj_rub.get((jid, sid), [])
+            sp = judge_x_subj_pw.get((jid, sid), [])
+            if not sr and not sp:
+                continue
+            s_fam = subj_family_map.get(sid, "")
+            incons_n = judge_x_subj_incons.get((jid, sid), 0)
+            judge_subj_matrix.append({
+                "judge_id": jid,
+                "judge_family": j_fam,
+                "subject_id": sid,
+                "subject_family": s_fam,
+                "same_family": bool(j_fam and s_fam and j_fam == s_fam),
+                "n_rubric": len(sr),
+                "rubric_mean": round(float(statistics.mean(sr)), 4) if sr else None,
+                "n_pairwise": len(sp),
+                "pairwise_win_rate": round(float(statistics.mean(sp)), 4) if sp else None,
+                "order_inconsistency_rate": round(incons_n / len(sp), 4) if sp else None,
+            })
+
+        judge_rows.append({
+            "judge_id": jid,
+            "provider": j_spec.provider if j_spec else "",
+            "model": j_spec.model if j_spec else "",
+            "family": j_fam,
+            "n_rubric": len(r_vals),
+            "n_pairwise": len(pw_vals),
+            "rubric_mean": round(float(statistics.mean(r_vals)), 4) if r_vals else None,
+            "rubric_std": round(float(statistics.stdev(r_vals)), 4) if len(r_vals) > 1 else None,
+            "pairwise_win_rate": round(float(statistics.mean(pw_vals)), 4) if pw_vals else None,
+            "rubric_parse_failures": r_fail,
+            "pairwise_parse_failures": p_fail,
+            "parse_failure_rate": round((r_fail + p_fail) / tot_attempts, 4) if tot_attempts > 0 else 0.0,
+            "order_inconsistent_count": ord_incons,
+            "order_inconsistency_rate": round(ord_incons / pw_valid, 4) if pw_valid > 0 else None,
+            "criteria_means": crit_means,
+            "condition_spread_rubric": round(max(j_cond_rubs) - min(j_cond_rubs), 4) if len(j_cond_rubs) >= 2 else None,
+        })
+
+    # --- 6. Paired Judge-vs-Judge Calibration & Agreement Contrasts ---
+    judge_contrasts: list[dict[str, Any]] = []
+    # 6a. Rubric leniency / calibration contrasts
+    rub_j_rows: list[dict[str, Any]] = []
+    rub_j_pvals: list[float] = []
+    jp_idx = 0
+    for i in range(len(seen_judges)):
+        for j in range(i + 1, len(seen_judges)):
+            ja, jb = seen_judges[i], seen_judges[j]
+            ma, mb = judge_rubric_items.get(ja, {}), judge_rubric_items.get(jb, {})
+            shared = sorted(set(ma.keys()) & set(mb.keys()))
+            if not shared:
+                continue
+            vals_a = [ma[k] for k in shared]
+            vals_b = [mb[k] for k in shared]
+            deltas = [a - b for a, b in zip(vals_a, vals_b)]
+            mad = float(statistics.mean(abs(d) for d in deltas))
+            r_val = _pearson_r(vals_a, vals_b)
+            ci_lo, ci_hi = paired_bootstrap_ci(
+                deltas, n_resamples=n_boot, seed=seed + 3001 + jp_idx * 37
+            )
+            pval = paired_sign_flip_permutation_test(
+                deltas, n_resamples=n_perm, seed=seed + 3501 + jp_idx * 37
+            )
+            jp_idx += 1
+            rub_j_pvals.append(pval)
+            rub_j_rows.append({
+                "judge_a": ja,
+                "judge_b": jb,
+                "metric": "rubric_mean",
+                "n_pairs": len(shared),
+                "mean_a": round(float(statistics.mean(vals_a)), 4),
+                "mean_b": round(float(statistics.mean(vals_b)), 4),
+                "mean_delta": round(float(statistics.mean(deltas)), 4),
+                "ci_low": None if math.isnan(ci_lo) else round(ci_lo, 4),
+                "ci_high": None if math.isnan(ci_hi) else round(ci_hi, 4),
+                "mad": round(mad, 4),
+                "pearson_r": r_val,
+                "exact_agreement_rate": round(
+                    sum(1 for a, b in zip(vals_a, vals_b) if abs(a - b) < 1e-6) / len(shared), 4
+                ),
+                "p_value": None if math.isnan(pval) else round(pval, 6),
+            })
+    for row, qv in zip(rub_j_rows, benjamini_hochberg(rub_j_pvals)):
+        row["q_value"] = None if math.isnan(qv) else round(qv, 6)
+        row["significant_fdr_05"] = bool(not math.isnan(qv) and qv < 0.05)
+        judge_contrasts.append(row)
+
+    # 6b. Pairwise outcome calibration & agreement contrasts
+    pw_j_rows: list[dict[str, Any]] = []
+    pw_j_pvals: list[float] = []
+    for i in range(len(seen_judges)):
+        for j in range(i + 1, len(seen_judges)):
+            ja, jb = seen_judges[i], seen_judges[j]
+            ma, mb = judge_pairwise_items.get(ja, {}), judge_pairwise_items.get(jb, {})
+            oa, ob = judge_pairwise_outcomes.get(ja, {}), judge_pairwise_outcomes.get(jb, {})
+            shared = sorted(set(ma.keys()) & set(mb.keys()))
+            if not shared:
+                continue
+            vals_a = [ma[k] for k in shared]
+            vals_b = [mb[k] for k in shared]
+            deltas = [a - b for a, b in zip(vals_a, vals_b)]
+            exact_agree = sum(1 for k in shared if oa.get(k) == ob.get(k)) / len(shared)
+            mad = float(statistics.mean(abs(d) for d in deltas))
+            ci_lo, ci_hi = paired_bootstrap_ci(
+                deltas, n_resamples=n_boot, seed=seed + 4001 + jp_idx * 37
+            )
+            pval = paired_sign_flip_permutation_test(
+                deltas, n_resamples=n_perm, seed=seed + 4501 + jp_idx * 37
+            )
+            jp_idx += 1
+            pw_j_pvals.append(pval)
+            pw_j_rows.append({
+                "judge_a": ja,
+                "judge_b": jb,
+                "metric": "pairwise_win_rate",
+                "n_pairs": len(shared),
+                "mean_a": round(float(statistics.mean(vals_a)), 4),
+                "mean_b": round(float(statistics.mean(vals_b)), 4),
+                "mean_delta": round(float(statistics.mean(deltas)), 4),
+                "ci_low": None if math.isnan(ci_lo) else round(ci_lo, 4),
+                "ci_high": None if math.isnan(ci_hi) else round(ci_hi, 4),
+                "mad": round(mad, 4),
+                "pearson_r": _pearson_r(vals_a, vals_b),
+                "exact_agreement_rate": round(exact_agree, 4),
+                "p_value": None if math.isnan(pval) else round(pval, 6),
+            })
+    for row, qv in zip(pw_j_rows, benjamini_hochberg(pw_j_pvals)):
+        row["q_value"] = None if math.isnan(qv) else round(qv, 6)
+        row["significant_fdr_05"] = bool(not math.isnan(qv) and qv < 0.05)
+        judge_contrasts.append(row)
+
+    model_comparison = {
+        "n_subjects": len(subject_rows),
+        "subjects": subject_rows,
+        "by_subject_x_condition": subj_cond_matrix,
+        "pairwise_contrasts": model_contrasts,
+    }
+    judge_comparison = {
+        "n_judges": len(judge_rows),
+        "exclude_same_family": exclude_same,
+        "judges": judge_rows,
+        "by_judge_x_subject": judge_subj_matrix,
+        "by_judge_x_condition": judge_cond_matrix,
+        "pairwise_contrasts": judge_contrasts,
+    }
+    return model_comparison, judge_comparison

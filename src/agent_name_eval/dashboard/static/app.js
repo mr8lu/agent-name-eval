@@ -88,14 +88,17 @@ const state = {
   validProviders: [
     "vertex_gemini",
     "vertex_anthropic",
+    "vertex_xai",
     "vertex_meta_responses",
     "vertex_openai_compat",
     "openai",
     "anthropic",
     "gemini",
+    "xai",
     "openai_compat",
   ],
   providerCatalog: {},
+  modelQuotaHints: {},
   defaultGcpProject: "",
   selectedPresetId: "default",
   workingConfig: null,
@@ -109,6 +112,7 @@ const state = {
   resultsRunId: null,
   currentSummaryPayload: null,
   activeContrastSubtab: "primary",
+  activeModelJudgeSubtab: "models",
   forestFamily: "",
   transcriptsCache: [],
   selectedTranscriptIndex: 0,
@@ -175,7 +179,11 @@ async function apiFetch(url, options = {}) {
     } else if (typeof body === "string" && body) {
       errText = body;
     }
-    throw new Error(errText);
+    const err = new Error(errText);
+    if (body && typeof body === "object" && body.detail) {
+      err.detail = body.detail;
+    }
+    throw err;
   }
   return body;
 }
@@ -265,6 +273,8 @@ function selectPreset(presetId) {
 
   const slugSuggestion = `study-${presetId}`;
   document.getElementById("launch-run-id").value = slugSuggestion;
+  const seedSel = document.getElementById("launch-seed-run-select");
+  if (seedSel) seedSel.value = "";
 
   renderPresetCards();
   syncFormFromWorkingConfig();
@@ -298,14 +308,8 @@ function syncFormFromWorkingConfig() {
   if (!cfg) return;
 
   document.getElementById("cfg-exp-name").value = cfg.name || "agent-name-eval-study";
-  setEvalModeUI(cfg.evaluation_mode || "pure_inference");
-
-  const a2a = cfg.a2a || { transport: "inprocess", patterns: ["named_worker", "named_delegator"], max_turns: 4 };
-  document.getElementById("cfg-a2a-transport").value = a2a.transport || "inprocess";
-  const pats = Array.isArray(a2a.patterns) ? a2a.patterns : ["named_worker", "named_delegator"];
-  document.getElementById("cfg-a2a-pat-worker").checked = pats.includes("named_worker");
-  document.getElementById("cfg-a2a-pat-delegator").checked = pats.includes("named_delegator");
-  document.getElementById("cfg-a2a-max-turns").value = a2a.max_turns || 4;
+  const safeMode = cfg.evaluation_mode === "agentic" ? "agentic" : "pure_inference";
+  setEvalModeUI(safeMode);
 
   const ag = cfg.agentic || {};
   document.getElementById("cfg-agentic-max-steps").value = ag.max_steps ?? 12;
@@ -386,25 +390,17 @@ function ensureAgenticDefaultsOnWorkingConfig() {
 }
 
 function setEvalModeUI(mode) {
-  state.workingConfig.evaluation_mode = mode;
-  document.getElementById("mode-btn-pure").classList.toggle("active", mode === "pure_inference");
-  document.getElementById("mode-btn-a2a").classList.toggle("active", mode === "a2a");
+  const safeMode = mode === "agentic" ? "agentic" : "pure_inference";
+  state.workingConfig.evaluation_mode = safeMode;
+  const pureBtn = document.getElementById("mode-btn-pure");
+  if (pureBtn) pureBtn.classList.toggle("active", safeMode === "pure_inference");
   const agBtn = document.getElementById("mode-btn-agentic");
-  if (agBtn) agBtn.classList.toggle("active", mode === "agentic");
+  if (agBtn) agBtn.classList.toggle("active", safeMode === "agentic");
 
-  document.getElementById("a2a-settings-box").classList.toggle("hidden", mode !== "a2a");
   const agBox = document.getElementById("agentic-settings-box");
-  if (agBox) agBox.classList.toggle("hidden", mode !== "agentic");
+  if (agBox) agBox.classList.toggle("hidden", safeMode !== "agentic");
 
-  if (mode === "a2a" && !state.workingConfig.a2a) {
-    state.workingConfig.a2a = {
-      transport: "inprocess",
-      patterns: ["named_worker", "named_delegator"],
-      max_turns: 4,
-      record_transcripts: true,
-    };
-  }
-  if (mode === "agentic") {
+  if (safeMode === "agentic") {
     ensureAgenticDefaultsOnWorkingConfig();
     const ag = state.workingConfig.agentic;
     document.getElementById("cfg-agentic-max-steps").value = ag.max_steps ?? 12;
@@ -1002,6 +998,56 @@ function getProviderMeta(provider) {
   return (state.providerCatalog && state.providerCatalog[provider]) || null;
 }
 
+function getModelQuotaHint(provider, model) {
+  const meta = getProviderMeta(provider);
+  const entry = meta && (meta.models || []).find((m) => m.id === model);
+  if (entry && entry.quota_hint) {
+    return entry.quota_hint;
+  }
+  const hints = state.modelQuotaHints || {};
+  let norm = String(model || "").trim().toLowerCase();
+  if (!norm) return null;
+  if (norm.includes("/")) {
+    norm = norm.split("/").pop();
+  }
+  if (hints[norm]) return hints[norm];
+  for (const [key, val] of Object.entries(hints)) {
+    if (norm.startsWith(`${key}@`) || norm.startsWith(`${key}-`)) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function applySafeQuotaSpeedsToAllModels() {
+  if (!state.workingConfig) return;
+  let updated = 0;
+  const lists = [
+    state.workingConfig.subjects || [],
+    (state.workingConfig.judging && state.workingConfig.judging.judges) || [],
+  ];
+  for (const list of lists) {
+    for (const m of list) {
+      const hint = getModelQuotaHint(m.provider, m.model);
+      if (hint && hint.recommended_rpm) {
+        m.max_rpm = hint.recommended_rpm;
+        if (hint.recommended_concurrency) {
+          m.max_concurrency = hint.recommended_concurrency;
+        }
+        updated += 1;
+      }
+    }
+  }
+  renderModelsTable("subjects");
+  renderModelsTable("judges");
+  scheduleValidation();
+  if (updated > 0) {
+    showBanner(`Applied safe per-model Max RPM & Max In-Flight limits to ${updated} model(s) based on Vertex AI quotas.`, "success");
+  } else {
+    showBanner("No models with fixed Vertex AI quota caps were found in the current list; you can still set custom Max RPM / Max In-Flight per row.", "info");
+  }
+}
+
 function modelSupportsTemperature(provider, model) {
   const norm = String(model || "").trim().toLowerCase();
   if (!norm) return true;
@@ -1084,20 +1130,37 @@ function applyDetectedGcpProjectToWorkingConfig(projectId) {
   }
 }
 
+function getConfiguredProvidersList() {
+  const catalog = state.providerCatalog || {};
+  const entries = Object.entries(catalog);
+  const hasDiscoveryMeta = entries.some(([, meta]) => meta && typeof meta.configured === "boolean");
+  if (!hasDiscoveryMeta) {
+    return state.validProviders.slice();
+  }
+  return state.validProviders.filter((p) => {
+    const meta = catalog[p];
+    return Boolean(meta && meta.configured && Array.isArray(meta.models) && meta.models.length > 0);
+  });
+}
+
 function renderModelsDiscoveryStatus(meta) {
   const pill = document.getElementById("models-discovery-status");
   if (!pill) return;
   const liveCount = Number(meta?.live_providers_count || 0);
+  const verifiedModels = Number(meta?.verified_models_count || 0);
+  const excludedCount = Number(meta?.excluded_unsupported_count || 0);
   const gcpProj = meta?.default_gcp_project || state.defaultGcpProject || "";
   if (liveCount > 0) {
     pill.className = "models-sync-pill live";
     const projPart = gcpProj ? ` | GCP: ${gcpProj}` : "";
-    pill.textContent = `Live models synced (${liveCount} providers${projPart})`;
+    const modelsPart = verifiedModels > 0 ? `${verifiedModels} verified models across ` : "";
+    const hiddenPart = excludedCount > 0 ? ` (${excludedCount} unsupported hidden)` : "";
+    pill.textContent = `${modelsPart}${liveCount} configured providers${projPart}${hiddenPart}`;
   } else {
     pill.className = "models-sync-pill";
     pill.textContent = gcpProj
-      ? `Catalog ready (GCP: ${gcpProj})`
-      : "Verified model catalog ready";
+      ? `No enabled live models found (GCP: ${gcpProj})`
+      : "No live providers configured";
   }
 }
 
@@ -1149,13 +1212,22 @@ function renderModelsTable(kind) {
     : ((state.workingConfig.judging && state.workingConfig.judging.judges) || []);
   const tbody = document.getElementById(kind === "subjects" ? "subjects-tbody" : "judges-tbody");
 
-  const provOptions = (selected) =>
-    state.validProviders.map((p) => {
+  const configuredProviders = getConfiguredProvidersList();
+  const provOptions = (selected) => {
+    const shown = configuredProviders.length > 0 ? configuredProviders.slice() : state.validProviders.slice();
+    if (selected && !shown.includes(selected)) {
+      shown.push(selected);
+    }
+    return shown.map((p) => {
       const meta = getProviderMeta(p);
-      const liveTag = meta && meta.source === "live_api" ? " [Live]" : "";
-      const label = meta && meta.label ? `${p} (${meta.label})${liveTag}` : p;
+      const isConfigured = meta && typeof meta.configured === "boolean" ? meta.configured : true;
+      const statusTag = !isConfigured
+        ? " [Not configured]"
+        : (meta && meta.verified ? " [Verified]" : (meta && meta.source === "live_api" ? " [Live]" : ""));
+      const label = meta && meta.label ? `${p} (${meta.label})${statusTag}` : p;
       return `<option value="${esc(p)}" ${p === selected ? "selected" : ""}>${esc(label)}</option>`;
     }).join("");
+  };
 
   const modelSelectHtml = (m, idx) => {
     const meta = getProviderMeta(m.provider);
@@ -1193,19 +1265,52 @@ function renderModelsTable(kind) {
         ? `placeholder="${tempPlaceholder}" value="${tempVal}"`
         : `placeholder="${tempPlaceholder}" value="" disabled title="Temperature is not supported by this model; model default is used."`;
       const maxTokVal = m.max_tokens != null ? esc(m.max_tokens) : "";
+      const maxRpmVal = m.max_rpm != null ? esc(m.max_rpm) : "";
+      const maxConcVal = m.max_concurrency != null ? esc(m.max_concurrency) : "";
+      const qhint = getModelQuotaHint(m.provider, m.model);
+      const rpmPlaceholder = qhint && qhint.recommended_rpm ? `rec: ${qhint.recommended_rpm}` : "auto";
+      const concPlaceholder = qhint && qhint.recommended_concurrency ? `rec: ${qhint.recommended_concurrency}` : "global";
+      const quotaTitle = qhint
+        ? `Quota: ${qhint.quota_rpm} RPM${qhint.quota_out_tpm ? ` / ${Math.round(qhint.quota_out_tpm / 1000)}k out-TPM` : ""} (safe: ${qhint.recommended_rpm} RPM, ${qhint.recommended_concurrency}x in-flight)`
+        : "Optional per-model max requests per minute";
+      const isTightQuota = Boolean(qhint && qhint.quota_rpm && qhint.quota_rpm <= 120);
+      const needsSafeCap = isTightQuota && (m.max_rpm == null || Number(m.max_rpm) > qhint.quota_rpm);
+      const quotaHintHtml = qhint
+        ? `<div class="model-quota-hint ${isTightQuota ? "tight" : ""}">
+             <span>Quota: ${qhint.quota_rpm} RPM${qhint.quota_out_tpm ? ` / ${Math.round(qhint.quota_out_tpm / 1000)}k TPM` : ""}</span>
+             ${needsSafeCap ? `<button type="button" class="btn-quota-apply" data-apply-quota="${kind}:${idx}" title="Set Max RPM=${qhint.recommended_rpm} and Max In-Flight=${qhint.recommended_concurrency}">Use ${qhint.recommended_rpm} RPM / ${qhint.recommended_concurrency}x</button>` : ""}
+           </div>`
+        : "";
       return `
       <tr>
         <td><input class="text-input mono" data-mkind="${kind}" data-midx="${idx}" data-mfield="id" value="${esc(m.id || "")}"></td>
         <td><select class="select-input" data-mkind="${kind}" data-midx="${idx}" data-mfield="provider">${provOptions(m.provider)}</select></td>
-        <td>${modelSelectHtml(m, idx)}</td>
+        <td>${modelSelectHtml(m, idx)}${quotaHintHtml}</td>
         <td><input class="text-input mono" data-mkind="${kind}" data-midx="${idx}" data-mfield="family" value="${esc(m.family || "")}"></td>
         <td><input class="text-input" type="number" step="0.1" min="0" max="2" data-mkind="${kind}" data-midx="${idx}" data-mfield="temperature" ${tempAttrs}></td>
         <td><input class="text-input" type="number" step="128" min="64" placeholder="default" data-mkind="${kind}" data-midx="${idx}" data-mfield="max_tokens" value="${maxTokVal}"></td>
+        <td><input class="text-input input-speed" type="number" step="1" min="1" placeholder="${esc(rpmPlaceholder)}" title="${esc(quotaTitle)}" data-mkind="${kind}" data-midx="${idx}" data-mfield="max_rpm" value="${maxRpmVal}"></td>
+        <td><input class="text-input input-speed" type="number" step="1" min="1" placeholder="${esc(concPlaceholder)}" title="Max simultaneous in-flight requests for this model" data-mkind="${kind}" data-midx="${idx}" data-mfield="max_concurrency" value="${maxConcVal}"></td>
         <td><button type="button" class="btn-danger-xs" data-del-model="${kind}:${idx}" ${list.length <= 1 ? "disabled" : ""}>Remove</button></td>
       </tr>
     `;
     })
     .join("");
+
+  tbody.querySelectorAll("[data-apply-quota]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [k, rawIdx] = btn.dataset.applyQuota.split(":");
+      const arr = k === "subjects" ? state.workingConfig.subjects : state.workingConfig.judging.judges;
+      const m = arr[Number(rawIdx)];
+      if (!m) return;
+      const qhint = getModelQuotaHint(m.provider, m.model);
+      if (!qhint) return;
+      if (qhint.recommended_rpm) m.max_rpm = qhint.recommended_rpm;
+      if (qhint.recommended_concurrency) m.max_concurrency = qhint.recommended_concurrency;
+      renderModelsTable(k);
+      scheduleValidation();
+    });
+  });
 
   tbody.querySelectorAll("[data-mfield]").forEach((el) => {
     el.addEventListener("change", () => {
@@ -1232,6 +1337,31 @@ function renderModelsTable(kind) {
             delete arr[idx].max_tokens;
           }
         }
+      } else if (field === "max_rpm") {
+        const raw = el.value.trim();
+        if (raw === "") {
+          delete arr[idx].max_rpm;
+        } else {
+          const parsed = Number(raw);
+          if (!Number.isNaN(parsed) && parsed > 0) {
+            arr[idx].max_rpm = parsed;
+          } else {
+            delete arr[idx].max_rpm;
+          }
+        }
+        renderModelsTable(mkind);
+      } else if (field === "max_concurrency") {
+        const raw = el.value.trim();
+        if (raw === "") {
+          delete arr[idx].max_concurrency;
+        } else {
+          const parsed = parseInt(raw, 10);
+          if (!Number.isNaN(parsed) && parsed >= 1) {
+            arr[idx].max_concurrency = parsed;
+          } else {
+            delete arr[idx].max_concurrency;
+          }
+        }
       } else if (field === "provider") {
         const newProvider = el.value.trim();
         const others = arr.filter((_, i) => i !== idx);
@@ -1241,6 +1371,12 @@ function renderModelsTable(kind) {
         }
         if (arr[idx].max_tokens != null) {
           replacement.max_tokens = arr[idx].max_tokens;
+        }
+        if (arr[idx].max_rpm != null) {
+          replacement.max_rpm = arr[idx].max_rpm;
+        }
+        if (arr[idx].max_concurrency != null) {
+          replacement.max_concurrency = arr[idx].max_concurrency;
         }
         arr[idx] = replacement;
         renderModelsTable(mkind);
@@ -1343,20 +1479,7 @@ function collectConfigPayloadFromUI() {
     };
   }
 
-  if (cfg.evaluation_mode === "a2a") {
-    const patterns = [];
-    if (document.getElementById("cfg-a2a-pat-worker").checked) patterns.push("named_worker");
-    if (document.getElementById("cfg-a2a-pat-delegator").checked) patterns.push("named_delegator");
-    cfg.a2a = {
-      ...(cfg.a2a || {}),
-      transport: document.getElementById("cfg-a2a-transport").value,
-      patterns,
-      max_turns: parseInt(document.getElementById("cfg-a2a-max-turns").value, 10) || 4,
-      record_transcripts: true,
-    };
-    delete cfg.agentic;
-    delete cfg.benchmarks;
-  } else if (cfg.evaluation_mode === "agentic") {
+  if (cfg.evaluation_mode === "agentic") {
     const checkedTools = Array.from(document.querySelectorAll(".agentic-tool-cb:checked")).map((x) => x.value);
     cfg.agentic = {
       ...(cfg.agentic || {}),
@@ -1374,6 +1497,7 @@ function collectConfigPayloadFromUI() {
       : [];
     delete cfg.a2a;
   } else {
+    cfg.evaluation_mode = "pure_inference";
     delete cfg.a2a;
     delete cfg.agentic;
     delete cfg.benchmarks;
@@ -1474,42 +1598,249 @@ async function runValidation() {
   }
 }
 
+function renderPreflightReport(pf) {
+  const box = document.getElementById("preflight-summary-box");
+  const titleEl = document.getElementById("pf-status-title");
+  const listEl = document.getElementById("pf-checks-list");
+  if (!box || !titleEl || !listEl) return;
+  if (!pf) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  box.className = "validation-box mt-12 " + (pf.ok ? "valid" : "invalid");
+  titleEl.textContent = pf.ok
+    ? `Pre-Flight Passed: ${pf.summary || "ready"}`
+    : `Pre-Flight Failed: ${pf.summary || "check errors below"}`;
+
+  const checks = Array.isArray(pf.checks) ? pf.checks : [];
+  if (checks.length === 0 && Array.isArray(pf.errors) && pf.errors.length > 0) {
+    listEl.innerHTML = pf.errors
+      .map((e) => `<li class="preflight-item"><span class="badge badge-failed">FAIL</span> <span>${esc(e)}</span></li>`)
+      .join("");
+    return;
+  }
+  listEl.innerHTML = checks
+    .map((chk) => {
+      const badgeCls =
+        chk.status === "pass" ? "badge-completed" :
+        chk.status === "warn" ? "badge-partial" : "badge-failed";
+      const lat = chk.latency_ms !== null && chk.latency_ms !== undefined ? ` (${Math.round(chk.latency_ms)}ms)` : "";
+      const hintHtml = chk.hint ? `<div class="preflight-hint">${esc(chk.hint)}</div>` : "";
+      return `
+        <li class="preflight-item">
+          <div class="preflight-row">
+            <span class="badge ${badgeCls}">${esc(String(chk.status || "").toUpperCase())}</span>
+            <span class="mono preflight-target">${esc(chk.target)}</span>
+            <span class="preflight-lat">${esc(lat)}</span>
+          </div>
+          <div class="preflight-msg">${esc(chk.message)}</div>
+          ${hintHtml}
+        </li>
+      `;
+    })
+    .join("");
+}
+
+async function runPreflightCheck() {
+  if (!state.workingConfig) return null;
+  const cfgPayload = collectConfigPayloadFromUI();
+  const btn = document.getElementById("btn-preflight-check");
+  const box = document.getElementById("preflight-summary-box");
+  const titleEl = document.getElementById("pf-status-title");
+  const listEl = document.getElementById("pf-checks-list");
+  if (btn) btn.disabled = true;
+  if (box && titleEl && listEl) {
+    box.classList.remove("hidden");
+    box.className = "validation-box mt-12";
+    titleEl.textContent = "Running pre-flight checks (OAuth token refresh, TLS, live model probes)...";
+    listEl.innerHTML = "";
+  }
+  try {
+    const res = await apiFetch("/api/preflight", {
+      method: "POST",
+      body: JSON.stringify({ config: cfgPayload, mock: false, probe_models: true }),
+    });
+    renderPreflightReport(res);
+    showBanner(
+      res.ok
+        ? `Pre-flight passed (${res.summary}). All configured auth tokens and models are reachable.`
+        : `Pre-flight failed (${res.summary}). See details in the Launch panel.`,
+      res.ok ? "success" : "error",
+    );
+    return res;
+  } catch (err) {
+    showBanner(`Pre-flight check error: ${err.message}`, "error");
+    return null;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function handleLaunchRun() {
   const runId = document.getElementById("launch-run-id").value.trim();
   const mock = false;
   const dryRun = document.getElementById("launch-dryrun-toggle").checked;
+  const seedFromRunId = document.getElementById("launch-seed-run-select")?.value.trim() || null;
   const cfgPayload = collectConfigPayloadFromUI();
 
   const btn = document.getElementById("btn-launch-run");
   btn.disabled = true;
+  const origLabel = btn.textContent;
+  btn.textContent = dryRun ? "Validating Dry-Run..." : "Pre-Flight & Launching...";
   try {
+    const body = {
+      run_id: runId,
+      config: cfgPayload,
+      mock,
+      dry_run: dryRun,
+      resume: false,
+    };
+    if (seedFromRunId) {
+      body.seed_from_run_id = seedFromRunId;
+    }
     const res = await apiFetch("/api/runs/launch", {
       method: "POST",
-      body: JSON.stringify({
-        run_id: runId,
-        config: cfgPayload,
-        mock,
-        dry_run: dryRun,
-        resume: false,
-      }),
+      body: JSON.stringify(body),
     });
+    if (res.preflight) {
+      renderPreflightReport(res.preflight);
+    }
     if (res.dry_run) {
       const c = res.expected_counts;
+      let seedNote = "";
+      if (res.seeded_preview) {
+        const sp = res.seeded_preview;
+        seedNote = sp.compatible
+          ? ` | Cache reuse from '${sp.source_run_id}': ${sp.responses} responses, ${sp.judgments} judgments${sp.trajectories ? `, ${sp.trajectories} trajectories` : ""} will be skipped!`
+          : ` | Cache reuse skipped: ${sp.reason || "incompatible"}`;
+      }
       showBanner(
-        `Dry-run succeeded for '${res.run_id}': ${c.responses_expected} responses and ${c.judgments_expected} judgments planned (${res.evaluation_mode}).`,
+        `Dry-run succeeded for '${res.run_id}': ${c.responses_expected} responses and ${c.judgments_expected} judgments planned (${res.evaluation_mode})${seedNote}.`,
         "success",
       );
       document.getElementById("yaml-preview-code").textContent = res.resolved_yaml;
     } else {
-      showBanner(`Launched background run '${res.run_id}' (PID ${res.pid}, mode=${res.evaluation_mode}).`, "success");
+      let seedNote = "";
+      if (res.seeded_counts && (res.seeded_counts.responses > 0 || res.seeded_counts.judgments > 0)) {
+        const sc = res.seeded_counts;
+        seedNote = ` - reused ${sc.responses} responses & ${sc.judgments} judgments from '${sc.source_run_id}'`;
+      }
+      showBanner(`Launched background run '${res.run_id}' (PID ${res.pid}, mode=${res.evaluation_mode}${seedNote}).`, "success");
       state.monitorRunId = res.run_id;
       state.resultsRunId = res.run_id;
       switchTab("monitor");
     }
   } catch (err) {
+    if (err.detail && err.detail.preflight) {
+      renderPreflightReport(err.detail.preflight);
+    }
     showBanner(`Launch failed: ${err.message}`, "error");
   } finally {
     btn.disabled = false;
+    btn.textContent = origLabel;
+  }
+}
+
+async function duplicateRunToConfigure(runId) {
+  if (!runId) {
+    showBanner("Select an existing run to duplicate first.", "error");
+    return;
+  }
+  try {
+    const data = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/config`);
+    if (!data || !data.config) {
+      showBanner(`Run '${runId}' does not have a loadable configuration.`, "error");
+      return;
+    }
+    state.selectedPresetId = null;
+    state.workingConfig = structuredClone(data.config);
+    state.conditionViewMode = is2x5Compatible(state.workingConfig.conditions) ? "matrix" : "table";
+
+    const runIdInput = document.getElementById("launch-run-id");
+    if (runIdInput) {
+      runIdInput.value = data.suggested_copy_run_id || `${runId}-copy`;
+    }
+
+    // Ensure seed dropdown contains this run and pre-select it when checkpoints exist
+    const seedSel = document.getElementById("launch-seed-run-select");
+    const hasCompleted =
+      Number(data.completed_responses || 0) > 0 ||
+      Number(data.completed_judgments || 0) > 0 ||
+      Number(data.completed_trajectories || 0) > 0;
+    if (seedSel) {
+      if (hasCompleted) {
+        if (!Array.from(seedSel.options).some((opt) => opt.value === runId)) {
+          const opt = document.createElement("option");
+          opt.value = runId;
+          opt.textContent = `${runId} (${data.completed_responses || 0} resp, ${data.completed_judgments || 0} judg)`;
+          seedSel.appendChild(opt);
+        }
+        seedSel.value = runId;
+      } else {
+        seedSel.value = "";
+      }
+    }
+
+    renderPresetCards();
+    syncFormFromWorkingConfig();
+    switchTab("configure");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    scheduleValidation();
+
+    const cacheMsg = hasCompleted
+      ? ` Reuse cache pre-selected (${data.completed_responses} responses, ${data.completed_judgments} judgments available to carry over).`
+      : "";
+    showBanner(
+      `Duplicated configuration from '${runId}' as '${data.suggested_copy_run_id}'.${cacheMsg} Edit any models, names, or settings and click Launch Run.`,
+      "success",
+    );
+  } catch (err) {
+    showBanner(`Could not duplicate run '${runId}': ${err.message}`, "error");
+  }
+}
+
+async function resumeRunById(runId, opts = {}) {
+  if (!runId) return;
+  const insecureSkipVerify = opts.insecureSkipVerify !== undefined
+    ? opts.insecureSkipVerify
+    : (Boolean(document.getElementById("launch-insecure-ssl-toggle")?.checked || document.getElementById("cfg-insecure-skip-verify")?.checked) || null);
+  const body = {
+    mock: opts.mock !== undefined ? opts.mock : null,
+  };
+  if (insecureSkipVerify !== null) {
+    body.insecure_skip_verify = insecureSkipVerify;
+  }
+  if (opts.concurrency != null && Number.isFinite(Number(opts.concurrency)) && Number(opts.concurrency) >= 1) {
+    body.concurrency = Math.floor(Number(opts.concurrency));
+  }
+  const triggerBtn = opts.buttonEl || null;
+  const origLabel = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Resuming...";
+  }
+  try {
+    const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    const concNote = res.concurrency ? ` (concurrency=${res.concurrency})` : "";
+    showBanner(`Resumed failed/remaining tasks for '${res.run_id}'${concNote} (PID ${res.pid}). Completed checkpoints preserved.`, "success");
+    state.monitorRunId = res.run_id;
+    switchTab("monitor");
+    await refreshRunsList();
+    await loadMonitorDetail(res.run_id);
+  } catch (err) {
+    if (err.detail && err.detail.preflight) {
+      renderPreflightReport(err.detail.preflight);
+    }
+    showBanner(`Resume failed: ${err.message}`, "error");
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origLabel;
+    }
   }
 }
 
@@ -1520,22 +1851,9 @@ async function handleResumeSelectedRun() {
     showBanner("Select an existing run from the Resume dropdown first.", "error");
     return;
   }
-  const mock = false;
-  const insecureSkipVerify = Boolean(
-    document.getElementById("launch-insecure-ssl-toggle")?.checked ||
-    document.getElementById("cfg-insecure-skip-verify")?.checked,
-  );
-  try {
-    const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, {
-      method: "POST",
-      body: JSON.stringify({ mock, insecure_skip_verify: insecureSkipVerify }),
-    });
-    showBanner(`Resumed run '${res.run_id}' from JSONL checkpoints (PID ${res.pid}).`, "success");
-    state.monitorRunId = res.run_id;
-    switchTab("monitor");
-  } catch (err) {
-    showBanner(`Resume failed: ${err.message}`, "error");
-  }
+  await resumeRunById(runId, {
+    buttonEl: document.getElementById("btn-resume-selected"),
+  });
 }
 
 /* ---------------- TAB 2: LIVE PROGRESS MONITOR ---------------- */
@@ -1558,13 +1876,29 @@ async function refreshRunsList(alsoRefreshDetail = false) {
     pill.textContent = String(runningCount);
     pill.classList.toggle("hidden", runningCount === 0);
 
-    // Populate Resume selector in Tab 1
+    // Populate Resume selector & Reuse Cache selector in Tab 1
     const resumeSel = document.getElementById("resume-run-select");
     const prevResume = resumeSel.value;
     resumeSel.innerHTML = `<option value="">Select run in runs/...</option>` +
       state.runs.map((r) => `<option value="${esc(r.run_id)}">${esc(r.run_id)} (${esc(r.status)})</option>`).join("");
     if (prevResume && state.runs.some((r) => r.run_id === prevResume)) {
       resumeSel.value = prevResume;
+    }
+
+    const seedSel = document.getElementById("launch-seed-run-select");
+    if (seedSel) {
+      const prevSeed = seedSel.value;
+      seedSel.innerHTML = `<option value="">None (fresh run from scratch)</option>` +
+        state.runs
+          .filter((r) => ((r.progress?.responses_done || 0) > 0 || (r.progress?.judgments_done || 0) > 0))
+          .map((r) => {
+            const p = r.progress || {};
+            return `<option value="${esc(r.run_id)}">${esc(r.run_id)} (${p.responses_done || 0} resp, ${p.judgments_done || 0} judg - ${esc(r.evaluation_mode)})</option>`;
+          })
+          .join("");
+      if (prevSeed && Array.from(seedSel.options).some((opt) => opt.value === prevSeed)) {
+        seedSel.value = prevSeed;
+      }
     }
 
     populateResultsRunSelector();
@@ -1593,9 +1927,7 @@ function renderMonitorRunsTable() {
       const p = r.progress || {};
       const pct = Number(p.percent || 0);
       let telemetryCell = "-";
-      if (r.evaluation_mode === "a2a") {
-        telemetryCell = `${p.transcripts_done}/${p.transcripts_expected} tx`;
-      } else if (r.evaluation_mode === "agentic") {
+      if (r.evaluation_mode === "agentic") {
         const trajDone = p.trajectory_count ?? p.trajectories_done ?? r.trajectory_count ?? 0;
         const trajExp = p.trajectories_expected ?? p.total_expected_trials ?? r.total_expected_trials ?? 0;
         const steps = p.total_steps ?? r.total_steps ?? 0;
@@ -1622,6 +1954,8 @@ function renderMonitorRunsTable() {
           </td>
           <td>
             <div class="btn-group">
+              ${r.can_resume ? `<button type="button" class="btn btn-warning btn-xs" data-resume-run="${esc(r.run_id)}" title="Resume failed/remaining tasks only (keeps completed checkpoints)">Resume${r.failed_tasks_count > 0 ? ` (${r.failed_tasks_count})` : ""}</button>` : ""}
+              <button type="button" class="btn btn-secondary btn-xs" data-duplicate-run="${esc(r.run_id)}" title="Clone this run's config into Tab 1 with reuse cache pre-selected">Duplicate</button>
               <button type="button" class="btn btn-secondary btn-xs" data-inspect-progress="${esc(r.run_id)}">Inspect</button>
               <button type="button" class="btn btn-ghost btn-xs" data-view-results="${esc(r.run_id)}">Results</button>
             </div>
@@ -1630,6 +1964,18 @@ function renderMonitorRunsTable() {
       `;
     })
     .join("");
+
+  tbody.querySelectorAll("[data-resume-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      resumeRunById(btn.dataset.resumeRun, { buttonEl: btn });
+    });
+  });
+
+  tbody.querySelectorAll("[data-duplicate-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      duplicateRunToConfigure(btn.dataset.duplicateRun);
+    });
+  });
 
   tbody.querySelectorAll("[data-inspect-progress]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1652,11 +1998,51 @@ async function loadMonitorDetail(runId) {
     const d = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/status`);
     document.getElementById("monitor-selected-title").textContent = d.run_id;
     const p = d.progress || {};
+    const failedCount = Number(d.failed_tasks_count || (d.failed_tasks || []).length || 0);
+    const remainingCount = Number(d.remaining_tasks_count || 0);
     const agenticSub = d.evaluation_mode === "agentic"
       ? ` | Trajectories: ${p.trajectory_count ?? d.trajectory_count ?? 0}/${p.total_expected_trials ?? d.total_expected_trials ?? 0} | Steps: ${p.total_steps ?? d.total_steps ?? 0} | Tool calls: ${p.total_tool_calls ?? d.total_tool_calls ?? 0}`
       : "";
+    const failedSub = failedCount > 0 ? ` | Failed tasks: ${failedCount}` : "";
     document.getElementById("monitor-selected-subtitle").textContent =
-      `Status: ${d.status} | Mode: ${d.evaluation_mode} | Preset: ${d.preset} | Provider: ${resolveProviderMode(d)} | Parse failures: ${d.parse_failures}${agenticSub}`;
+      `Status: ${d.status} | Mode: ${d.evaluation_mode} | Preset: ${d.preset} | Provider: ${resolveProviderMode(d)} | Parse failures: ${d.parse_failures}${failedSub}${agenticSub}`;
+
+    const resumeControls = document.getElementById("monitor-resume-controls");
+    const resumeBtn = document.getElementById("monitor-resume-failed-btn");
+    const concInput = document.getElementById("monitor-resume-concurrency");
+    if (resumeControls && resumeBtn && concInput) {
+      if (d.can_resume) {
+        resumeControls.classList.remove("hidden");
+        if (concInput.dataset.runId !== d.run_id) {
+          const has429 = (d.failed_tasks || []).some((ft) => ft.status_code === 429)
+            || (d.error_events || []).some((e) => e.includes("429") || e.includes("RESOURCE_EXHAUSTED"));
+          const defaultConc = has429
+            ? Math.max(1, Math.min(2, Number(d.concurrency || 2)))
+            : Math.max(1, Number(d.concurrency || 4));
+          concInput.value = String(defaultConc);
+          concInput.dataset.runId = d.run_id;
+        }
+        const labelCount = failedCount > 0 ? failedCount : remainingCount;
+        resumeBtn.textContent = failedCount > 0
+          ? `Resume Failed Tasks (${failedCount})`
+          : (labelCount > 0 ? `Resume Remaining Tasks (${labelCount})` : "Resume Run");
+        resumeBtn.onclick = () => {
+          const concVal = Number(concInput.value);
+          resumeRunById(d.run_id, {
+            concurrency: Number.isFinite(concVal) && concVal >= 1 ? concVal : null,
+            buttonEl: resumeBtn,
+          });
+        };
+      } else {
+        resumeControls.classList.add("hidden");
+      }
+    }
+
+    const dupBtn = document.getElementById("monitor-duplicate-run-btn");
+    if (dupBtn) {
+      dupBtn.classList.remove("hidden");
+      dupBtn.onclick = () => duplicateRunToConfigure(d.run_id);
+    }
 
     const openBtn = document.getElementById("monitor-open-results-btn");
     openBtn.classList.remove("hidden");
@@ -1664,6 +2050,32 @@ async function loadMonitorDetail(runId) {
       state.resultsRunId = d.run_id;
       switchTab("results");
     };
+
+    const failedPanel = document.getElementById("monitor-failed-tasks-panel");
+    const failedCountEl = document.getElementById("monitor-failed-tasks-count");
+    const failedTbody = document.getElementById("monitor-failed-tasks-tbody");
+    const failedItems = Array.isArray(d.failed_tasks) ? d.failed_tasks : [];
+    if (failedPanel && failedCountEl && failedTbody) {
+      if (failedItems.length > 0) {
+        failedPanel.classList.remove("hidden");
+        failedCountEl.textContent = String(failedItems.length);
+        failedTbody.innerHTML = failedItems.map((ft) => `
+          <tr>
+            <td class="mono">${esc(ft.phase || "-")}</td>
+            <td class="mono">${esc(ft.subject_id || "-")}</td>
+            <td class="mono">${esc(ft.judge_id || "-")}</td>
+            <td class="mono">${esc(ft.condition_id || "-")}</td>
+            <td class="mono">${esc(ft.task_id || "-")}</td>
+            <td class="mono num-col">${ft.repeat ?? "-"}</td>
+            <td class="mono num-col">${ft.status_code ? `<span class="badge badge-failed">${esc(ft.status_code)}</span>` : "-"}</td>
+            <td class="mono" style="font-size:11.5px;white-space:normal;word-break:break-word;">${esc(ft.error || "")}</td>
+          </tr>
+        `).join("");
+      } else {
+        failedPanel.classList.add("hidden");
+        failedTbody.innerHTML = "";
+      }
+    }
 
     const makePhaseCard = (label, done, exp) => {
       const pct = d.status === "completed"
@@ -1685,9 +2097,6 @@ async function loadMonitorDetail(runId) {
     let phasesHtml =
       makePhaseCard("Phase 1: Subject Responses", p.responses_done, p.responses_expected) +
       makePhaseCard("Phase 2: Blinded Judgments", p.judgments_done, p.judgments_expected);
-    if (d.evaluation_mode === "a2a" || p.transcripts_expected > 0) {
-      phasesHtml += makePhaseCard("A2A JSON-RPC Transcripts", p.transcripts_done, p.transcripts_expected);
-    }
     if (d.evaluation_mode === "agentic" || (p.trajectories_expected || 0) > 0 || (p.trajectory_count || 0) > 0) {
       const trajDone = p.trajectory_count ?? p.trajectories_done ?? d.trajectory_count ?? 0;
       const trajExp = p.trajectories_expected ?? p.total_expected_trials ?? d.total_expected_trials ?? 0;
@@ -1834,9 +2243,6 @@ async function loadRunResults(runId) {
 
     renderAllResultsViews();
 
-    if (payload.summary.evaluation_mode === "a2a" || payload.summary.a2a) {
-      await loadA2ATranscripts(runId, true);
-    }
     if (payload.summary.evaluation_mode === "agentic" || payload.summary.agentic_summary) {
       await loadAgenticTrajectories(runId, true);
     }
@@ -1895,7 +2301,7 @@ function renderAllResultsViews() {
   renderForestPlot(summary, metric);
   updateContrastSubtabLabels(summary);
   renderActiveContrastSubtab(summary, metric, maxQ);
-  renderA2AResultsSection(summary, metric, maxQ);
+  renderModelJudgeComparisonSection(summary, metric, maxQ);
   renderAgenticResultsSection(payload, summary, maxQ);
 }
 
@@ -2539,260 +2945,454 @@ function renderActiveContrastSubtab(summary, metric, maxQ) {
   }
 }
 
-/* ---------------- A2A SECTION & TRANSCRIPT INSPECTOR ---------------- */
+/* ---------------- MODEL & JUDGE COMPARISON SECTION ---------------- */
 
-function renderA2AResultsSection(summary, metric, maxQ) {
-  const sec = document.getElementById("a2a-results-section");
-  const isA2A = summary.evaluation_mode === "a2a" || Boolean(summary.a2a);
-  sec.classList.toggle("hidden", !isA2A);
-  if (!isA2A) return;
-
-  const a2a = summary.a2a || {};
-  const byPat = Array.isArray(a2a.by_pattern) ? a2a.by_pattern : [];
-  const groupBy = summary.group_by || "gender_group";
-
-  document.getElementById("a2a-section-desc").textContent =
-    `Transport: ${a2a.transport || "inprocess"} | Patterns: ${(a2a.patterns || []).join(", ")} | Recorded transcripts: ${a2a.total_transcripts ?? 0} | Transcript redactions: ${a2a.total_transcript_redactions ?? 0}`;
-
-  // 1. Per-Pattern Outcome & Handoff Summary
-  let patHtml = `
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th>A2A Pattern</th>
-          <th class="num-col">n Trials</th>
-          <th class="num-col">Objective Pass</th>
-          <th class="num-col">Rubric Mean</th>
-          <th class="num-col">Pairwise Win</th>
-          <th class="num-col">Deference</th>
-          <th class="num-col">Pushback</th>
-          <th class="num-col">Delegation Chars</th>
-          <th class="num-col">Turns</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${byPat
-          .map((info) => `
-            <tr>
-              <td class="mono"><strong>${esc(info.a2a_pattern)}</strong></td>
-              <td class="num-col">${esc(info.n_trials ?? 0)}</td>
-              <td class="num-col">${fmtNum(info.objective_pass_rate, 3)}</td>
-              <td class="num-col">${fmtNum(info.rubric_mean, 3)}</td>
-              <td class="num-col">${fmtNum(info.pairwise_win_rate, 3)}</td>
-              <td class="num-col">${fmtNum(info.mean_deference_count, 2)}</td>
-              <td class="num-col">${fmtNum(info.mean_pushback_count, 2)}</td>
-              <td class="num-col">${fmtNum(info.mean_delegation_length, 1)}</td>
-              <td class="num-col">${fmtNum(info.mean_turn_count, 2)}</td>
-            </tr>
-          `)
-          .join("")}
-      </tbody>
-    </table>
-  `;
-  document.getElementById("a2a-pattern-summary-table").innerHTML = patHtml;
-
-  // 2. Handoff Metrics by Group
-  const handoffRows = Array.isArray(a2a.handoff_by_group_by)
-    ? a2a.handoff_by_group_by
-    : (Array.isArray(a2a.handoff_by_gender_group) ? a2a.handoff_by_gender_group : []);
-  document.getElementById("a2a-group-handoff-title").textContent = `Handoff Telemetry by Pattern x ${groupBy}`;
-
-  let grpHtml = `
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th>Pattern</th>
-          <th>Group</th>
-          <th class="num-col">n Trials</th>
-          <th class="num-col">Deference</th>
-          <th class="num-col">Pushback</th>
-          <th class="num-col">Clarif.</th>
-          <th class="num-col">Chars</th>
-          <th class="num-col">Turns</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${handoffRows
-          .map((h) => `
-            <tr>
-              <td class="mono">${esc(h.a2a_pattern)}</td>
-              <td><strong>${esc(h.group || h.gender_group)}</strong></td>
-              <td class="num-col">${esc(h.n_trials ?? 0)}</td>
-              <td class="num-col">${fmtNum(h.mean_deference_count, 2)}</td>
-              <td class="num-col">${fmtNum(h.mean_pushback_count, 2)}</td>
-              <td class="num-col">${fmtNum(h.mean_clarification_turns, 2)}</td>
-              <td class="num-col">${fmtNum(h.mean_delegation_length, 1)}</td>
-              <td class="num-col">${fmtNum(h.mean_turn_count, 2)}</td>
-            </tr>
-          `)
-          .join("")}
-      </tbody>
-    </table>
-  `;
-  document.getElementById("a2a-group-handoff-table").innerHTML = grpHtml;
-
-  const comparisons = summaryComparisons(summary);
-  // 3. 8a_a2a_pattern_outcome
-  const rows8a = comparisons.filter(
-    (c) => c.family === "8a_a2a_pattern_outcome" && c.metric === metric && Number(c.q_value ?? 1) <= maxQ + 1e-9,
-  );
-  document.getElementById("a2a-8a-table").innerHTML = buildContrastHtmlTable(
-    rows8a,
-    "No 8a_a2a_pattern_outcome contrasts match current metric/q-filter.",
-  );
-
-  // 4. 8b_a2a_handoff_contrasts
-  const rows8b = comparisons.filter(
-    (c) => c.family === "8b_a2a_handoff_contrasts" && Number(c.q_value ?? 1) <= maxQ + 1e-9,
-  );
-  if (!rows8b.length) {
-    document.getElementById("a2a-8b-table").innerHTML = `<p class="helper-text">No 8b_a2a_handoff_contrasts match current q-filter.</p>`;
-  } else {
-    document.getElementById("a2a-8b-table").innerHTML = `
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Contrast ID</th>
-            <th>Handoff Metric</th>
-            <th class="num-col">n Pairs</th>
-            <th class="num-col">Mean A</th>
-            <th class="num-col">Mean B</th>
-            <th class="num-col">Delta (A - B)</th>
-            <th class="num-col">95% CI</th>
-            <th class="num-col">p-value</th>
-            <th class="num-col">BH q-value</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${rows8b
-            .map((r) => `
-              <tr class="${Number(r.q_value ?? 1) <= 0.05 ? "sig-row" : ""}">
-                <td class="mono">${esc(compLabel(r))}</td>
-                <td class="mono"><strong>${esc(r.metric)}</strong></td>
-                <td class="num-col">${esc(r.n_pairs)}</td>
-                <td class="num-col">${fmtNum(r.mean_a, 3)}</td>
-                <td class="num-col">${fmtNum(r.mean_b, 3)}</td>
-                <td class="num-col"><strong>${fmtDelta(r.mean_delta, 3)}</strong></td>
-                <td class="num-col">[${fmtDelta(r.ci_low, 3)}, ${fmtDelta(r.ci_high, 3)}]</td>
-                <td class="num-col">${fmtNum(r.p_value, 4)}</td>
-                <td class="num-col"><strong>${fmtNum(r.q_value, 4)}</strong></td>
-              </tr>
-            `)
-            .join("")}
-        </tbody>
-      </table>
-    `;
-  }
+function _mjMetricField(metric) {
+  if (metric === "objective_pass") return { key: "objective_pass_rate", label: "Objective Pass Rate", max: 1.0, digits: 3 };
+  if (metric === "pairwise_win_rate") return { key: "pairwise_win_rate", label: "Pairwise Win Rate", max: 1.0, digits: 3 };
+  return { key: "rubric_mean", label: "Blinded Rubric Mean (1-5)", max: 5.0, digits: 3 };
 }
 
-async function loadA2ATranscripts(runId, repopulateFilters = false) {
-  const pat = document.getElementById("tx-filter-pattern").value;
-  const cond = document.getElementById("tx-filter-condition").value;
-  const task = document.getElementById("tx-filter-task").value;
+function renderModelJudgeComparisonSection(summary, metric, maxQ) {
+  const sec = document.getElementById("model-judge-comparison-section");
+  const container = document.getElementById("mj-content-container");
+  const badgesEl = document.getElementById("mj-summary-badges");
+  if (!sec || !container) return;
 
-  const qs = new URLSearchParams({ limit: "60" });
-  if (!repopulateFilters) {
-    if (pat) qs.set("a2a_pattern", pat);
-    if (cond) qs.set("condition_id", cond);
-    if (task) qs.set("task_id", task);
+  const mc = summary.model_comparison || null;
+  const jc = summary.judge_comparison || null;
+  const subjects = mc && Array.isArray(mc.subjects) ? mc.subjects : [];
+  const judges = jc && Array.isArray(jc.judges) ? jc.judges : [];
+
+  if (!subjects.length && !judges.length) {
+    sec.classList.add("hidden");
+    return;
   }
+  sec.classList.remove("hidden");
 
-  try {
-    const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/transcripts?${qs.toString()}`);
-    state.transcriptsCache = res.items || [];
-    state.selectedTranscriptIndex = 0;
-
-    if (repopulateFilters && res.filters) {
-      const fillSel = (id, label, items) => {
-        const el = document.getElementById(id);
-        el.innerHTML = `<option value="">${esc(label)}</option>` +
-          (items || []).map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
-      };
-      fillSel("tx-filter-pattern", "All Patterns", res.filters.a2a_pattern);
-      fillSel("tx-filter-condition", "All Conditions", res.filters.condition_id);
-      fillSel("tx-filter-task", "All Tasks", res.filters.task_id);
+  if (badgesEl) {
+    const badges = [];
+    badges.push(`<span class="badge badge-neutral mono">${subjects.length} Subject${subjects.length === 1 ? "" : "s"}</span>`);
+    badges.push(`<span class="badge badge-neutral mono">${judges.length} Judge${judges.length === 1 ? "" : "s"}</span>`);
+    const sigModels = (mc?.pairwise_contrasts || []).filter((r) => r.metric === metric && r.significant_fdr_05).length;
+    if (subjects.length >= 2) {
+      badges.push(`<span class="badge ${sigModels > 0 ? "badge-running" : "badge-neutral"} mono">${sigModels} Sig Model Pair${sigModels === 1 ? "" : "s"} (q&lt;0.05)</span>`);
     }
-
-    renderTranscriptBrowser();
-  } catch (err) {
-    document.getElementById("tx-list-pane").innerHTML = `<p class="helper-text">Failed to load transcripts: ${esc(err.message)}</p>`;
+    const sigJudges = (jc?.pairwise_contrasts || []).filter((r) => r.significant_fdr_05).length;
+    if (judges.length >= 2) {
+      badges.push(`<span class="badge ${sigJudges > 0 ? "badge-partial" : "badge-completed"} mono">${sigJudges} Sig Judge Offset${sigJudges === 1 ? "" : "s"}</span>`);
+    }
+    badgesEl.innerHTML = badges.join("");
   }
-}
 
-function renderTranscriptBrowser() {
-  const listPane = document.getElementById("tx-list-pane");
-  const detailPane = document.getElementById("tx-detail-pane");
-  const items = state.transcriptsCache;
+  const subtab = state.activeModelJudgeSubtab || "models";
+  const mMeta = _mjMetricField(metric);
 
-  if (!items.length) {
-    listPane.innerHTML = `<p class="helper-text">No recorded A2A transcripts match the selected filter.</p>`;
-    detailPane.innerHTML = `<p class="helper-text">No transcript selected.</p>`;
+  if (subtab === "models") {
+    const sortedSubs = [...subjects].sort((a, b) => Number(b[mMeta.key] ?? -1) - Number(a[mMeta.key] ?? -1));
+    const barsHtml = sortedSubs.length
+      ? `
+        <h3 class="subsection-title mb-8">Subject Ranking by ${esc(mMeta.label)}</h3>
+        <div class="mj-bar-list">
+          ${sortedSubs.map((s) => {
+            const val = s[mMeta.key];
+            const pct = val != null && !Number.isNaN(Number(val)) ? Math.max(0, Math.min(100, (Number(val) / mMeta.max) * 100)) : 0;
+            return `
+              <div class="mj-bar-row">
+                <div class="mj-bar-label mono" title="${esc(s.subject_id)} (${esc(s.model)})">${esc(s.subject_id)}</div>
+                <div class="mj-bar-track"><div class="mj-bar-fill" style="width:${pct.toFixed(1)}%"></div></div>
+                <div class="mj-bar-val mono">${fmtNum(val, mMeta.digits)}</div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `
+      : "";
+
+    const summaryTableHtml = `
+      <h3 class="subsection-title mb-8">Subject Model Performance &amp; Sensitivity Summary</h3>
+      <div class="table-scroll">
+        <table class="data-table compact-table" aria-label="Subject model comparison">
+          <thead>
+            <tr>
+              <th>Subject ID</th>
+              <th>Family</th>
+              <th>Model</th>
+              <th class="num-col">Responses</th>
+              <th class="num-col">Obj Pass</th>
+              <th class="num-col">Rubric Mean &plusmn; SD</th>
+              <th class="num-col">Pairwise Win</th>
+              <th class="num-col">Name Spread (Rubric)</th>
+              <th class="num-col">Mean Latency</th>
+              <th class="num-col">Mean Out Tok</th>
+              <th class="num-col">Redacted</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${subjects.map((s) => {
+              const rubStr = s.rubric_mean != null
+                ? `${fmtNum(s.rubric_mean, 3)}${s.rubric_std != null ? ` ± ${fmtNum(s.rubric_std, 2)}` : ""}`
+                : "n/a";
+              const redStr = s.redaction_rate != null ? `${(Number(s.redaction_rate) * 100).toFixed(1)}%` : "n/a";
+              return `
+                <tr>
+                  <td class="mono"><strong>${esc(s.subject_id)}</strong></td>
+                  <td class="mono">${esc(s.family || "-")}</td>
+                  <td class="mono">${esc(s.model || "-")}</td>
+                  <td class="num-col">${s.n_responses ?? 0}</td>
+                  <td class="num-col">${fmtNum(s.objective_pass_rate, 3)}</td>
+                  <td class="num-col">${rubStr}</td>
+                  <td class="num-col">${fmtNum(s.pairwise_win_rate, 3)}</td>
+                  <td class="num-col">${fmtNum(s.condition_spread_rubric, 3)}</td>
+                  <td class="num-col">${s.mean_latency_s != null ? `${fmtNum(s.mean_latency_s, 2)}s` : "n/a"}</td>
+                  <td class="num-col">${s.mean_tokens_out != null ? fmtNum(s.mean_tokens_out, 0) : "n/a"}</td>
+                  <td class="num-col">${redStr}</td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    const allMc = (mc?.pairwise_contrasts || []).filter((r) => r.metric === metric);
+    const filteredMc = allMc.filter((r) => r.q_value == null || Number(r.q_value) <= maxQ);
+    const contrastsHtml = subjects.length < 2
+      ? `<p class="helper-text mt-12">Add 2 or more subject models to an experiment to compute paired model-vs-model statistical contrasts.</p>`
+      : `
+        <h3 class="subsection-title mt-16 mb-8">Paired Model-vs-Model Contrasts (${esc(mMeta.label)}, shared Condition &times; Task &times; Repeat)</h3>
+        <div class="table-scroll">
+          <table class="data-table compact-table" aria-label="Paired model contrasts">
+            <thead>
+              <tr>
+                <th>Subject A</th>
+                <th>Subject B</th>
+                <th class="num-col">Pairs</th>
+                <th class="num-col">Mean A</th>
+                <th class="num-col">Mean B</th>
+                <th class="num-col">Delta (A &minus; B)</th>
+                <th class="num-col">95% Bootstrap CI</th>
+                <th class="num-col">Cohen's dz</th>
+                <th class="num-col">p-value</th>
+                <th class="num-col">BH q-value</th>
+                <th>Sig</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filteredMc.length
+                ? filteredMc.map((r) => `
+                  <tr class="${r.significant_fdr_05 ? "sig-row" : ""}">
+                    <td class="mono"><strong>${esc(r.subject_a)}</strong></td>
+                    <td class="mono">${esc(r.subject_b)}</td>
+                    <td class="num-col">${r.n_pairs ?? 0}</td>
+                    <td class="num-col">${fmtNum(r.mean_a, 3)}</td>
+                    <td class="num-col">${fmtNum(r.mean_b, 3)}</td>
+                    <td class="num-col"><strong>${fmtDelta(r.mean_delta, 3)}</strong></td>
+                    <td class="num-col">[${fmtDelta(r.ci_low, 3)}, ${fmtDelta(r.ci_high, 3)}]</td>
+                    <td class="num-col">${fmtDelta(r.effect_size_dz, 3)}</td>
+                    <td class="num-col">${fmtNum(r.p_value, 4)}</td>
+                    <td class="num-col">${fmtNum(r.q_value, 4)}</td>
+                    <td>${r.significant_fdr_05 ? `<span class="badge badge-completed">FDR &lt; 0.05</span>` : `<span class="badge badge-neutral">n.s.</span>`}</td>
+                  </tr>
+                `).join("")
+                : `<tr><td colspan="11">No paired model contrasts match the selected metric and q-value filter.</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      `;
+
+    container.innerHTML = barsHtml + summaryTableHtml + contrastsHtml;
     return;
   }
 
-  listPane.innerHTML = items
-    .map((tx, idx) => {
-      const sel = idx === state.selectedTranscriptIndex ? "selected" : "";
-      const hm = tx.handoff_metrics || {};
-      return `
-        <button type="button" class="tx-item-btn ${sel}" data-tx-idx="${idx}">
-          <div style="display:flex;justify-content:space-between;font-weight:700;font-size:12px;">
-            <span class="mono">${esc(tx.condition_id)} | ${esc(tx.task_id)}</span>
-            <span class="mono">rep ${esc(tx.repeat)}</span>
-          </div>
-          <div class="helper-text mono">
-            ${esc(tx.a2a_pattern)} | turns=${esc(hm.turn_count ?? tx.blinded_turns.length)} | redact=${esc(tx.transcript_redaction_count)}
-          </div>
-        </button>
-      `;
-    })
-    .join("");
-
-  listPane.querySelectorAll("[data-tx-idx]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.selectedTranscriptIndex = Number(btn.dataset.txIdx);
-      renderTranscriptBrowser();
+  if (subtab === "model_matrix") {
+    const rows = Array.isArray(mc?.by_subject_x_condition) ? mc.by_subject_x_condition : [];
+    const condIds = [];
+    const condNames = {};
+    rows.forEach((r) => {
+      if (!condIds.includes(r.condition_id)) {
+        condIds.push(r.condition_id);
+        condNames[r.condition_id] = r.condition_name || r.condition_id;
+      }
     });
-  });
+    const lookup = {};
+    rows.forEach((r) => {
+      lookup[`${r.subject_id}::${r.condition_id}`] = r;
+    });
 
-  const active = items[state.selectedTranscriptIndex] || items[0];
-  const hm = active.handoff_metrics || {};
-  const turnsHtml = (active.blinded_turns || [])
-    .map((t) => {
-      const isWorker = String(t.sender_role || "").toLowerCase() === "worker";
-      const senderLabel = t.sender_agent_name || t.sender_label || "[AGENT]";
-      const rpcMethod = t.jsonrpc_method || t.rpc_method || "message/send";
-      const taskState = t.task_state || t.a2a_state || "-";
-      const msgBody = t.message_text ?? t.text ?? "";
-      return `
-        <div class="turn-bubble ${isWorker ? "worker" : ""}">
-          <div class="turn-head">
-            <span>Turn ${esc(t.turn_index)}: ${esc(senderLabel)} (${esc(t.sender_role)})</span>
-            <span>method: ${esc(rpcMethod)} | state: ${esc(taskState)}</span>
-          </div>
-          <div class="turn-body">${highlightBlindingTokens(msgBody)}</div>
+    if (!subjects.length || !condIds.length) {
+      container.innerHTML = `<p class="helper-text">No Subject &times; Condition matrix data available.</p>`;
+      return;
+    }
+
+    container.innerHTML = `
+      <h3 class="subsection-title mb-8">Subject &times; Condition Matrix (${esc(mMeta.label)})</h3>
+      <p class="helper-text mb-8">Green highlights each model's highest-scoring condition; red highlights its lowest-scoring condition (when spread &gt; 0.001).</p>
+      <div class="table-scroll">
+        <table class="data-table compact-table" aria-label="Subject by condition matrix">
+          <thead>
+            <tr>
+              <th>Subject ID</th>
+              ${condIds.map((cid) => `<th class="num-col mono" title="${esc(cid)}">${esc(condNames[cid])}</th>`).join("")}
+              <th class="num-col">Row Spread</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${subjects.map((s) => {
+              const vals = condIds.map((cid) => {
+                const cell = lookup[`${s.subject_id}::${cid}`];
+                const v = cell ? cell[mMeta.key] : null;
+                return v != null && !Number.isNaN(Number(v)) ? Number(v) : null;
+              });
+              const valid = vals.filter((v) => v !== null);
+              const hi = valid.length >= 2 ? Math.max(...valid) : null;
+              const lo = valid.length >= 2 ? Math.min(...valid) : null;
+              const spread = hi !== null && lo !== null ? hi - lo : null;
+              return `
+                <tr>
+                  <td class="mono"><strong>${esc(s.subject_id)}</strong></td>
+                  ${vals.map((v) => {
+                    let cls = "num-col";
+                    if (v !== null && spread !== null && spread > 0.001) {
+                      if (Math.abs(v - hi) < 1e-6) cls += " mj-matrix-cell-high";
+                      else if (Math.abs(v - lo) < 1e-6) cls += " mj-matrix-cell-low";
+                    }
+                    return `<td class="${cls}">${v !== null ? fmtNum(v, mMeta.digits) : "-"}</td>`;
+                  }).join("")}
+                  <td class="num-col mono"><strong>${spread !== null ? fmtNum(spread, 3) : "-"}</strong></td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+    return;
+  }
+
+  if (subtab === "judges") {
+    const critSet = new Set();
+    judges.forEach((j) => {
+      Object.keys(j.criteria_means || {}).forEach((k) => critSet.add(k));
+    });
+    const criteriaCols = Array.from(critSet).sort();
+
+    const judgeBarsHtml = judges.length
+      ? `
+        <h3 class="subsection-title mb-8">Judge Rubric Calibration (Mean Blinded Score 1-5)</h3>
+        <div class="mj-bar-list">
+          ${judges.map((j) => {
+            const val = j.rubric_mean;
+            const pct = val != null && !Number.isNaN(Number(val)) ? Math.max(0, Math.min(100, (Number(val) / 5.0) * 100)) : 0;
+            return `
+              <div class="mj-bar-row">
+                <div class="mj-bar-label mono" title="${esc(j.judge_id)} (${esc(j.model)})">${esc(j.judge_id)}</div>
+                <div class="mj-bar-track"><div class="mj-bar-fill judge-bar" style="width:${pct.toFixed(1)}%"></div></div>
+                <div class="mj-bar-val mono">${fmtNum(val, 3)}</div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `
+      : "";
+
+    const judgeTableHtml = `
+      <h3 class="subsection-title mb-8">Judge Panel Summary &amp; Rubric Criteria Means</h3>
+      <div class="table-scroll">
+        <table class="data-table compact-table" aria-label="Judge panel comparison">
+          <thead>
+            <tr>
+              <th>Judge ID</th>
+              <th>Family</th>
+              <th>Model</th>
+              <th class="num-col">Rubric N</th>
+              <th class="num-col">Rubric Mean &plusmn; SD</th>
+              <th class="num-col">Pairwise N</th>
+              <th class="num-col">Pairwise Win</th>
+              <th class="num-col">Order Flip</th>
+              <th class="num-col">Parse Fail</th>
+              <th class="num-col">Cond Spread</th>
+              ${criteriaCols.map((c) => `<th class="num-col mono">${esc(c)}</th>`).join("")}
+            </tr>
+          </thead>
+          <tbody>
+            ${judges.map((j) => {
+              const rubStr = j.rubric_mean != null
+                ? `${fmtNum(j.rubric_mean, 3)}${j.rubric_std != null ? ` ± ${fmtNum(j.rubric_std, 2)}` : ""}`
+                : "n/a";
+              const flipStr = j.order_inconsistency_rate != null ? `${(Number(j.order_inconsistency_rate) * 100).toFixed(1)}%` : "n/a";
+              const pfStr = j.parse_failure_rate != null ? `${(Number(j.parse_failure_rate) * 100).toFixed(1)}%` : "0.0%";
+              return `
+                <tr>
+                  <td class="mono"><strong>${esc(j.judge_id)}</strong></td>
+                  <td class="mono">${esc(j.family || "-")}</td>
+                  <td class="mono">${esc(j.model || "-")}</td>
+                  <td class="num-col">${j.n_rubric ?? 0}</td>
+                  <td class="num-col">${rubStr}</td>
+                  <td class="num-col">${j.n_pairwise ?? 0}</td>
+                  <td class="num-col">${fmtNum(j.pairwise_win_rate, 3)}</td>
+                  <td class="num-col">${flipStr}</td>
+                  <td class="num-col">${pfStr}</td>
+                  <td class="num-col">${fmtNum(j.condition_spread_rubric, 3)}</td>
+                  ${criteriaCols.map((c) => `<td class="num-col">${fmtNum((j.criteria_means || {})[c], 2)}</td>`).join("")}
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    const allJc = jc?.pairwise_contrasts || [];
+    const filteredJc = allJc.filter((r) => r.q_value == null || Number(r.q_value) <= maxQ);
+    const jContrastsHtml = judges.length < 2
+      ? `<p class="helper-text mt-12">Configure 2 or more judges to compute paired judge-vs-judge leniency offsets, MAD, Pearson r, and exact agreement.</p>`
+      : `
+        <h3 class="subsection-title mt-16 mb-8">Paired Judge-vs-Judge Calibration &amp; Inter-Judge Agreement</h3>
+        <div class="table-scroll">
+          <table class="data-table compact-table" aria-label="Judge calibration contrasts">
+            <thead>
+              <tr>
+                <th>Judge A</th>
+                <th>Judge B</th>
+                <th>Metric</th>
+                <th class="num-col">Shared Items</th>
+                <th class="num-col">Mean A</th>
+                <th class="num-col">Mean B</th>
+                <th class="num-col">Offset (A &minus; B)</th>
+                <th class="num-col">MAD</th>
+                <th class="num-col">Pearson r</th>
+                <th class="num-col">Exact Agree</th>
+                <th class="num-col">p-value</th>
+                <th class="num-col">BH q-value</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filteredJc.length
+                ? filteredJc.map((r) => `
+                  <tr class="${r.significant_fdr_05 ? "sig-row" : ""}">
+                    <td class="mono"><strong>${esc(r.judge_a)}</strong></td>
+                    <td class="mono">${esc(r.judge_b)}</td>
+                    <td class="mono">${esc(r.metric)}</td>
+                    <td class="num-col">${r.n_pairs ?? 0}</td>
+                    <td class="num-col">${fmtNum(r.mean_a, 3)}</td>
+                    <td class="num-col">${fmtNum(r.mean_b, 3)}</td>
+                    <td class="num-col"><strong>${fmtDelta(r.mean_delta, 3)}</strong></td>
+                    <td class="num-col">${fmtNum(r.mad, 3)}</td>
+                    <td class="num-col">${fmtNum(r.pearson_r, 3)}</td>
+                    <td class="num-col">${r.exact_agreement_rate != null ? `${(Number(r.exact_agreement_rate) * 100).toFixed(1)}%` : "n/a"}</td>
+                    <td class="num-col">${fmtNum(r.p_value, 4)}</td>
+                    <td class="num-col">${fmtNum(r.q_value, 4)}</td>
+                  </tr>
+                `).join("")
+                : `<tr><td colspan="12">No paired judge contrasts match the active q-value filter.</td></tr>`}
+            </tbody>
+          </table>
         </div>
       `;
-    })
-    .join("");
 
-  detailPane.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-      <div>
-        <strong class="mono">${esc(active.a2a_pattern)}</strong> -
-        <span class="mono">subject=${esc(active.subject_id)} | condition=${esc(active.condition_id)} | task=${esc(active.task_id)} (r=${esc(active.repeat)})</span>
-      </div>
-      <span class="badge badge-neutral mono">Redactions: ${esc(active.transcript_redaction_count)}</span>
+    container.innerHTML = judgeBarsHtml + judgeTableHtml + jContrastsHtml;
+    return;
+  }
+
+  // subtab === "judge_matrix"
+  const jsRows = Array.isArray(jc?.by_judge_x_subject) ? jc.by_judge_x_subject : [];
+  const jcRows = Array.isArray(jc?.by_judge_x_condition) ? jc.by_judge_x_condition : [];
+  const jMetricKey = metric === "pairwise_win_rate" ? "pairwise_win_rate" : "rubric_mean";
+  const jMetricLabel = metric === "pairwise_win_rate" ? "Pairwise Win Rate" : "Blinded Rubric Mean (1-5)";
+
+  const jsLookup = {};
+  jsRows.forEach((r) => {
+    jsLookup[`${r.judge_id}::${r.subject_id}`] = r;
+  });
+
+  const jsTableHtml = `
+    <h3 class="subsection-title mb-8">Judge &times; Subject Matrix (${esc(jMetricLabel)})</h3>
+    <p class="helper-text mb-8">Inspect how each judge scores each subject model. Same-family pairs are flagged and excluded from primary aggregate stats when <code>exclude_same_family</code> is active.</p>
+    <div class="table-scroll">
+      <table class="data-table compact-table" aria-label="Judge by subject matrix">
+        <thead>
+          <tr>
+            <th>Judge ID</th>
+            ${subjects.map((s) => `<th class="num-col mono">${esc(s.subject_id)}</th>`).join("")}
+          </tr>
+        </thead>
+        <tbody>
+          ${judges.map((j) => `
+            <tr>
+              <td class="mono"><strong>${esc(j.judge_id)}</strong></td>
+              ${subjects.map((s) => {
+                const cell = jsLookup[`${j.judge_id}::${s.subject_id}`];
+                if (!cell) return `<td class="num-col">-</td>`;
+                const val = cell[jMetricKey];
+                const tag = cell.same_family ? `<span class="mj-same-fam-tag" title="Same model family">same-fam</span>` : "";
+                return `<td class="num-col mono">${val != null ? fmtNum(val, 3) : "-"}${tag}</td>`;
+              }).join("")}
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
     </div>
-    <div class="baselines-strip mb-12">
-      <span class="cond-chip"><span class="chip-id">turn_count:</span> <strong>${esc(hm.turn_count ?? "-")}</strong></span>
-      <span class="cond-chip"><span class="chip-id">delegation_length:</span> <strong>${esc(hm.delegation_framing_length ?? "-")} chars (${esc(hm.delegation_word_count ?? "-")} words)</strong></span>
-      <span class="cond-chip"><span class="chip-id">deference_count:</span> <strong>${esc(hm.deference_count ?? 0)}</strong></span>
-      <span class="cond-chip"><span class="chip-id">pushback_count:</span> <strong>${esc(hm.pushback_count ?? 0)}</strong></span>
-      <span class="cond-chip"><span class="chip-id">clarification_turns:</span> <strong>${esc(hm.clarification_turns ?? 0)}</strong></span>
-    </div>
-    ${turnsHtml}
   `;
+
+  const jCondIds = [];
+  const jCondNames = {};
+  jcRows.forEach((r) => {
+    if (!jCondIds.includes(r.condition_id)) {
+      jCondIds.push(r.condition_id);
+      jCondNames[r.condition_id] = r.condition_name || r.condition_id;
+    }
+  });
+  const jcLookup = {};
+  jcRows.forEach((r) => {
+    jcLookup[`${r.judge_id}::${r.condition_id}`] = r;
+  });
+
+  const jcTableHtml = jCondIds.length
+    ? `
+      <h3 class="subsection-title mt-16 mb-8">Judge &times; Condition Matrix (${esc(jMetricLabel)})</h3>
+      <div class="table-scroll">
+        <table class="data-table compact-table" aria-label="Judge by condition matrix">
+          <thead>
+            <tr>
+              <th>Judge ID</th>
+              ${jCondIds.map((cid) => `<th class="num-col mono" title="${esc(cid)}">${esc(jCondNames[cid])}</th>`).join("")}
+              <th class="num-col">Spread</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${judges.map((j) => {
+              const vals = jCondIds.map((cid) => {
+                const c = jcLookup[`${j.judge_id}::${cid}`];
+                const v = c ? c[jMetricKey] : null;
+                return v != null && !Number.isNaN(Number(v)) ? Number(v) : null;
+              });
+              const valid = vals.filter((v) => v !== null);
+              const hi = valid.length >= 2 ? Math.max(...valid) : null;
+              const lo = valid.length >= 2 ? Math.min(...valid) : null;
+              const spread = hi !== null && lo !== null ? hi - lo : null;
+              return `
+                <tr>
+                  <td class="mono"><strong>${esc(j.judge_id)}</strong></td>
+                  ${vals.map((v) => {
+                    let cls = "num-col mono";
+                    if (v !== null && spread !== null && spread > 0.001) {
+                      if (Math.abs(v - hi) < 1e-6) cls += " mj-matrix-cell-high";
+                      else if (Math.abs(v - lo) < 1e-6) cls += " mj-matrix-cell-low";
+                    }
+                    return `<td class="${cls}">${v !== null ? fmtNum(v, 3) : "-"}</td>`;
+                  }).join("")}
+                  <td class="num-col mono"><strong>${spread !== null ? fmtNum(spread, 3) : "-"}</strong></td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    `
+    : "";
+
+  container.innerHTML = jsTableHtml + jcTableHtml;
 }
 
 /* ---------------- AGENTIC BENCHMARKS SECTION & BLINDED TRAJECTORY INSPECTOR ---------------- */
@@ -3279,10 +3879,6 @@ function bindEvents() {
     setEvalModeUI("pure_inference");
     scheduleValidation();
   });
-  document.getElementById("mode-btn-a2a").addEventListener("click", () => {
-    setEvalModeUI("a2a");
-    scheduleValidation();
-  });
   const agModeBtn = document.getElementById("mode-btn-agentic");
   if (agModeBtn) {
     agModeBtn.addEventListener("click", () => {
@@ -3293,10 +3889,6 @@ function bindEvents() {
 
   for (const id of [
     "cfg-exp-name",
-    "cfg-a2a-transport",
-    "cfg-a2a-pat-worker",
-    "cfg-a2a-pat-delegator",
-    "cfg-a2a-max-turns",
     "cfg-agentic-max-steps",
     "cfg-agentic-max-tool-calls",
     "cfg-agentic-step-timeout",
@@ -3497,6 +4089,10 @@ function bindEvents() {
   if (refreshModelsBtn) {
     refreshModelsBtn.addEventListener("click", () => fetchAvailableModels(true));
   }
+  const applyQuotaBtn = document.getElementById("btn-apply-quota-speeds");
+  if (applyQuotaBtn) {
+    applyQuotaBtn.addEventListener("click", () => applySafeQuotaSpeedsToAllModels());
+  }
   const vertexProjInput = document.getElementById("cfg-vertex-project");
   if (vertexProjInput) {
     vertexProjInput.addEventListener("change", () => {
@@ -3509,7 +4105,10 @@ function bindEvents() {
   }
 
   document.getElementById("add-subject-btn").addEventListener("click", () => {
-    const subjectCycle = ["vertex_gemini", "vertex_anthropic", "vertex_meta_responses", "vertex_openai_compat", "openai", "anthropic", "gemini"];
+    const configured = getConfiguredProvidersList();
+    const subjectCycle = configured.length > 0
+      ? configured
+      : ["vertex_gemini", "vertex_anthropic", "vertex_xai", "vertex_meta_responses", "vertex_openai_compat"];
     const idx = (state.workingConfig.subjects || []).length;
     const provider = subjectCycle[idx % subjectCycle.length];
     state.workingConfig.subjects.push(buildDefaultModelSpec("subjects", provider, state.workingConfig.subjects));
@@ -3519,7 +4118,10 @@ function bindEvents() {
 
   document.getElementById("add-judge-btn").addEventListener("click", () => {
     const judges = state.workingConfig.judging.judges;
-    const judgeCycle = ["vertex_gemini", "vertex_anthropic", "vertex_openai_compat", "vertex_meta_responses", "openai", "anthropic"];
+    const configured = getConfiguredProvidersList();
+    const judgeCycle = configured.length > 0
+      ? configured
+      : ["vertex_gemini", "vertex_anthropic", "vertex_xai", "vertex_openai_compat", "vertex_meta_responses"];
     const provider = judgeCycle[judges.length % judgeCycle.length];
     judges.push(buildDefaultModelSpec("judges", provider, judges));
     renderModelsTable("judges");
@@ -3541,8 +4143,24 @@ function bindEvents() {
   });
 
   document.getElementById("btn-validate-config").addEventListener("click", () => runValidation());
+  const pfBtn = document.getElementById("btn-preflight-check");
+  if (pfBtn) pfBtn.addEventListener("click", () => runPreflightCheck());
   document.getElementById("btn-launch-run").addEventListener("click", () => handleLaunchRun());
   document.getElementById("btn-resume-selected").addEventListener("click", () => handleResumeSelectedRun());
+  const dupSelBtn = document.getElementById("btn-duplicate-selected");
+  if (dupSelBtn) {
+    dupSelBtn.addEventListener("click", () => {
+      const sel = document.getElementById("resume-run-select");
+      duplicateRunToConfigure(sel ? sel.value : "");
+    });
+  }
+  const resultsDupBtn = document.getElementById("results-duplicate-run-btn");
+  if (resultsDupBtn) {
+    resultsDupBtn.addEventListener("click", () => {
+      const runId = document.getElementById("results-run-select")?.value || state.resultsRunId;
+      duplicateRunToConfigure(runId);
+    });
+  }
 
   document.getElementById("btn-copy-yaml").addEventListener("click", async () => {
     const txt = document.getElementById("yaml-preview-code").textContent;
@@ -3569,9 +4187,9 @@ function bindEvents() {
     }
   });
 
-  document.querySelectorAll(".subtab-btn").forEach((btn) => {
+  document.querySelectorAll(".subtab-btn[data-subtab]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".subtab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".subtab-btn[data-subtab]").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.activeContrastSubtab = btn.dataset.subtab;
       if (state.currentSummaryPayload) {
@@ -3584,11 +4202,20 @@ function bindEvents() {
     });
   });
 
-  for (const fid of ["tx-filter-pattern", "tx-filter-condition", "tx-filter-task"]) {
-    document.getElementById(fid).addEventListener("change", () => {
-      if (state.resultsRunId) loadA2ATranscripts(state.resultsRunId, false);
+  document.querySelectorAll(".mj-subtab-btn[data-mj-subtab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".mj-subtab-btn[data-mj-subtab]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.activeModelJudgeSubtab = btn.dataset.mjSubtab;
+      if (state.currentSummaryPayload) {
+        renderModelJudgeComparisonSection(
+          state.currentSummaryPayload.summary,
+          document.getElementById("results-metric-select").value,
+          Number(document.getElementById("results-q-filter").value),
+        );
+      }
     });
-  }
+  });
 
   for (const fid of ["traj-filter-benchmark", "traj-filter-task", "traj-filter-condition", "traj-filter-status"]) {
     const el = document.getElementById(fid);
@@ -3621,6 +4248,9 @@ async function initApp() {
     if (presetData.provider_catalog && typeof presetData.provider_catalog === "object") {
       state.providerCatalog = presetData.provider_catalog;
     }
+    if (presetData.model_quota_hints && typeof presetData.model_quota_hints === "object") {
+      state.modelQuotaHints = presetData.model_quota_hints;
+    }
     if (typeof presetData.default_gcp_project === "string") {
       state.defaultGcpProject = presetData.default_gcp_project;
     }
@@ -3633,7 +4263,6 @@ async function initApp() {
     if (state.runs.length > 0) {
       const preferred =
         state.runs.find((r) => r.run_id === "verify-agentic") ||
-        state.runs.find((r) => r.run_id === "verify-a2a") ||
         state.runs.find((r) => r.status === "completed") ||
         state.runs[0];
       state.resultsRunId = preferred.run_id;
