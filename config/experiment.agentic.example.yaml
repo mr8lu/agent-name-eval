@@ -16,8 +16,8 @@ system_prompt:
 agentic:
   max_steps: 20
   max_tool_calls: 40
-  step_timeout_s: 30.0
-  trial_timeout_s: 300.0
+  step_timeout_s: 120.0
+  trial_timeout_s: 600.0
   sandbox_mode: tempdir
   checkpoint_every_step: true
   include_builtin_tasks: false
@@ -240,7 +240,7 @@ execution:
   repeats: 2
   concurrency: 8
   seed: 20261222
-  request_timeout_s: 90.0
+  request_timeout_s: 240.0
   permutation_resamples: 1000
   bootstrap_resamples: 500
   retries:

@@ -1088,6 +1088,8 @@ def test_manual_agent_name_ui_controls_present(client: TestClient) -> None:
         "manual-agent-name-input",
         "btn-set-manual-names",
         "btn-add-manual-names",
+        "btn-clear-manual-names",
+        "manual-active-names-bar",
         "manual-include-baseline",
         "manual-prompt-preview",
         "manual-agent-category",
@@ -1100,17 +1102,25 @@ def test_manual_agent_name_ui_controls_present(client: TestClient) -> None:
         assert f'id="{dom_id}"' in html
 
     for fn_name in (
+        "selectCustomManualPreset",
         "slugifyConditionId",
         "parseManualAgentNames",
         "renderSystemPromptPreview",
         "updateManualPromptPreview",
+        "renderManualActiveNamesBar",
+        "clearManualAgentNames",
+        "toggleManualBaselineCondition",
+        "flushPendingManualAgentNames",
         "syncBaselineForConditions",
         "applyManualAgentNames",
     ):
         assert fn_name in js
 
+    assert "Custom Agent Name(s)" in js
     assert ".manual-name-panel" in css
     assert ".manual-prompt-preview" in css
+    assert ".manual-name-pill" in css
+    assert ".manual-pending-badge" in css
     assert "\u2014" not in html
     assert "\u2014" not in js
     assert "\u2014" not in css
@@ -1626,14 +1636,15 @@ def test_dashboard_resume_endpoint_and_model_judge_backfill(
     assert st["failed_tasks_count"] == 1
     assert st["failed_tasks"][0]["status_code"] == 429
 
-    # 3. Trigger /api/runs/verify-pure/resume with mock=True and lowered concurrency
+    # 3. Trigger /api/runs/verify-pure/resume with mock=True, lowered concurrency, and raised request_timeout_s
     resume_resp = client.post(
         "/api/runs/verify-pure/resume",
-        json={"concurrency": 2, "mock": True, "skip_preflight": True},
+        json={"concurrency": 2, "request_timeout_s": 240.0, "mock": True, "skip_preflight": True},
     )
     assert resume_resp.status_code == 202
     assert resume_resp.json()["resume"] is True
     assert resume_resp.json()["concurrency"] == 2
+    assert resume_resp.json()["request_timeout_s"] == 240.0
 
     # Wait briefly for the fast mock resume subprocess to finish cleanly
     for _ in range(60):

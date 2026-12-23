@@ -91,7 +91,7 @@ execution:
   repeats: 5
   concurrency: 12
   seed: 2026
-  request_timeout_s: 90.0
+  request_timeout_s: 240.0
   permutation_resamples: 5000
   bootstrap_resamples: 2000
 

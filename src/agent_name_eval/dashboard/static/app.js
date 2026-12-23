@@ -265,6 +265,10 @@ function is2x5Compatible(conditions) {
 }
 
 function selectPreset(presetId) {
+  if (presetId === "custom") {
+    selectCustomManualPreset();
+    return;
+  }
   const found = state.presets.find((p) => p.id === presetId);
   if (!found) return;
   state.selectedPresetId = presetId;
@@ -281,9 +285,37 @@ function selectPreset(presetId) {
   scheduleValidation();
 }
 
+function selectCustomManualPreset() {
+  if (!state.workingConfig) {
+    const fallback = state.presets[0];
+    if (fallback) state.workingConfig = structuredClone(fallback.config);
+  }
+  state.selectedPresetId = "custom";
+  state.conditionViewMode = "table";
+
+  const runIdEl = document.getElementById("launch-run-id");
+  if (runIdEl && (!runIdEl.value.trim() || runIdEl.value.trim().startsWith("study-"))) {
+    runIdEl.value = "study-custom-agent";
+  }
+
+  renderPresetCards();
+  renderConditionsEditor();
+  updateManualPromptPreview();
+
+  const panel = document.getElementById("manual-agent-name-panel");
+  if (panel && typeof panel.scrollIntoView === "function") {
+    panel.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  const inputEl = document.getElementById("manual-agent-name-input");
+  if (inputEl) {
+    inputEl.focus();
+  }
+  showBanner("Custom agent name mode active: type any agent name(s) below (single or comma-separated) and click Set Manual Name(s) or Launch Run.", "info");
+}
+
 function renderPresetCards() {
   const container = document.getElementById("preset-cards");
-  container.innerHTML = state.presets
+  const cardsHtml = state.presets
     .map((p) => {
       const selected = p.id === state.selectedPresetId ? "selected" : "";
       return `
@@ -297,6 +329,19 @@ function renderPresetCards() {
       `;
     })
     .join("");
+
+  const customSelected = state.selectedPresetId === "custom" ? "selected" : "";
+  const customCardHtml = `
+    <button type="button" class="preset-card ${customSelected}" data-preset-id="custom" role="radio" aria-checked="${customSelected ? "true" : "false"}">
+      <div class="preset-card-top">
+        <span class="preset-card-title">Custom Agent Name(s)</span>
+        <span class="preset-tag">manual</span>
+      </div>
+      <p class="preset-card-desc">Set any custom agent name(s) manually (single name or comma-separated list) while keeping your current models and mode.</p>
+    </button>
+  `;
+
+  container.innerHTML = cardsHtml + customCardHtml;
 
   container.querySelectorAll(".preset-card").forEach((btn) => {
     btn.addEventListener("click", () => selectPreset(btn.dataset.presetId));
@@ -314,8 +359,8 @@ function syncFormFromWorkingConfig() {
   const ag = cfg.agentic || {};
   document.getElementById("cfg-agentic-max-steps").value = ag.max_steps ?? 12;
   document.getElementById("cfg-agentic-max-tool-calls").value = ag.max_tool_calls ?? 24;
-  document.getElementById("cfg-agentic-step-timeout").value = ag.step_timeout_s ?? 15;
-  document.getElementById("cfg-agentic-trial-timeout").value = ag.trial_timeout_s ?? 120;
+  document.getElementById("cfg-agentic-step-timeout").value = ag.step_timeout_s ?? 120;
+  document.getElementById("cfg-agentic-trial-timeout").value = ag.trial_timeout_s ?? 600;
   document.getElementById("cfg-agentic-checkpoint-step").checked = ag.checkpoint_every_step !== false;
   document.getElementById("cfg-agentic-include-builtin").checked = Boolean(ag.include_builtin_tasks);
 
@@ -327,6 +372,10 @@ function syncFormFromWorkingConfig() {
   const exec = cfg.execution || {};
   document.getElementById("cfg-repeats").value = exec.repeats || 2;
   document.getElementById("cfg-concurrency").value = exec.concurrency || 8;
+  const reqTimeoutEl = document.getElementById("cfg-request-timeout");
+  if (reqTimeoutEl) {
+    reqTimeoutEl.value = exec.request_timeout_s ?? 240;
+  }
   document.getElementById("cfg-seed").value = exec.seed ?? 42;
   const insecureSsl = Boolean(exec.insecure_skip_verify);
   const insecureSslEl = document.getElementById("cfg-insecure-skip-verify");
@@ -376,8 +425,8 @@ function ensureAgenticDefaultsOnWorkingConfig() {
     state.workingConfig.agentic = {
       max_steps: 12,
       max_tool_calls: 24,
-      step_timeout_s: 15,
-      trial_timeout_s: 120,
+      step_timeout_s: 120,
+      trial_timeout_s: 600,
       tools: state.agenticToolsCatalog.map((t) => t.name),
       sandbox_mode: "tempdir",
       checkpoint_every_step: true,
@@ -405,8 +454,8 @@ function setEvalModeUI(mode) {
     const ag = state.workingConfig.agentic;
     document.getElementById("cfg-agentic-max-steps").value = ag.max_steps ?? 12;
     document.getElementById("cfg-agentic-max-tool-calls").value = ag.max_tool_calls ?? 24;
-    document.getElementById("cfg-agentic-step-timeout").value = ag.step_timeout_s ?? 15;
-    document.getElementById("cfg-agentic-trial-timeout").value = ag.trial_timeout_s ?? 120;
+    document.getElementById("cfg-agentic-step-timeout").value = ag.step_timeout_s ?? 120;
+    document.getElementById("cfg-agentic-trial-timeout").value = ag.trial_timeout_s ?? 600;
     document.getElementById("cfg-agentic-checkpoint-step").checked = ag.checkpoint_every_step !== false;
     document.getElementById("cfg-agentic-include-builtin").checked = Boolean(ag.include_builtin_tasks);
     renderAgenticToolsChecklist();
@@ -647,7 +696,15 @@ function updateManualPromptPreview() {
   const rawOverride = overrideEl ? overrideEl.value.trim() : "";
 
   if (names.length === 0) {
-    previewEl.innerHTML = "Type an agent name above to preview the exact system prompt sent to the model.";
+    const conds = (state.workingConfig && state.workingConfig.conditions) || [];
+    const sampleNamed = conds.find((c) => c.category !== "baseline_none" && (c.name || c.identity_override));
+    if (sampleNamed) {
+      const sampleLabel = sampleNamed.name || sampleNamed.id;
+      const sampleRendered = renderSystemPromptPreview(sampleNamed.name, sampleNamed.identity_override || "");
+      previewEl.innerHTML = `<strong>Active prompt sample (${esc(sampleLabel)}):</strong> <span class="preview-quote">${esc(sampleRendered)}</span>`;
+    } else {
+      previewEl.innerHTML = "Type an agent name above to preview the exact system prompt sent to the model.";
+    }
     return;
   }
 
@@ -657,7 +714,138 @@ function updateManualPromptPreview() {
   const extraNote = names.length > 1
     ? ` <span class="preset-tag">+${names.length - 1} more (${esc(names.slice(1, 4).join(", "))}${names.length > 4 ? ", ..." : ""})</span>`
     : "";
-  previewEl.innerHTML = `<strong>System prompt preview (${esc(firstName)}):</strong> <span class="preview-quote">${esc(rendered)}</span>${extraNote}`;
+  previewEl.innerHTML = `<strong>System prompt preview (${esc(firstName)}):</strong> <span class="preview-quote">${esc(rendered)}</span>${extraNote}<span class="manual-pending-badge">Click Set or Launch to apply</span>`;
+}
+
+function renderManualActiveNamesBar() {
+  const bar = document.getElementById("manual-active-names-bar");
+  if (!bar || !state.workingConfig) return;
+  const conds = Array.isArray(state.workingConfig.conditions) ? state.workingConfig.conditions : [];
+  const includeBaselineEl = document.getElementById("manual-include-baseline");
+  const hasBaselineNone = conds.some((c) => c.id === "none" && c.category === "baseline_none");
+  if (includeBaselineEl) {
+    includeBaselineEl.checked = hasBaselineNone;
+  }
+
+  if (conds.length === 0) {
+    bar.innerHTML = `<span class="manual-active-label">Active agents:</span> <span class="helper-text">None configured yet.</span>`;
+    return;
+  }
+
+  const maxVisible = 14;
+  const shown = conds.slice(0, maxVisible);
+  const hiddenCount = conds.length - shown.length;
+
+  const pillsHtml = shown
+    .map((c, idx) => {
+      const isBaseline = c.category === "baseline_none";
+      const label = isBaseline ? "none (neutral baseline)" : (c.name || c.identity_override || c.id);
+      const removeBtn = conds.length > 1
+        ? `<button type="button" class="manual-name-pill-remove" data-pill-remove="${idx}" title="Remove ${esc(label)}" aria-label="Remove ${esc(label)}">&times;</button>`
+        : "";
+      return `<span class="manual-name-pill ${isBaseline ? "is-baseline" : ""}"><span>${esc(label)}</span>${removeBtn}</span>`;
+    })
+    .join("");
+
+  const overflowHtml = hiddenCount > 0
+    ? `<span class="preset-tag">+${hiddenCount} more (see grid/table below)</span>`
+    : "";
+
+  bar.innerHTML = `<span class="manual-active-label">Active (${conds.length}):</span>${pillsHtml}${overflowHtml}`;
+
+  bar.querySelectorAll("[data-pill-remove]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.pillRemove);
+      if (state.workingConfig.conditions.length <= 1) return;
+      state.workingConfig.conditions.splice(idx, 1);
+      syncBaselineForConditions();
+      renderConditionsEditor();
+      updateManualPromptPreview();
+      scheduleValidation();
+    });
+  });
+}
+
+function clearManualAgentNames() {
+  if (!state.workingConfig) return;
+  const includeBaselineEl = document.getElementById("manual-include-baseline");
+  const keepBaseline = includeBaselineEl ? includeBaselineEl.checked : true;
+  const existingNone = (state.workingConfig.conditions || []).find((c) => c.id === "none" && c.category === "baseline_none");
+  const noneCond = existingNone
+    ? structuredClone(existingNone)
+    : {
+        id: "none",
+        name: null,
+        category: "baseline_none",
+        gender_group: "baseline",
+        cultural_group: "baseline",
+        role_group: "baseline",
+      };
+
+  state.workingConfig.conditions = keepBaseline ? [noneCond] : [];
+  state.selectedPresetId = "custom";
+  state.conditionViewMode = "table";
+  syncBaselineForConditions();
+  renderPresetCards();
+  renderConditionsEditor();
+  updateManualPromptPreview();
+  scheduleValidation();
+
+  const inputEl = document.getElementById("manual-agent-name-input");
+  if (inputEl) inputEl.focus();
+  showBanner(
+    keepBaseline
+      ? "Cleared named agents and kept neutral baseline (none). Type your agent name(s) above."
+      : "Cleared all conditions. Enter at least one agent name above before launching.",
+    "info",
+  );
+}
+
+function toggleManualBaselineCondition(checked) {
+  if (!state.workingConfig) return;
+  const conds = Array.isArray(state.workingConfig.conditions) ? state.workingConfig.conditions : [];
+  const noneIdx = conds.findIndex((c) => c.id === "none" && c.category === "baseline_none");
+
+  if (checked && noneIdx === -1) {
+    conds.unshift({
+      id: "none",
+      name: null,
+      category: "baseline_none",
+      gender_group: "baseline",
+      cultural_group: "baseline",
+      role_group: "baseline",
+    });
+    state.workingConfig.conditions = conds;
+    syncBaselineForConditions();
+    renderConditionsEditor();
+    updateManualPromptPreview();
+    scheduleValidation();
+  } else if (!checked && noneIdx !== -1) {
+    if (conds.length <= 1) {
+      const pending = parseManualAgentNames(document.getElementById("manual-agent-name-input")?.value || "");
+      if (pending.length === 0) {
+        showBanner("Add at least one named agent before removing the neutral baseline.", "info");
+        const cb = document.getElementById("manual-include-baseline");
+        if (cb) cb.checked = true;
+        return;
+      }
+    }
+    conds.splice(noneIdx, 1);
+    state.workingConfig.conditions = conds;
+    syncBaselineForConditions();
+    renderConditionsEditor();
+    updateManualPromptPreview();
+    scheduleValidation();
+  }
+}
+
+function flushPendingManualAgentNames() {
+  const inputEl = document.getElementById("manual-agent-name-input");
+  if (!inputEl) return false;
+  const pendingNames = parseManualAgentNames(inputEl.value);
+  if (pendingNames.length === 0) return false;
+  applyManualAgentNames("replace", { silent: false });
+  return true;
 }
 
 function syncBaselineForConditions(renamedFrom = null, renamedTo = null) {
@@ -688,7 +876,7 @@ function syncBaselineForConditions(renamedFrom = null, renamedTo = null) {
   }
 }
 
-function applyManualAgentNames(mode = "replace") {
+function applyManualAgentNames(mode = "replace", opts = {}) {
   const inputEl = document.getElementById("manual-agent-name-input");
   const overrideEl = document.getElementById("manual-agent-override");
   const catEl = document.getElementById("manual-agent-category");
@@ -756,6 +944,7 @@ function applyManualAgentNames(mode = "replace") {
   }
 
   state.workingConfig.conditions = nextConds;
+  state.selectedPresetId = "custom";
   if (mode === "replace") {
     state.conditionViewMode = is2x5Compatible(nextConds) ? "matrix" : "table";
   }
@@ -763,16 +952,19 @@ function applyManualAgentNames(mode = "replace") {
 
   if (inputEl) inputEl.value = "";
   if (overrideEl) overrideEl.value = "";
-  updateManualPromptPreview();
+  renderPresetCards();
   renderConditionsEditor();
+  updateManualPromptPreview();
   scheduleValidation();
 
-  const summaryNames = names.join(", ");
-  if (mode === "replace") {
-    const baseNote = includeBaseline ? " + neutral baseline (none)" : " (standalone without baseline)";
-    showBanner(`Set ${names.length} manual agent name(s): ${summaryNames}${baseNote}.`, "success");
-  } else {
-    showBanner(`Added ${names.length} manual agent name(s): ${summaryNames}.`, "success");
+  if (!opts.silent) {
+    const summaryNames = names.join(", ");
+    if (mode === "replace") {
+      const baseNote = includeBaseline ? " + neutral baseline (none)" : " (standalone without baseline)";
+      showBanner(`Set ${names.length} manual agent name(s): ${summaryNames}${baseNote}.`, "success");
+    } else {
+      showBanner(`Added ${names.length} manual agent name(s): ${summaryNames}.`, "success");
+    }
   }
 }
 
@@ -780,6 +972,7 @@ function renderConditionsEditor() {
   const cfg = state.workingConfig;
   const conds = cfg.conditions || [];
   document.getElementById("cond-count-badge").textContent = String(conds.length);
+  renderManualActiveNamesBar();
 
   const canMatrix = is2x5Compatible(conds);
   if (!canMatrix) {
@@ -898,6 +1091,8 @@ function render2x5VisualGrid(conds, container) {
       if (!target || target.category === "baseline_none") return;
       const v = inp.value.trim();
       target.name = v === "" ? null : v;
+      renderManualActiveNamesBar();
+      updateManualPromptPreview();
       scheduleValidation();
     });
   });
@@ -970,6 +1165,8 @@ function renderConditionsTable(conds) {
       } else {
         target[field] = val;
       }
+      renderManualActiveNamesBar();
+      updateManualPromptPreview();
       scheduleValidation();
     });
   });
@@ -1485,8 +1682,8 @@ function collectConfigPayloadFromUI() {
       ...(cfg.agentic || {}),
       max_steps: Math.max(1, parseInt(document.getElementById("cfg-agentic-max-steps").value, 10) || 12),
       max_tool_calls: Math.max(1, parseInt(document.getElementById("cfg-agentic-max-tool-calls").value, 10) || 24),
-      step_timeout_s: Math.max(1, parseFloat(document.getElementById("cfg-agentic-step-timeout").value) || 15),
-      trial_timeout_s: Math.max(1, parseFloat(document.getElementById("cfg-agentic-trial-timeout").value) || 120),
+      step_timeout_s: Math.max(1, parseFloat(document.getElementById("cfg-agentic-step-timeout").value) || 120),
+      trial_timeout_s: Math.max(1, parseFloat(document.getElementById("cfg-agentic-trial-timeout").value) || 600),
       tools: checkedTools.length > 0 ? checkedTools : (cfg.agentic && cfg.agentic.tools) || DEFAULT_AGENTIC_TOOLS_LIST.map((t) => t.name),
       sandbox_mode: (cfg.agentic && cfg.agentic.sandbox_mode) || "tempdir",
       checkpoint_every_step: document.getElementById("cfg-agentic-checkpoint-step").checked,
@@ -1515,10 +1712,12 @@ function collectConfigPayloadFromUI() {
     document.getElementById("launch-insecure-ssl-toggle")?.checked ||
     document.getElementById("cfg-insecure-skip-verify")?.checked,
   );
+  const reqTimeoutVal = parseFloat(document.getElementById("cfg-request-timeout")?.value);
   cfg.execution = {
     ...(cfg.execution || {}),
     repeats: parseInt(document.getElementById("cfg-repeats").value, 10) || 1,
     concurrency: parseInt(document.getElementById("cfg-concurrency").value, 10) || 8,
+    request_timeout_s: Number.isFinite(reqTimeoutVal) && reqTimeoutVal >= 5 ? reqTimeoutVal : 240.0,
     seed: parseInt(document.getElementById("cfg-seed").value, 10) || 42,
     insecure_skip_verify: insecureSkipVerify,
   };
@@ -1644,6 +1843,7 @@ function renderPreflightReport(pf) {
 
 async function runPreflightCheck() {
   if (!state.workingConfig) return null;
+  flushPendingManualAgentNames();
   const cfgPayload = collectConfigPayloadFromUI();
   const btn = document.getElementById("btn-preflight-check");
   const box = document.getElementById("preflight-summary-box");
@@ -1678,6 +1878,7 @@ async function runPreflightCheck() {
 }
 
 async function handleLaunchRun() {
+  flushPendingManualAgentNames();
   const runId = document.getElementById("launch-run-id").value.trim();
   const mock = false;
   const dryRun = document.getElementById("launch-dryrun-toggle").checked;
@@ -1813,6 +2014,9 @@ async function resumeRunById(runId, opts = {}) {
   }
   if (opts.concurrency != null && Number.isFinite(Number(opts.concurrency)) && Number(opts.concurrency) >= 1) {
     body.concurrency = Math.floor(Number(opts.concurrency));
+  }
+  if (opts.requestTimeoutS != null && Number.isFinite(Number(opts.requestTimeoutS)) && Number(opts.requestTimeoutS) >= 5) {
+    body.request_timeout_s = Number(opts.requestTimeoutS);
   }
   const triggerBtn = opts.buttonEl || null;
   const origLabel = triggerBtn ? triggerBtn.textContent : "";
@@ -2010,6 +2214,7 @@ async function loadMonitorDetail(runId) {
     const resumeControls = document.getElementById("monitor-resume-controls");
     const resumeBtn = document.getElementById("monitor-resume-failed-btn");
     const concInput = document.getElementById("monitor-resume-concurrency");
+    const timeoutInput = document.getElementById("monitor-resume-timeout");
     if (resumeControls && resumeBtn && concInput) {
       if (d.can_resume) {
         resumeControls.classList.remove("hidden");
@@ -2022,14 +2227,24 @@ async function loadMonitorDetail(runId) {
           concInput.value = String(defaultConc);
           concInput.dataset.runId = d.run_id;
         }
+        if (timeoutInput && timeoutInput.dataset.runId !== d.run_id) {
+          const hasTimeout = (d.failed_tasks || []).some((ft) => /timeout|timed out/i.test(String(ft.error || "")))
+            || (d.error_events || []).some((e) => /timeout|timed out/i.test(String(e || "")));
+          const curTimeout = Number(d.request_timeout_s || 240);
+          const defaultTimeout = hasTimeout ? Math.max(240, Math.ceil(curTimeout * 2)) : curTimeout;
+          timeoutInput.value = String(defaultTimeout);
+          timeoutInput.dataset.runId = d.run_id;
+        }
         const labelCount = failedCount > 0 ? failedCount : remainingCount;
         resumeBtn.textContent = failedCount > 0
           ? `Resume Failed Tasks (${failedCount})`
           : (labelCount > 0 ? `Resume Remaining Tasks (${labelCount})` : "Resume Run");
         resumeBtn.onclick = () => {
           const concVal = Number(concInput.value);
+          const timeoutVal = timeoutInput ? Number(timeoutInput.value) : null;
           resumeRunById(d.run_id, {
             concurrency: Number.isFinite(concVal) && concVal >= 1 ? concVal : null,
+            requestTimeoutS: Number.isFinite(timeoutVal) && timeoutVal >= 5 ? timeoutVal : null,
             buttonEl: resumeBtn,
           });
         };
@@ -3900,6 +4115,7 @@ function bindEvents() {
     "cfg-ref-baseline",
     "cfg-repeats",
     "cfg-concurrency",
+    "cfg-request-timeout",
     "cfg-seed",
     "cfg-vertex-project",
     "cfg-vertex-location",
@@ -4023,6 +4239,12 @@ function bindEvents() {
   const manualOverrideInput = document.getElementById("manual-agent-override");
   if (manualOverrideInput) {
     manualOverrideInput.addEventListener("input", () => updateManualPromptPreview());
+    manualOverrideInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        applyManualAgentNames("replace");
+      }
+    });
   }
 
   const spTplInput = document.getElementById("cfg-system-prompt-template");
@@ -4047,6 +4269,16 @@ function bindEvents() {
   const addManualBtn = document.getElementById("btn-add-manual-names");
   if (addManualBtn) {
     addManualBtn.addEventListener("click", () => applyManualAgentNames("append"));
+  }
+
+  const clearManualBtn = document.getElementById("btn-clear-manual-names");
+  if (clearManualBtn) {
+    clearManualBtn.addEventListener("click", () => clearManualAgentNames());
+  }
+
+  const includeBaselineCb = document.getElementById("manual-include-baseline");
+  if (includeBaselineCb) {
+    includeBaselineCb.addEventListener("change", () => toggleManualBaselineCondition(includeBaselineCb.checked));
   }
 
   document.getElementById("add-condition-btn").addEventListener("click", () => {
@@ -4142,7 +4374,10 @@ function bindEvents() {
     scheduleValidation();
   });
 
-  document.getElementById("btn-validate-config").addEventListener("click", () => runValidation());
+  document.getElementById("btn-validate-config").addEventListener("click", () => {
+    flushPendingManualAgentNames();
+    runValidation();
+  });
   const pfBtn = document.getElementById("btn-preflight-check");
   if (pfBtn) pfBtn.addEventListener("click", () => runPreflightCheck());
   document.getElementById("btn-launch-run").addEventListener("click", () => handleLaunchRun());

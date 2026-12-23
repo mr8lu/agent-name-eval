@@ -1723,6 +1723,7 @@ class ResumeRunRequest(BaseModel):
     mock: bool | None = None
     insecure_skip_verify: bool | None = None
     concurrency: int | None = Field(default=None, ge=1, le=64)
+    request_timeout_s: float | None = Field(default=None, ge=5.0, le=1800.0)
     skip_preflight: bool = False
 
 
@@ -2845,6 +2846,8 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 exec_updates["insecure_skip_verify"] = bool(payload.insecure_skip_verify)
             if payload is not None and payload.concurrency is not None:
                 exec_updates["concurrency"] = int(payload.concurrency)
+            if payload is not None and payload.request_timeout_s is not None:
+                exec_updates["request_timeout_s"] = float(payload.request_timeout_s)
             if exec_updates:
                 cfg = replace(cfg, execution=replace(cfg.execution, **exec_updates))
         except (ConfigError, ValueError) as exc:
@@ -2884,6 +2887,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "resume": True,
                 "is_mock": _is_config_mock(cfg),
                 "concurrency": cfg.execution.concurrency,
+                "request_timeout_s": cfg.execution.request_timeout_s,
                 "evaluation_mode": cfg.evaluation_mode,
             }),
         )

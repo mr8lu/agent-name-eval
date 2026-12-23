@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>agent-name-eval - Experimental Evaluation Workbench</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='15' font-weight='700' fill='%23ffffff'%3EAE%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/styles.css?v=6">
+  <link rel="stylesheet" href="/static/styles.css?v=7">
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -102,11 +102,11 @@
                 </div>
                 <div class="field-group">
                   <label class="field-label" for="cfg-agentic-step-timeout">Step Timeout (`step_timeout_s`)</label>
-                  <input id="cfg-agentic-step-timeout" class="text-input" type="number" min="1" max="3600" step="1" value="15">
+                  <input id="cfg-agentic-step-timeout" class="text-input" type="number" min="1" max="3600" step="1" value="120">
                 </div>
                 <div class="field-group">
                   <label class="field-label" for="cfg-agentic-trial-timeout">Trial Timeout (`trial_timeout_s`)</label>
-                  <input id="cfg-agentic-trial-timeout" class="text-input" type="number" min="1" max="86400" step="5" value="120">
+                  <input id="cfg-agentic-trial-timeout" class="text-input" type="number" min="1" max="86400" step="5" value="600">
                 </div>
               </div>
 
@@ -184,8 +184,11 @@
                 <div class="btn-group">
                   <button type="button" id="btn-set-manual-names" class="btn btn-primary btn-sm">Set Manual Name(s)</button>
                   <button type="button" id="btn-add-manual-names" class="btn btn-secondary btn-sm">+ Add Name(s)</button>
+                  <button type="button" id="btn-clear-manual-names" class="btn btn-ghost btn-sm" title="Clear all named conditions and keep only the neutral baseline">Clear Names</button>
                 </div>
               </div>
+
+              <div id="manual-active-names-bar" class="manual-active-names-bar mt-8" aria-label="Active configured agent names"></div>
 
               <div id="manual-prompt-preview" class="manual-prompt-preview" aria-live="polite">
                 Type an agent name above to preview the exact system prompt sent to the model.
@@ -376,7 +379,7 @@
               </div>
             </div>
 
-            <div class="form-row four-col">
+            <div class="form-row five-col">
               <div class="field-group">
                 <label class="field-label" for="cfg-repeats">Repeats per Cell</label>
                 <input id="cfg-repeats" class="text-input" type="number" min="1" max="20" value="2">
@@ -388,6 +391,10 @@
               <div class="field-group">
                 <label class="field-label" for="cfg-concurrency">Concurrency</label>
                 <input id="cfg-concurrency" class="text-input" type="number" min="1" max="64" value="16">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfg-request-timeout" title="Per-request HTTP timeout in seconds (raise for slow thinking models)">Request Timeout (s)</label>
+                <input id="cfg-request-timeout" class="text-input" type="number" min="5" max="1800" step="10" value="240">
               </div>
               <div class="field-group">
                 <label class="field-label" for="cfg-seed">Random Seed</label>
@@ -555,6 +562,10 @@
               <label class="resume-conc-label" for="monitor-resume-concurrency" title="Override concurrency when resuming (lower helps avoid HTTP 429 rate limits)">
                 <span>Concurrency</span>
                 <input id="monitor-resume-concurrency" class="text-input input-xs mono" type="number" min="1" max="32" value="2">
+              </label>
+              <label class="resume-conc-label" for="monitor-resume-timeout" title="Override per-request HTTP timeout in seconds when resuming (higher helps avoid ReadTimeout on slow thinking models)">
+                <span>Timeout (s)</span>
+                <input id="monitor-resume-timeout" class="text-input input-xs mono" type="number" min="5" max="1800" step="10" value="240" style="width:68px;">
               </label>
               <button type="button" id="monitor-resume-failed-btn" class="btn btn-warning btn-sm">Resume Failed Tasks</button>
             </div>
@@ -803,6 +814,6 @@
     </section>
   </main>
 
-  <script type="module" src="/static/app.js?v=9"></script>
+  <script type="module" src="/static/app.js?v=10"></script>
 </body>
 </html>

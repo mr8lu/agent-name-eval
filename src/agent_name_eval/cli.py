@@ -173,6 +173,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional override for execution.concurrency (useful when resuming after 429 rate limits).",
     )
+    run_p.add_argument(
+        "--request-timeout",
+        type=float,
+        default=None,
+        help="Optional override for execution.request_timeout_s in seconds (useful when resuming after ReadTimeout errors).",
+    )
 
     pf_p = sub.add_parser(
         "preflight",
@@ -629,6 +635,13 @@ def main(argv: list[str] | None = None) -> int:
             from dataclasses import replace
 
             cfg = replace(cfg, execution=replace(cfg.execution, concurrency=int(args.concurrency)))
+        if getattr(args, "request_timeout", None) is not None and float(args.request_timeout) > 0:
+            from dataclasses import replace
+
+            cfg = replace(
+                cfg,
+                execution=replace(cfg.execution, request_timeout_s=float(args.request_timeout)),
+            )
         out_dir = args.out or cfg.output.out_dir
         res = asyncio.run(
             execute_experiment(

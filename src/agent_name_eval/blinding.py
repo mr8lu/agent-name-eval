@@ -733,6 +733,8 @@ def blind_agent_trajectory(
                     continue
                 step_out: dict[str, Any] = {}
                 for skey, sval in raw_step.items():
+                    if skey == "provider_parts":
+                        continue
                     if skey == "assistant_text" and isinstance(sval, str):
                         step_out[skey] = _scrub_str(sval, allow_pronouns=True)
                     elif skey == "tool_calls" and isinstance(sval, list):
@@ -740,6 +742,8 @@ def blind_agent_trajectory(
                         for tc in sval:
                             if isinstance(tc, dict):
                                 tc_copy = dict(tc)
+                                tc_copy.pop("thought_signature", None)
+                                tc_copy.pop("thoughtSignature", None)
                                 if isinstance(tc_copy.get("id"), str):
                                     tc_copy["id"] = _scrub_str(tc_copy["id"], allow_pronouns=False)
                                 if "arguments" in tc_copy:

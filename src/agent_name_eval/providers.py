@@ -185,6 +185,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    thought_signature: str | None = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +205,7 @@ class ToolTurnResponse:
     tokens_out: int = 0
     latency_s: float = 0.0
     stop_reason: str = "end_turn"
+    provider_parts: list[dict[str, Any]] | None = None
 
 
 class ProviderError(RuntimeError):
@@ -790,16 +792,21 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
     if provider in {"gemini", "vertex_gemini"}:
         candidates = payload.get("candidates") or []
         text_parts: list[str] = []
+        thought_parts: list[str] = []
         if candidates:
             content = candidates[0].get("content") or {}
             for p in content.get("parts") or []:
-                if "text" in p:
-                    text_parts.append(str(p["text"]))
+                if isinstance(p, dict) and "text" in p and p["text"] is not None:
+                    if p.get("thought") is True:
+                        thought_parts.append(str(p["text"]))
+                    else:
+                        text_parts.append(str(p["text"]))
         meta = payload.get("usageMetadata") or {}
         in_tok = int(meta.get("promptTokenCount", 0))
         out_tok = int(meta.get("candidatesTokenCount", 0))
+        visible = "".join(text_parts) if text_parts else "".join(thought_parts)
         return GenerationResult(
-            text="".join(text_parts),
+            text=visible,
             usage={
                 "prompt_tokens": in_tok,
                 "completion_tokens": out_tok,
@@ -872,6 +879,8 @@ def serialize_tools_for_responses(tools: list[ToolSpec]) -> list[dict[str, Any]]
 def _coerce_tool_call(raw: ToolCall | dict[str, Any], idx: int = 0) -> ToolCall:
     if isinstance(raw, ToolCall):
         return raw
+    raw_sig = raw.get("thought_signature") or raw.get("thoughtSignature")
+    thought_sig = str(raw_sig) if raw_sig else None
     if "function" in raw and isinstance(raw["function"], dict):
         fn = raw["function"]
         raw_args = fn.get("arguments", {})
@@ -888,6 +897,7 @@ def _coerce_tool_call(raw: ToolCall | dict[str, Any], idx: int = 0) -> ToolCall:
             id=str(raw.get("id") or f"call_{idx + 1}"),
             name=str(fn.get("name") or ""),
             arguments=args,
+            thought_signature=thought_sig,
         )
     raw_args = raw.get("arguments", raw.get("input", {}))
     if isinstance(raw_args, str):
@@ -903,6 +913,7 @@ def _coerce_tool_call(raw: ToolCall | dict[str, Any], idx: int = 0) -> ToolCall:
         id=str(raw.get("id") or f"call_{idx + 1}"),
         name=str(raw.get("name") or ""),
         arguments=args,
+        thought_signature=thought_sig,
     )
 
 
@@ -1023,11 +1034,21 @@ def _serialize_messages_for_anthropic(
             if isinstance(msg.get("content"), list):
                 out.append({"role": "assistant", "content": msg["content"]})
                 continue
+            raw_tcs = msg.get("tool_calls") or []
+            prov_parts = msg.get("provider_parts")
+            if (
+                isinstance(prov_parts, list)
+                and prov_parts
+                and all(isinstance(b, dict) and "type" in b for b in prov_parts)
+            ):
+                tu_count = sum(1 for b in prov_parts if b.get("type") == "tool_use")
+                if tu_count == len(raw_tcs):
+                    out.append({"role": "assistant", "content": [dict(b) for b in prov_parts]})
+                    continue
             blocks: list[dict[str, Any]] = []
             text_val = str(msg.get("content") or "")
             if text_val:
                 blocks.append({"type": "text", "text": text_val})
-            raw_tcs = msg.get("tool_calls") or []
             for idx, raw_tc in enumerate(raw_tcs):
                 tc = _coerce_tool_call(raw_tc, idx)
                 blocks.append(
@@ -1102,21 +1123,36 @@ def _serialize_messages_for_vertex(
         if role == "user":
             contents.append({"role": "user", "parts": [{"text": str(msg.get("content") or "")}]})
         elif role in {"assistant", "model"}:
+            raw_tcs = msg.get("tool_calls") or []
+            prov_parts = msg.get("provider_parts")
+            if (
+                isinstance(prov_parts, list)
+                and prov_parts
+                and all(
+                    isinstance(p, dict)
+                    and ("text" in p or "functionCall" in p or "thought" in p or "thoughtSignature" in p)
+                    for p in prov_parts
+                )
+            ):
+                fc_count = sum(1 for p in prov_parts if isinstance(p.get("functionCall"), dict))
+                if fc_count == len(raw_tcs):
+                    contents.append({"role": "model", "parts": [dict(p) for p in prov_parts]})
+                    continue
             parts: list[dict[str, Any]] = []
             text_val = str(msg.get("content") or "")
             if text_val:
                 parts.append({"text": text_val})
-            raw_tcs = msg.get("tool_calls") or []
             for idx, raw_tc in enumerate(raw_tcs):
                 tc = _coerce_tool_call(raw_tc, idx)
-                parts.append(
-                    {
-                        "functionCall": {
-                            "name": tc.name,
-                            "args": tc.arguments,
-                        }
+                fc_part: dict[str, Any] = {
+                    "functionCall": {
+                        "name": tc.name,
+                        "args": tc.arguments,
                     }
-                )
+                }
+                if tc.thought_signature:
+                    fc_part["thoughtSignature"] = tc.thought_signature
+                parts.append(fc_part)
             if not parts:
                 parts.append({"text": ""})
             contents.append({"role": "model", "parts": parts})
@@ -1380,20 +1416,29 @@ def parse_tool_response(
             tokens_out=out_tok,
             latency_s=latency_s,
             stop_reason=stop,
+            provider_parts=[dict(b) for b in blocks if isinstance(b, dict)] or None,
         )
 
     if provider in {"gemini", "vertex_gemini"}:
         candidates = payload.get("candidates") or []
         text_parts = []
+        thought_text_parts = []
         tool_calls = []
+        raw_parts: list[dict[str, Any]] = []
         finish_reason = ""
         if candidates:
             first = candidates[0]
             finish_reason = str(first.get("finishReason") or "")
             content = first.get("content") or {}
             for idx, part in enumerate(content.get("parts") or []):
+                if not isinstance(part, dict):
+                    continue
+                raw_parts.append(dict(part))
                 if "text" in part and part["text"] is not None:
-                    text_parts.append(str(part["text"]))
+                    if part.get("thought") is True:
+                        thought_text_parts.append(str(part["text"]))
+                    else:
+                        text_parts.append(str(part["text"]))
                 if "functionCall" in part and isinstance(part["functionCall"], dict):
                     fc = part["functionCall"]
                     raw_args = fc.get("args", {})
@@ -1406,11 +1451,13 @@ def parse_tool_response(
                         args = raw_args
                     else:
                         args = {}
+                    raw_sig = part.get("thoughtSignature") or part.get("thought_signature")
                     tool_calls.append(
                         ToolCall(
                             id=str(fc.get("id") or f"vertex_fc_{idx + 1}"),
                             name=str(fc.get("name") or ""),
                             arguments=args,
+                            thought_signature=str(raw_sig) if raw_sig else None,
                         )
                     )
         meta = payload.get("usageMetadata") or {}
@@ -1422,14 +1469,18 @@ def parse_tool_response(
             stop = "max_tokens"
         else:
             stop = "end_turn"
+        visible_text = "".join(text_parts)
+        if not visible_text and not tool_calls and thought_text_parts:
+            visible_text = "".join(thought_text_parts)
         return ToolTurnResponse(
-            text="".join(text_parts),
+            text=visible_text,
             tool_calls=tool_calls,
             raw=payload,
             tokens_in=in_tok,
             tokens_out=out_tok,
             latency_s=latency_s,
             stop_reason=stop,
+            provider_parts=raw_parts or None,
         )
 
     raise ProviderError(f"Unsupported provider '{provider}' in parse_tool_response")

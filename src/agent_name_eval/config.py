@@ -256,7 +256,7 @@ class ExecutionConfig:
     repeats: int = 5
     concurrency: int = 8
     seed: int = 42
-    request_timeout_s: float = 120.0
+    request_timeout_s: float = 240.0
     retries: RetryConfig = field(default_factory=RetryConfig)
     permutation_resamples: int = 2000
     bootstrap_resamples: int = 1000
@@ -309,8 +309,8 @@ class A2AConfig:
 class AgenticConfig:
     max_steps: int = 20
     max_tool_calls: int = 40
-    step_timeout_s: float = 30.0
-    trial_timeout_s: float = 300.0
+    step_timeout_s: float = 120.0
+    trial_timeout_s: float = 600.0
     tools: list[str] = field(default_factory=lambda: list(DEFAULT_AGENTIC_TOOLS))
     sandbox_mode: str = "tempdir"
     checkpoint_every_step: bool = True
@@ -927,7 +927,7 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
         repeats=repeats,
         concurrency=concurrency,
         seed=int(exec_raw.get("seed", 42)),
-        request_timeout_s=float(exec_raw.get("request_timeout_s", 120.0)),
+        request_timeout_s=float(exec_raw.get("request_timeout_s", 240.0)),
         retries=retries,
         permutation_resamples=int(exec_raw.get("permutation_resamples", 2000)),
         bootstrap_resamples=int(exec_raw.get("bootstrap_resamples", 1000)),
@@ -984,7 +984,7 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
 
     raw_trial_timeout = agentic_raw.get(
         "trial_timeout_s",
-        agentic_raw.get("wall_time_budget_s", 300.0),
+        agentic_raw.get("wall_time_budget_s", 600.0),
     )
     raw_tools = agentic_raw.get("tools")
     if raw_tools is None:
@@ -997,7 +997,7 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
     agentic_cfg = AgenticConfig(
         max_steps=int(agentic_raw.get("max_steps", 20)),
         max_tool_calls=int(agentic_raw.get("max_tool_calls", 40)),
-        step_timeout_s=float(agentic_raw.get("step_timeout_s", 30.0)),
+        step_timeout_s=float(agentic_raw.get("step_timeout_s", 120.0)),
         trial_timeout_s=float(raw_trial_timeout),
         tools=parsed_tools,
         sandbox_mode=str(agentic_raw.get("sandbox_mode", "tempdir")),

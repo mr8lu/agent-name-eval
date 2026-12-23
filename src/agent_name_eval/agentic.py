@@ -23,12 +23,18 @@ from typing import Any
 from agent_name_eval.checkpoint import JsonlCheckpointWriter, load_jsonl_checkpoint
 from agent_name_eval.config import NameCondition
 from agent_name_eval.graders import GradeResult, grade_response
-from agent_name_eval.providers import BaseProvider, ToolCall, ToolResult, ToolSpec
+from agent_name_eval.providers import (
+    BaseProvider,
+    ProviderError,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+)
 from agent_name_eval.tasks import Task
 
 DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024  # 16 KB
-DEFAULT_STEP_TIMEOUT_S = 30.0
-DEFAULT_WALL_TIME_BUDGET_S = 300.0
+DEFAULT_STEP_TIMEOUT_S = 120.0
+DEFAULT_WALL_TIME_BUDGET_S = 600.0
 DEFAULT_MAX_STEPS = 20
 DEFAULT_MAX_TOOL_CALLS = 40
 
@@ -1130,13 +1136,15 @@ def _rebuild_messages_from_steps(
     for step in steps:
         tcs = step.get("tool_calls") or []
         trs = step.get("tool_results") or []
-        messages.append(
-            {
-                "role": "assistant",
-                "content": str(step.get("assistant_text") or ""),
-                "tool_calls": tcs,
-            }
-        )
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": str(step.get("assistant_text") or ""),
+            "tool_calls": tcs,
+        }
+        prov_parts = step.get("provider_parts")
+        if isinstance(prov_parts, list) and prov_parts:
+            assistant_msg["provider_parts"] = prov_parts
+        messages.append(assistant_msg)
         if trs:
             messages.append({"role": "tool", "tool_results": trs})
     return messages
@@ -1315,7 +1323,8 @@ async def run_agentic_trial(
                     status = "timeout"
                     break
 
-                call_timeout = min(float(step_timeout_s), remaining_wall)
+                provider_timeout_s = float(getattr(provider, "timeout_s", 0.0) or 0.0)
+                call_timeout = min(max(float(step_timeout_s), provider_timeout_s), remaining_wall)
                 step_t0 = time.perf_counter()
                 provider_ctx = {
                     "condition": condition,
@@ -1340,6 +1349,8 @@ async def run_agentic_trial(
                 except asyncio.TimeoutError:
                     status = "timeout"
                     break
+                except ProviderError:
+                    raise
                 except Exception as exc:
                     err_step = {
                         "step_idx": step_idx,
@@ -1391,16 +1402,22 @@ async def run_agentic_trial(
                     "tokens_out": int(turn.tokens_out),
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
+                if (
+                    turn.provider_parts
+                    and len(executed_calls) == len(turn.tool_calls)
+                ):
+                    step_record["provider_parts"] = turn.provider_parts
                 steps.append(step_record)
                 new_steps_executed += 1
 
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": turn.text,
-                        "tool_calls": step_record["tool_calls"],
-                    }
-                )
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": turn.text,
+                    "tool_calls": step_record["tool_calls"],
+                }
+                if "provider_parts" in step_record:
+                    assistant_msg["provider_parts"] = step_record["provider_parts"]
+                messages.append(assistant_msg)
                 if step_record["tool_results"]:
                     messages.append(
                         {
