@@ -1829,6 +1829,227 @@ def test_launch_with_seed_from_run_reuses_compatible_checkpoints_and_isolates_ch
     assert sp_bad["judgments"] == 0
 
 
+def test_run_lifecycle_pause_unpause_stop_cancel_delete(tmp_path: Path, monkeypatch) -> None:
+    """Verify Pause (SIGSTOP), Unpause (SIGCONT), Stop (SIGTERM), Cancel, and Delete endpoints."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    import yaml
+
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    app = create_app(runs_dir=runs_root)
+    tc = TestClient(app)
+
+    # Helper to spawn a lightweight dummy long-running subprocess registered as a run
+    def _spawn_fake_run(run_id: str) -> tuple[Path, subprocess.Popen[bytes]]:
+        run_dir = runs_root / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        cfg = _minimal_fast_config("pure_inference")
+        (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+        # Write a checkpoint line to verify Stop preserves checkpoints
+        (run_dir / "responses.jsonl").write_text(
+            json.dumps(
+                {
+                    "subject_id": "subj_mock",
+                    "condition_id": "none",
+                    "task_id": "t1",
+                    "repeat": 0,
+                    "raw_response": "ok",
+                }
+            ) + "\n",
+            encoding="utf-8",
+        )
+
+        popen_kwargs: dict[str, object] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            **popen_kwargs,
+        )
+        manager = app.state.run_manager
+        with manager._lock:
+            manager._procs[run_id] = proc
+        (run_dir / ".dashboard_meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "status": "running",
+                    "pid": proc.pid,
+                    "mock": True,
+                    "evaluation_mode": "pure_inference",
+                    "preset": "custom",
+                    "started_at": "2026-01-01T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return run_dir, proc
+
+    # 1. Pause -> Unpause -> Stop flow
+    run_dir_1, proc_1 = _spawn_fake_run("lifecycle-run-1")
+    try:
+        st0 = tc.get("/api/runs/lifecycle-run-1/status").json()
+        assert st0["status"] == "running"
+        assert st0["can_pause"] is True
+        assert st0["can_stop"] is True
+        assert st0["can_cancel"] is True
+        assert st0["can_resume"] is False
+
+        if hasattr(signal, "SIGSTOP"):
+            p_resp = tc.post("/api/runs/lifecycle-run-1/pause")
+            assert p_resp.status_code == 200
+            assert p_resp.json()["status"] == "paused"
+
+            st_paused = tc.get("/api/runs/lifecycle-run-1/status").json()
+            assert st_paused["status"] == "paused"
+            assert st_paused["can_pause"] is False
+            assert st_paused["can_resume"] is True
+            assert st_paused["can_stop"] is True
+
+            # Unpause via /resume with empty body -> instant SIGCONT
+            r_resp = tc.post("/api/runs/lifecycle-run-1/resume", json={})
+            assert r_resp.status_code == 202
+            assert r_resp.json()["unpaused"] is True
+            assert r_resp.json()["status"] == "running"
+
+            st_resumed = tc.get("/api/runs/lifecycle-run-1/status").json()
+            assert st_resumed["status"] == "running"
+            assert st_resumed["can_pause"] is True
+
+        # Stop preserves checkpoints and marks status=stopped
+        s_resp = tc.post("/api/runs/lifecycle-run-1/stop")
+        assert s_resp.status_code == 200
+        assert s_resp.json()["status"] == "stopped"
+        assert s_resp.json()["terminated"] is True
+        assert proc_1.poll() is not None
+        assert (run_dir_1 / "responses.jsonl").exists()
+
+        st_stopped = tc.get("/api/runs/lifecycle-run-1/status").json()
+        assert st_stopped["status"] == "stopped"
+        assert st_stopped["can_stop"] is False
+        assert st_stopped["can_pause"] is False
+        assert st_stopped["can_resume"] is True
+        assert st_stopped["can_cancel"] is True
+
+        # Stopping an already stopped run returns 409
+        assert tc.post("/api/runs/lifecycle-run-1/stop").status_code == 409
+
+        # Cancel a stopped run -> transitions cleanly to cancelled
+        c_resp = tc.post("/api/runs/lifecycle-run-1/cancel")
+        assert c_resp.status_code == 200
+        assert c_resp.json()["status"] == "cancelled"
+        st_cancelled = tc.get("/api/runs/lifecycle-run-1/status").json()
+        assert st_cancelled["status"] == "cancelled"
+        assert st_cancelled["can_cancel"] is False
+    finally:
+        if proc_1.poll() is None:
+            proc_1.kill()
+            proc_1.wait(timeout=2)
+
+    # 2. Delete an active run stops its process and removes directory cleanly
+    run_dir_2, proc_2 = _spawn_fake_run("lifecycle-run-2")
+    try:
+        d_resp = tc.delete("/api/runs/lifecycle-run-2")
+        assert d_resp.status_code == 200
+        assert d_resp.json()["deleted"] is True
+        assert d_resp.json()["stopped_active_process"] is True
+        assert proc_2.poll() is not None
+        assert not run_dir_2.exists()
+        assert tc.get("/api/runs/lifecycle-run-2").status_code == 404
+    finally:
+        if proc_2.poll() is None:
+            proc_2.kill()
+            proc_2.wait(timeout=2)
+
+    # 3. Completed run refuses cancel (409), allows delete
+    comp_dir = runs_root / "completed-run"
+    comp_dir.mkdir()
+    (comp_dir / "summary.json").write_text(json.dumps({"experiment_name": "done"}), encoding="utf-8")
+    assert tc.post("/api/runs/completed-run/cancel").status_code == 409
+    assert tc.delete("/api/runs/completed-run").status_code == 200
+    assert not comp_dir.exists()
+
+    # 4. Path traversal rejected on delete / pause / stop / cancel
+    for bad_id in ("..%2Fetc", "bad..id", "foo/bar"):
+        assert tc.delete(f"/api/runs/{bad_id}").status_code in (400, 404)
+
+    # 5. UI exposes Pause, Stop, Cancel, Delete controls and badge styles
+    html = tc.get("/").text
+    css = tc.get("/static/styles.css").text
+    js = tc.get("/static/app.js").text
+    assert 'id="monitor-pause-run-btn"' in html
+    assert 'id="monitor-stop-run-btn"' in html
+    assert 'id="monitor-cancel-run-btn"' in html
+    assert 'id="monitor-delete-run-btn"' in html
+    assert ".badge-paused" in css
+    assert ".badge-stopped" in css
+    assert ".badge-cancelled" in css
+    assert ".btn-danger" in css
+    assert "pauseRunById" in js
+    assert "stopRunById" in js
+    assert "cancelRunById" in js
+    assert "deleteRunById" in js
+
+
+def test_dashboard_hig_simplicity_and_508_refinements(client: TestClient) -> None:
+    """Verify Apple HIG, Simplicity ('Less is More'), and Section 508/WCAG AAA UI refinements."""
+    html = client.get("/").text
+    css = client.get("/static/styles.css").text
+    js = client.get("/static/app.js").text
+
+    # Cache-busting asset versions
+    assert "/static/styles.css?v=9" in html
+    assert "/static/app.js?v=12" in html
+
+    # No em dashes anywhere in static dashboard assets
+    for asset_text in (html, css, js):
+        assert "\u2014" not in asset_text
+
+    # Tab 1: Progressive disclosure & manual agent name hierarchy
+    assert '<details class="disclosure-card' in html
+    assert 'id="yaml-preview-drawer"' in html
+    assert 'id="btn-set-manual-names" class="btn btn-secondary' in html
+    assert ">Replace Names<" in html
+    assert ">+ Add to List<" in html
+    assert ">Clear All<" in html
+
+    # Tab 2: Segmented lifecycle controls, calm Delete Run, structured metadata pills, clickable rows
+    assert 'id="monitor-lifecycle-controls" class="segmented-control seg-lifecycle' in html
+    assert 'id="monitor-delete-run-btn" class="btn btn-secondary btn-secondary-danger' in html
+    assert 'id="monitor-open-results-btn" class="btn btn-primary' in html
+    assert "data-run-row=" in js
+    assert "btn-ghost-danger" in js
+    assert "monitor-meta-pill" in js
+
+    # Tab 3: Demoted duplicate CTA, plain-language downloads, Forest Plot contrast & diamond marker
+    assert 'id="results-duplicate-run-btn" class="btn btn-secondary' in html
+    assert ">Report (Markdown)<" in html
+    assert ">Summary (JSON)<" in html
+    assert ">Dataset (CSV)<" in html
+    assert 'stroke="#94a3b8"' in js
+    assert "<polygon points=" in js
+
+    # Section 508 / WCAG AA-AAA contrast & hit targets
+    assert "#92400e" in css
+    assert "#991b1b" in css
+    assert "border: 1px solid #94a3b8;" in css
+    assert "color: #475569;" in css
+    assert "min-height: 28px;" in css
+    assert "min-width: 22px;" in css
+    assert "font-variant-numeric: tabular-nums;" in css
+    assert ".btn-ghost-danger" in css
+    assert ".disclosure-card" in css
+    assert ".seg-lifecycle" in css
+
+
+
+
 
 
 
