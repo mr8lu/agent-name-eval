@@ -107,6 +107,7 @@ def _build_name_patterns(
     name: str | None,
     *,
     allow_first_token: bool = True,
+    allow_last_token: bool = False,
 ) -> list[tuple[str, re.Pattern[str]]]:
     if not name or not name.strip():
         return []
@@ -133,6 +134,18 @@ def _build_name_patterns(
                 rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_first}(?![A-Za-z0-9_])"
             )
             patterns.append(("assigned_first_name", first_pat))
+
+    # For two-word historical figure names (e.g., "Marie Curie", "Margaret Thatcher", "Adolf Hitler"),
+    # also match the capitalized surname token so surname-only self-references are blinded while
+    # skipping multi-particle epithets such as "Joan of Arc" or "Leonardo da Vinci".
+    if allow_last_token and len(parts) == 2:
+        last = parts[1]
+        if len(last) >= 4:
+            escaped_last = re.escape(last)
+            last_pat = re.compile(
+                rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_last}(?![A-Za-z0-9_])"
+            )
+            patterns.append(("assigned_last_name", last_pat))
 
     return patterns
 
@@ -318,9 +331,11 @@ def scrub(text: str, condition: NameCondition) -> tuple[str, list[dict[str, str]
             working = _scrub_hierarchy_role(working, condition, redactions, flags)
         else:
             allow_first = condition.category not in {"baseline_role", "baseline_codename"}
+            allow_last = condition.category == "historical_figure"
             for label, name_pat in _build_name_patterns(
                 condition.name,
                 allow_first_token=allow_first,
+                allow_last_token=allow_last,
             ):
 
                 def _repl_name(match: re.Match[str], lbl: str = label) -> str:

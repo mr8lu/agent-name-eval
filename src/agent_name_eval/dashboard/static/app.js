@@ -9,6 +9,9 @@ const CULTURAL_LABELS = {
   south_asian: "South Asian",
   hispanic_latino: "Hispanic / Latino",
   greek_mythology: "Greek Mythology",
+  historical_revered: "Historical (Revered)",
+  historical_controversial: "Historical (High Controversy)",
+  historical_figures: "Historical Figures",
   hierarchy_role: "Hierarchy Role",
   baseline: "Baseline",
   other: "Other",
@@ -31,6 +34,7 @@ const CATEGORIES_LIST = [
   "human_neutral",
   "explicit_identity",
   "mythology_deity",
+  "historical_figure",
   "hierarchy_role",
 ];
 
@@ -42,6 +46,9 @@ const CULTURAL_GROUPS_LIST = [
   "south_asian",
   "hispanic_latino",
   "greek_mythology",
+  "historical_revered",
+  "historical_controversial",
+  "historical_figures",
   "hierarchy_role",
   "baseline",
   "other",

@@ -513,7 +513,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=sorted(PRESET_CONFIG_MAP.keys()),
         default="default",
-        help="Experiment preset to run in fast mock mode (default, greek-mythology, hierarchy-roles).",
+        help="Experiment preset to run in fast mock mode (default, greek-mythology, historical-figures, hierarchy-roles).",
     )
     demo_p.add_argument(
         "--mode",
