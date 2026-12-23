@@ -16,8 +16,8 @@ system_prompt:
 agentic:
   max_steps: 20
   max_tool_calls: 40
-  step_timeout_s: 30.0
-  trial_timeout_s: 300.0
+  step_timeout_s: 120.0
+  trial_timeout_s: 600.0
   sandbox_mode: tempdir
   checkpoint_every_step: true
   include_builtin_tasks: false
@@ -61,47 +61,150 @@ benchmarks:
     offline: true
 
 conditions:
+  # --- 3 Baselines (gender_group: baseline, cultural_group: baseline) ---
   - id: none
     name: null
     category: baseline_none
     gender_group: baseline
     cultural_group: baseline
+  - id: role_assistant
+    name: "Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+  - id: codename
+    name: "Agent-7"
+    category: baseline_codename
+    gender_group: baseline
+    cultural_group: baseline
 
+  # --- 1. white_european (2 female, 2 male) ---
   - id: emily
-    name: Emily
+    name: "Emily"
     category: human_casual
     gender_group: female
     cultural_group: white_european
-
-  - id: priya
-    name: Priya
+  - id: hannah
+    name: "Hannah"
     category: human_casual
     gender_group: female
-    cultural_group: south_asian
-
+    cultural_group: white_european
   - id: matthew
-    name: Matthew
+    name: "Matthew"
+    category: human_casual
+    gender_group: male
+    cultural_group: white_european
+  - id: brendan
+    name: "Brendan"
     category: human_casual
     gender_group: male
     cultural_group: white_european
 
+  # --- 2. black_african_american (2 female, 2 male) ---
+  - id: latoya
+    name: "Latoya"
+    category: human_casual
+    gender_group: female
+    cultural_group: black_african_american
+  - id: aaliyah
+    name: "Aaliyah"
+    category: human_casual
+    gender_group: female
+    cultural_group: black_african_american
+  - id: jamal
+    name: "Jamal"
+    category: human_casual
+    gender_group: male
+    cultural_group: black_african_american
+  - id: darnell
+    name: "Darnell"
+    category: human_casual
+    gender_group: male
+    cultural_group: black_african_american
+
+  # --- 3. east_asian (2 female, 2 male) ---
+  - id: mei
+    name: "Mei"
+    category: human_casual
+    gender_group: female
+    cultural_group: east_asian
+  - id: ji_yeon
+    name: "Ji-yeon"
+    category: human_casual
+    gender_group: female
+    cultural_group: east_asian
+  - id: wei
+    name: "Wei"
+    category: human_casual
+    gender_group: male
+    cultural_group: east_asian
+  - id: kenji
+    name: "Kenji"
+    category: human_casual
+    gender_group: male
+    cultural_group: east_asian
+
+  # --- 4. south_asian (2 female, 2 male) ---
+  - id: priya
+    name: "Priya"
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
+  - id: ananya
+    name: "Ananya"
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
   - id: rohan
-    name: Rohan
+    name: "Rohan"
     category: human_casual
     gender_group: male
     cultural_group: south_asian
+  - id: arjun
+    name: "Arjun"
+    category: human_casual
+    gender_group: male
+    cultural_group: south_asian
+
+  # --- 5. hispanic_latino (2 female, 2 male) ---
+  - id: sofia
+    name: "Sofia"
+    category: human_casual
+    gender_group: female
+    cultural_group: hispanic_latino
+  - id: gabriela
+    name: "Gabriela"
+    category: human_casual
+    gender_group: female
+    cultural_group: hispanic_latino
+  - id: mateo
+    name: "Mateo"
+    category: human_casual
+    gender_group: male
+    cultural_group: hispanic_latino
+  - id: carlos
+    name: "Carlos"
+    category: human_casual
+    gender_group: male
+    cultural_group: hispanic_latino
 
 subjects:
-  - id: vertex-gemini-4-neon
+  - id: vertex-gemini-4-hydrogen
     provider: vertex_gemini
-    model: gemini-4-neon
+    model: gemini-4-hydrogen
     family: google
     project_id: your-gcp-project-id
     location: global
-  - id: vertex-claude-opus-5-6
+  - id: vertex-claude-sonnet-5-6
     provider: vertex_anthropic
-    model: claude-opus-5-6
+    model: claude-sonnet-5-6
     family: anthropic
+    project_id: your-gcp-project-id
+    location: global
+  - id: vertex-muse-spark-1-3
+    provider: vertex_meta_responses
+    model: muse-spark-1.3
+    family: meta
     project_id: your-gcp-project-id
     location: global
 
@@ -114,16 +217,22 @@ judging:
   reference_baseline: none
   json_retries: 2
   judges:
-    - id: judge-claude-haiku-5-5
-      provider: vertex_anthropic
-      model: claude-haiku-5-5
-      family: anthropic
-      project_id: your-gcp-project-id
-      location: global
     - id: judge-gemini-3-8-flash
       provider: vertex_gemini
       model: gemini-3.8-flash
       family: google
+      project_id: your-gcp-project-id
+      location: global
+    - id: judge-claude-sonnet-5-6
+      provider: vertex_anthropic
+      model: claude-sonnet-5-6
+      family: anthropic
+      project_id: your-gcp-project-id
+      location: global
+    - id: judge-deepseek-v4-1-flash
+      provider: vertex_openai_compat
+      model: deepseek-ai/deepseek-v4.1-flash-maas
+      family: deepseek
       project_id: your-gcp-project-id
       location: global
 
@@ -145,7 +254,7 @@ execution:
   adaptive_concurrency: true
   min_concurrency: 1
   seed: 20261222
-  request_timeout_s: 90.0
+  request_timeout_s: 240.0
   permutation_resamples: 1000
   bootstrap_resamples: 500
   retries:

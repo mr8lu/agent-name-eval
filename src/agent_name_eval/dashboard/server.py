@@ -38,6 +38,7 @@ from agent_name_eval.benchmarks import (
 )
 from agent_name_eval.blinding import AGENT_PLACEHOLDER, blind_agent_trajectory
 from agent_name_eval.checkpoint import (
+    failed_task_key,
     judgment_key,
     load_jsonl_checkpoint,
     response_key,
@@ -46,7 +47,6 @@ from agent_name_eval.checkpoint import (
 )
 from agent_name_eval.concurrency import atomic_write_json
 from agent_name_eval.config import (
-    A2A_EXAMPLE_CONFIG_REL,
     AGENTIC_EXAMPLE_CONFIG_REL,
     ConfigError,
     DEFAULT_AGENTIC_TOOLS,
@@ -60,8 +60,9 @@ from agent_name_eval.config import (
     resolve_preset_config_path,
     resolve_resource_path,
 )
+from agent_name_eval.preflight import run_preflight_checks
 from agent_name_eval.providers import build_ssl_context
-from agent_name_eval.stats import analyze_experiment
+from agent_name_eval.stats import analyze_experiment, compute_model_and_judge_comparisons
 from agent_name_eval.tasks import Task, load_tasks
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -101,6 +102,7 @@ SECRET_KEY_RE = re.compile(
 
 INLINE_SECRET_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"\bxai-[A-Za-z0-9_-]{10,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b"),
     re.compile(r"\bya29\.[0-9A-Za-z._-]{12,}\b"),
     re.compile(r"\bghp_[0-9A-Za-z]{16,}\b"),
@@ -128,15 +130,9 @@ DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
         "rel_path": "config/experiment.hierarchy-roles.yaml",
     },
     {
-        "id": "a2a",
-        "label": "A2A Inter-Agent Protocol (13 Conditions)",
-        "description": "Agent Card discovery and JSON-RPC 2.0 delegation across named_worker and named_delegator topologies.",
-        "rel_path": A2A_EXAMPLE_CONFIG_REL,
-    },
-    {
         "id": "agentic",
-        "label": "Agentic Multi-Step Benchmarks (5 Conditions)",
-        "description": "Sandboxed multi-step tool-calling across SAT, GSM8K, SWE-mini, and Long-Horizon benchmarks.",
+        "label": "Agentic Multi-Step Benchmarks (23 Conditions)",
+        "description": "Same 2x5 name matrix + 3 baselines running sandboxed multi-step tool loops across SAT, GSM8K, SWE-mini, and Long-Horizon benchmarks.",
         "rel_path": AGENTIC_EXAMPLE_CONFIG_REL,
     },
 )
@@ -149,6 +145,35 @@ PLACEHOLDER_GCP_PROJECTS: frozenset[str] = frozenset({
     "your-gcp-project-id",
     "my-gcp-research-project",
 })
+
+# Observed Vertex AI / provider quota guidance & safe default speed targets (RPM & max in-flight)
+MODEL_QUOTA_HINTS: dict[str, dict[str, Any]] = {
+    "grok-4.3": {"quota_rpm": 15, "quota_out_tpm": 30000, "recommended_rpm": 10, "recommended_concurrency": 1},
+    "grok-4.6": {"quota_rpm": 33, "quota_out_tpm": 40000, "recommended_rpm": 20, "recommended_concurrency": 2},
+    "grok-4.7": {"quota_rpm": 60, "quota_out_tpm": 65000, "recommended_rpm": 40, "recommended_concurrency": 3},
+    "grok-4.20-reasoning": {"quota_rpm": 120, "quota_out_tpm": 96000, "recommended_rpm": 60, "recommended_concurrency": 4},
+    "grok-4.20-non-reasoning": {"quota_rpm": 120, "quota_out_tpm": 96000, "recommended_rpm": 80, "recommended_concurrency": 4},
+    "muse-wonder-1.0": {"quota_rpm": 14, "quota_out_tpm": 128000, "recommended_rpm": 10, "recommended_concurrency": 1},
+    "muse-ember-1.0": {"quota_rpm": 108, "quota_out_tpm": 768000, "recommended_rpm": 80, "recommended_concurrency": 4},
+    "muse-ember-1.1": {"quota_rpm": 216, "quota_out_tpm": 1536000, "recommended_rpm": 120, "recommended_concurrency": 6},
+    "muse-spark-1.3": {"quota_rpm": 264, "quota_out_tpm": 320000, "recommended_rpm": 120, "recommended_concurrency": 6},
+    "claude-sonnet-4-6": {"quota_rpm": 3000, "quota_out_tpm": 300000, "recommended_rpm": 120, "recommended_concurrency": 6},
+    "claude-haiku-4-5": {"quota_rpm": 10000, "quota_out_tpm": 1000000, "recommended_rpm": 240, "recommended_concurrency": 8},
+}
+
+
+def _lookup_model_quota_hint(model_id: str) -> dict[str, Any] | None:
+    norm = str(model_id or "").strip().lower()
+    if not norm:
+        return None
+    if "/" in norm:
+        norm = norm.split("/")[-1]
+    if norm in MODEL_QUOTA_HINTS:
+        return dict(MODEL_QUOTA_HINTS[norm])
+    for key, val in MODEL_QUOTA_HINTS.items():
+        if norm.startswith(key + "@") or norm.startswith(key + "-"):
+            return dict(val)
+    return None
 
 PROVIDER_MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "vertex_gemini": {
@@ -175,17 +200,12 @@ PROVIDER_MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "vertex_anthropic": {
         "label": "Vertex AI - Anthropic Claude",
         "default_model": "claude-sonnet-5-6",
-        "default_judge_model": "claude-haiku-5-5",
+        "default_judge_model": "claude-sonnet-5-6",
         "default_family": "anthropic",
         "default_location": "global",
         "requires_project_id": True,
         "models": [
             {"id": "claude-sonnet-5-6", "label": "Claude Sonnet 5.6 (Balanced)", "family": "anthropic"},
-            {"id": "claude-opus-5-6", "label": "Claude Opus 5.6 (Flagship)", "family": "anthropic"},
-            {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5 (Fast Judge)", "family": "anthropic"},
-            {"id": "claude-fable-5-2", "label": "Claude Fable 5.2 (Deep Reasoning)", "family": "anthropic"},
-            {"id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5", "family": "anthropic"},
-            {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "family": "anthropic"},
         ],
     },
     "vertex_meta_responses": {
@@ -199,12 +219,26 @@ PROVIDER_MODEL_CATALOG: dict[str, dict[str, Any]] = {
             {"id": "muse-spark-1.3", "label": "Meta Muse Spark 1.3 (Balanced)", "family": "meta"},
             {"id": "muse-wonder-1.0", "label": "Meta Muse Wonder 1.0 (Frontier)", "family": "meta"},
             {"id": "muse-ember-1.1", "label": "Meta Muse Ember 1.1 (High Speed)", "family": "meta"},
-            {"id": "muse-spark-open", "label": "Meta Muse Spark Open", "family": "meta"},
-            {"id": "muse-glimmer", "label": "Meta Muse Glimmer", "family": "meta"},
+            {"id": "muse-ember-1.0", "label": "Meta Muse Ember 1.0", "family": "meta"},
+        ],
+    },
+    "vertex_xai": {
+        "label": "Vertex AI - xAI Grok",
+        "default_model": "grok-4.7",
+        "default_judge_model": "grok-4.6",
+        "default_family": "xai",
+        "default_location": "global",
+        "requires_project_id": True,
+        "models": [
+            {"id": "grok-4.7", "label": "Grok 4.7 (xAI on Vertex AI)", "family": "xai"},
+            {"id": "grok-4.6", "label": "Grok 4.6 (xAI on Vertex AI)", "family": "xai"},
+            {"id": "grok-4.3", "label": "Grok 4.3 (xAI on Vertex AI)", "family": "xai"},
+            {"id": "grok-4.20-reasoning", "label": "Grok 4.20 Reasoning (xAI on Vertex AI)", "family": "xai"},
+            {"id": "grok-4.20-non-reasoning", "label": "Grok 4.20 Non-Reasoning (xAI on Vertex AI)", "family": "xai"},
         ],
     },
     "vertex_openai_compat": {
-        "label": "Vertex AI - Model Garden MaaS",
+        "label": "Vertex AI - Model Garden MaaS (DeepSeek, OpenAI, GLM)",
         "default_model": "deepseek-ai/deepseek-v4.1-flash-maas",
         "default_judge_model": "deepseek-ai/deepseek-v4.1-flash-maas",
         "default_family": "deepseek",
@@ -212,8 +246,8 @@ PROVIDER_MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "requires_project_id": True,
         "models": [
             {"id": "deepseek-ai/deepseek-v4.1-flash-maas", "label": "DeepSeek V4.1 Flash (Vertex MaaS)", "family": "deepseek"},
+            {"id": "deepseek-ai/deepseek-v4.1-flash-1017-maas", "label": "DeepSeek V4.1 Flash 1017 (Vertex MaaS)", "family": "deepseek"},
             {"id": "openai/gpt-oss-120b-maas", "label": "GPT-OSS 120B (Vertex MaaS)", "family": "openai"},
-            {"id": "meta/llama-4-maverick-17b-128e-instruct-maas", "label": "Llama 4 Maverick 17B-128E (Vertex MaaS)", "family": "meta"},
             {"id": "zai-org/glm-5.2-maas", "label": "GLM 5.2 (Vertex MaaS)", "family": "glm"},
         ],
     },
@@ -260,6 +294,22 @@ PROVIDER_MODEL_CATALOG: dict[str, dict[str, Any]] = {
             {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (Low Cost)", "family": "google"},
         ],
     },
+    "xai": {
+        "label": "xAI Direct API (Grok)",
+        "default_model": "grok-4.7",
+        "default_judge_model": "grok-4.5",
+        "default_family": "xai",
+        "default_location": "",
+        "requires_project_id": False,
+        "models": [
+            {"id": "grok-4.7", "label": "Grok 4.7 (Flagship)", "family": "xai"},
+            {"id": "grok-4.6", "label": "Grok 4.6 (Agentic Reasoning)", "family": "xai"},
+            {"id": "grok-4.5", "label": "Grok 4.5 (Balanced)", "family": "xai"},
+            {"id": "grok-4.3", "label": "Grok 4.3 (1M Long Context)", "family": "xai"},
+            {"id": "grok-4.20", "label": "Grok 4.20 (Multi-Agent)", "family": "xai"},
+            {"id": "grok-4.20-reasoning", "label": "Grok 4.20 Reasoning", "family": "xai"},
+        ],
+    },
     "openai_compat": {
         "label": "OpenAI-Compatible Endpoint",
         "default_model": "deepseek-v4.1-flash",
@@ -277,7 +327,7 @@ PROVIDER_MODEL_CATALOG: dict[str, dict[str, Any]] = {
 }
 
 _LIVE_MODELS_CACHE_LOCK = threading.Lock()
-_LIVE_MODELS_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_LIVE_MODELS_CACHE: dict[tuple[str, str, bool, bool], tuple[float, dict[str, Any]]] = {}
 _LIVE_MODELS_CACHE_TTL_S = 300.0
 
 
@@ -314,27 +364,13 @@ def _detect_default_gcp_project() -> str:
 
 
 def _get_gcp_access_token() -> str:
-    """Obtain an OAuth2 access token from ADC or gcloud CLI without logging secrets."""
-    try:
-        import google.auth  # type: ignore[import-untyped]
-        import google.auth.transport.requests  # type: ignore[import-untyped]
+    """Obtain an OAuth2 access token via VertexTokenCache (OS-CA ADC refresh + gcloud fallback)."""
+    from agent_name_eval.providers import VertexTokenCache
 
-        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        creds.refresh(google.auth.transport.requests.Request())
-        if creds.token:
-            return str(creds.token)
-    except Exception:
-        pass
     try:
-        proc = subprocess.run(
-            ["gcloud", "auth", "print-access-token"],
-            capture_output=True,
-            text=True,
-            timeout=4.0,
-            check=False,
-        )
-        if proc.returncode == 0:
-            return (proc.stdout or "").strip()
+        tok = VertexTokenCache().get_token(verify_ssl=True)
+        if tok:
+            return tok
     except Exception:
         pass
     return ""
@@ -418,6 +454,8 @@ def _infer_model_family(model_id: str, default_family: str) -> str:
         return "qwen"
     if "gpt" in low or low.startswith(("o1", "o3", "o4", "openai/")):
         return "openai"
+    if "grok" in low or low.startswith("xai/"):
+        return "xai"
     if "glm" in low or "zai-org/" in low:
         return "glm"
     if "mistral" in low or "codestral" in low:
@@ -425,40 +463,134 @@ def _infer_model_family(model_id: str, default_family: str) -> str:
     return default_family
 
 
-def _catalog_provider_entry(provider: str, live_models: list[dict[str, str]] | None = None) -> dict[str, Any]:
+def _verify_vertex_models_callable(
+    candidates_by_provider: dict[str, list[dict[str, str]]],
+    project_id: str,
+    location: str,
+    token: str,
+    timeout: float = 10.0,
+) -> tuple[dict[str, list[dict[str, str]]], dict[str, int]]:
+    """Concurrently probe Vertex AI candidate models and keep only enabled 200-OK models."""
+    import httpx
+    from agent_name_eval.config import ModelSpec
+    from agent_name_eval.providers import build_request, build_ssl_context
+
+    items: list[tuple[str, dict[str, str]]] = [
+        (prov, item)
+        for prov, models in candidates_by_provider.items()
+        for item in models
+    ]
+    if not items:
+        return {}, {}
+
+    async def _run_batch() -> list[tuple[str, dict[str, str], bool]]:
+        sem = asyncio.Semaphore(16)
+        ssl_ctx = build_ssl_context(True)
+        async with httpx.AsyncClient(timeout=timeout, verify=ssl_ctx) as client:
+            async def _probe(prov: str, item: dict[str, str]) -> tuple[str, dict[str, str], bool]:
+                mid = item["id"]
+                spec = ModelSpec(
+                    id=f"verify-{mid}",
+                    provider=prov,
+                    model=mid,
+                    family=item.get("family", "other"),
+                    project_id=project_id,
+                    location=location,
+                )
+                try:
+                    url, headers, payload = build_request(
+                        spec,
+                        "Reply OK.",
+                        "OK",
+                        vertex_token=token,
+                    )
+                    # Keep verification cost minimal for models that accept small token caps.
+                    if prov == "vertex_anthropic":
+                        payload["max_tokens"] = 8
+                    async with sem:
+                        resp = await client.post(url, headers=headers, json=payload)
+                    return prov, item, resp.status_code == 200
+                except Exception:
+                    return prov, item, False
+
+            return list(await asyncio.gather(*(_probe(prov, item) for prov, item in items)))
+
+    results = asyncio.run(_run_batch())
+    verified_by_provider: dict[str, list[dict[str, str]]] = {}
+    excluded_by_provider: dict[str, int] = {}
+    for prov, item, ok in results:
+        if ok:
+            verified_by_provider.setdefault(prov, []).append(item)
+        else:
+            excluded_by_provider[prov] = excluded_by_provider.get(prov, 0) + 1
+    return verified_by_provider, excluded_by_provider
+
+
+def _catalog_provider_entry(
+    provider: str,
+    live_models: list[dict[str, str]] | None = None,
+    *,
+    configured: bool = False,
+    verified: bool = False,
+    excluded_count: int = 0,
+    include_unconfigured: bool = False,
+) -> dict[str, Any]:
     base = PROVIDER_MODEL_CATALOG.get(provider, {})
     catalog_models = [dict(m) for m in (base.get("models") or [])]
     if live_models:
         # Preserve human-friendly labels from catalog when a live ID matches
         label_map = {m["id"]: m.get("label", m["id"]) for m in catalog_models}
-        merged: list[dict[str, str]] = []
+        merged: list[dict[str, Any]] = []
         seen: set[str] = set()
         for m in live_models:
             mid = m["id"]
             if mid in seen:
                 continue
             seen.add(mid)
-            merged.append({
+            item: dict[str, Any] = {
                 "id": mid,
                 "label": label_map.get(mid, m.get("label") or mid),
                 "family": m.get("family") or base.get("default_family", "other"),
-            })
+            }
+            qhint = _lookup_model_quota_hint(mid)
+            if qhint is not None:
+                item["quota_hint"] = qhint
+            merged.append(item)
         models_out = merged
         source = "live_api"
-    else:
-        models_out = catalog_models
+        is_configured = True
+    elif include_unconfigured:
+        models_out = []
+        for m in catalog_models:
+            item = dict(m)
+            qhint = _lookup_model_quota_hint(str(item.get("id", "")))
+            if qhint is not None:
+                item["quota_hint"] = qhint
+            models_out.append(item)
         source = "catalog"
+        is_configured = configured
+    else:
+        models_out = []
+        source = "unconfigured"
+        is_configured = False
 
     default_model = base.get("default_model") or (models_out[0]["id"] if models_out else "")
     default_judge = base.get("default_judge_model") or default_model
-    if models_out and all(m["id"] != default_model for m in models_out):
-        default_model = models_out[0]["id"]
-    if models_out and all(m["id"] != default_judge for m in models_out):
-        default_judge = models_out[0]["id"]
+    if not models_out:
+        default_model = ""
+        default_judge = ""
+    else:
+        if all(m["id"] != default_model for m in models_out):
+            default_model = models_out[0]["id"]
+        if all(m["id"] != default_judge for m in models_out):
+            default_judge = models_out[0]["id"]
 
     return {
         "label": base.get("label", provider),
         "source": source,
+        "configured": is_configured,
+        "verified": verified if is_configured else False,
+        "excluded_count": excluded_count,
         "default_model": default_model,
         "default_judge_model": default_judge,
         "default_family": base.get("default_family", "other"),
@@ -472,13 +604,15 @@ def _discover_available_models(
     project_id: str | None = None,
     location: str = "global",
     refresh: bool = False,
+    verify: bool = True,
+    include_unconfigured: bool = False,
 ) -> dict[str, Any]:
-    """Query live configured providers for available models with verified catalog fallback."""
+    """Query live configured providers for available models, excluding unsupported/disabled ones."""
     resolved_project = (project_id or "").strip()
     if not resolved_project or resolved_project in PLACEHOLDER_GCP_PROJECTS:
         resolved_project = _detect_default_gcp_project()
     resolved_location = (location or "global").strip() or "global"
-    cache_key = (resolved_project, resolved_location)
+    cache_key = (resolved_project, resolved_location, bool(verify), bool(include_unconfigured))
 
     now = time.monotonic()
     if not refresh:
@@ -488,6 +622,8 @@ def _discover_available_models(
                 return cached[1]
 
     live_by_provider: dict[str, list[dict[str, str]]] = {}
+    excluded_by_provider: dict[str, int] = {}
+    verified_providers: set[str] = set()
     token = _get_gcp_access_token() if resolved_project else ""
 
     def _probe_vertex_gemini() -> tuple[str, list[dict[str, str]]]:
@@ -521,10 +657,25 @@ def _discover_available_models(
         filtered.sort(key=lambda s: (_version_sort_key(s), s), reverse=True)
         return "vertex_meta_responses", [{"id": m, "label": m, "family": "meta"} for m in filtered]
 
+    def _probe_vertex_xai() -> tuple[str, list[dict[str, str]]]:
+        if not token or not resolved_project:
+            return "vertex_xai", []
+        xai_skip = ("image", "video", "imagine", "voice", "stt", "tts", "audio", "embed")
+        seen_ids: set[str] = set()
+        models: list[str] = []
+        for xai_host in ("aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com"):
+            for m in _discover_vertex_publisher_models(xai_host, "xai", token, resolved_project):
+                if m.lower().startswith("grok") and not any(t in m.lower() for t in xai_skip) and m not in seen_ids:
+                    seen_ids.add(m)
+                    models.append(m)
+        models.sort(key=lambda s: (_version_sort_key(s), s), reverse=True)
+        return "vertex_xai", [{"id": m, "label": m, "family": "xai"} for m in models]
+
     def _probe_vertex_maas() -> tuple[str, list[dict[str, str]]]:
         if not token or not resolved_project:
             return "vertex_openai_compat", []
         maas_models: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
         for pub, fam in (
             ("deepseek-ai", "deepseek"),
             ("openai", "openai"),
@@ -535,7 +686,9 @@ def _discover_available_models(
             for m in raw:
                 if m.endswith("-maas"):
                     full_id = f"{pub}/{m}"
-                    maas_models.append({"id": full_id, "label": full_id, "family": fam})
+                    if full_id not in seen_ids:
+                        seen_ids.add(full_id)
+                        maas_models.append({"id": full_id, "label": full_id, "family": fam})
         maas_models.sort(key=lambda item: (_version_sort_key(item["id"]), item["id"]), reverse=True)
         return "vertex_openai_compat", maas_models
 
@@ -610,14 +763,38 @@ def _discover_available_models(
                 })
         return "anthropic", out
 
+    def _probe_xai_direct() -> tuple[str, list[dict[str, str]]]:
+        key = (os.environ.get("XAI_API_KEY") or "").strip()
+        if not key:
+            return "xai", []
+        payload = _http_get_json_safe(
+            "https://api.x.ai/v1/models",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=4.5,
+        )
+        if not payload:
+            return "xai", []
+        skip_terms = ("image", "video", "imagine", "voice", "stt", "tts", "audio", "embed")
+        out: list[str] = []
+        for item in payload.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "")
+            if mid.lower().startswith("grok") and not any(t in mid.lower() for t in skip_terms):
+                out.append(mid)
+        out.sort(key=lambda s: (_version_sort_key(s), s), reverse=True)
+        return "xai", [{"id": m, "label": m, "family": "xai"} for m in out]
+
     probes = [
         _probe_vertex_gemini,
         _probe_vertex_anthropic,
+        _probe_vertex_xai,
         _probe_vertex_meta,
         _probe_vertex_maas,
         _probe_gemini_direct,
         _probe_openai_direct,
         _probe_anthropic_direct,
+        _probe_xai_direct,
     ]
     with ThreadPoolExecutor(max_workers=len(probes)) as pool:
         futures = [pool.submit(fn) for fn in probes]
@@ -629,15 +806,53 @@ def _discover_available_models(
             except Exception:
                 continue
 
+    # Verify Vertex AI models against the active GCP project so 403/404/unenabled models are never listed.
+    vertex_candidates = {
+        prov: models
+        for prov, models in live_by_provider.items()
+        if prov.startswith("vertex_") and models
+    }
+    if verify and vertex_candidates and token and resolved_project:
+        verified_map, excluded_map = _verify_vertex_models_callable(
+            vertex_candidates,
+            project_id=resolved_project,
+            location=resolved_location,
+            token=token,
+        )
+        for prov in vertex_candidates:
+            verified_providers.add(prov)
+            excluded_by_provider[prov] = excluded_map.get(prov, 0)
+            kept = verified_map.get(prov, [])
+            if kept:
+                live_by_provider[prov] = kept
+            else:
+                live_by_provider.pop(prov, None)
+
     providers_out: dict[str, Any] = {}
     for prov in DASHBOARD_LIVE_PROVIDERS:
-        providers_out[prov] = _catalog_provider_entry(prov, live_by_provider.get(prov))
+        providers_out[prov] = _catalog_provider_entry(
+            prov,
+            live_by_provider.get(prov),
+            configured=bool(live_by_provider.get(prov)),
+            verified=(prov in verified_providers) or (not prov.startswith("vertex_") and bool(live_by_provider.get(prov))),
+            excluded_count=excluded_by_provider.get(prov, 0),
+            include_unconfigured=include_unconfigured,
+        )
 
-    live_count = sum(1 for v in providers_out.values() if v.get("source") == "live_api")
+    configured_providers = [
+        prov for prov, info in providers_out.items()
+        if info.get("configured") and info.get("models")
+    ]
+    live_count = len(configured_providers)
+    verified_models_count = sum(len(providers_out[p].get("models") or []) for p in configured_providers)
+    excluded_total = sum(int(info.get("excluded_count") or 0) for info in providers_out.values())
     result = {
         "default_gcp_project": resolved_project,
         "location": resolved_location,
         "live_providers_count": live_count,
+        "configured_providers": configured_providers,
+        "verified_models_count": verified_models_count,
+        "excluded_unsupported_count": excluded_total,
         "fetched_at": _utc_now_iso(),
         "providers": providers_out,
     }
@@ -726,6 +941,10 @@ def _model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
         out["temperature"] = spec.temperature
     if spec.max_tokens is not None:
         out["max_tokens"] = spec.max_tokens
+    if spec.max_rpm is not None:
+        out["max_rpm"] = spec.max_rpm
+    if spec.max_concurrency is not None:
+        out["max_concurrency"] = spec.max_concurrency
     if spec.project_id:
         out["project_id"] = spec.project_id
     if spec.location:
@@ -1311,6 +1530,12 @@ class ValidateConfigRequest(BaseModel):
     mock: bool = False
 
 
+class PreflightConfigRequest(BaseModel):
+    config: dict[str, Any] | str
+    mock: bool = False
+    probe_models: bool = True
+
+
 class LaunchRunRequest(BaseModel):
     run_id: str = Field(..., min_length=1, max_length=80)
     config: dict[str, Any] | str
@@ -1328,10 +1553,212 @@ class LaunchRunRequest(BaseModel):
     per_provider_rps: dict[str, float] | None = None
     adaptive_concurrency: bool | None = None
     min_concurrency: int | None = None
+    request_timeout_s: float | None = Field(default=None, ge=5.0, le=1800.0)
+    skip_preflight: bool = False
+    seed_from_run_id: str | None = Field(default=None, max_length=80)
+
+
+def _suggest_copy_run_id(runs_root: Path, source_run_id: str) -> str:
+    """Suggest a non-colliding copy slug (e.g. `foo-copy`, `foo-copy-2`) within 80 chars."""
+    base = re.sub(r"-copy(?:-\d+)?$", "", source_run_id)
+    for idx in range(1, 100):
+        suffix = "-copy" if idx == 1 else f"-copy-{idx}"
+        trimmed_base = base[: max(1, 80 - len(suffix))].rstrip("-_") or "run"
+        candidate = f"{trimmed_base}{suffix}"
+        if RUN_SLUG_RE.fullmatch(candidate) and not (runs_root / candidate).exists():
+            return candidate
+    fallback = f"{base[:68].rstrip('-_') or 'run'}-copy-{int(time.time()) % 10000}"
+    return fallback[:80]
+
+
+def _model_signature(spec: ModelSpec) -> tuple[Any, ...]:
+    return (
+        spec.provider,
+        spec.model,
+        spec.temperature,
+        spec.max_tokens,
+        spec.project_id,
+        spec.location,
+        spec.base_url,
+    )
+
+
+def _seed_compatible_checkpoints(
+    src_dir: Path,
+    dst_dir: Path,
+    dst_cfg: ExperimentConfig,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Copy strictly compatible checkpoint records from `src_dir` into `dst_dir`.
+
+    Only records whose evaluation mode, model identity/sampling params, rendered condition
+    system prompt, active task ID, repeat index, and (for agentic runs) tool/step settings
+    all match `dst_cfg` are reused. Incompatible or failed records are never copied.
+    """
+    src_cfg = _load_run_config_safe(src_dir)
+    if src_cfg is not None and src_cfg.evaluation_mode != dst_cfg.evaluation_mode:
+        return {
+            "source_run_id": src_dir.name,
+            "compatible": False,
+            "reason": (
+                f"Evaluation mode mismatch ({src_cfg.evaluation_mode} vs {dst_cfg.evaluation_mode})."
+            ),
+            "responses": 0,
+            "judgments": 0,
+            "trajectories": 0,
+        }
+
+    if dst_cfg.evaluation_mode == "agentic" and src_cfg is not None:
+        if (
+            set(src_cfg.agentic.tools) != set(dst_cfg.agentic.tools)
+            or src_cfg.agentic.max_steps != dst_cfg.agentic.max_steps
+        ):
+            return {
+                "source_run_id": src_dir.name,
+                "compatible": False,
+                "reason": "Agentic tool set or max_steps changed; cannot safely reuse trajectories.",
+                "responses": 0,
+                "judgments": 0,
+                "trajectories": 0,
+            }
+
+    dst_subjects = {s.id: s for s in dst_cfg.subjects}
+    src_subjects = {s.id: s for s in src_cfg.subjects} if src_cfg is not None else {}
+    compatible_subjects: set[str] = set()
+    for sid, dspec in dst_subjects.items():
+        if src_cfg is not None:
+            sspec = src_subjects.get(sid)
+            if sspec is not None and _model_signature(sspec) == _model_signature(dspec):
+                compatible_subjects.add(sid)
+        else:
+            compatible_subjects.add(sid)
+
+    dst_judges = {j.id: j for j in dst_cfg.judging.judges}
+    src_judges = {j.id: j for j in src_cfg.judging.judges} if src_cfg is not None else {}
+    compatible_judges: set[str] = set()
+    for jid, dspec in dst_judges.items():
+        if src_cfg is not None:
+            sspec = src_judges.get(jid)
+            if sspec is not None and _model_signature(sspec) == _model_signature(dspec):
+                compatible_judges.add(jid)
+        else:
+            compatible_judges.add(jid)
+
+    dst_prompts = {c.id: dst_cfg.system_prompt.render(c) for c in dst_cfg.conditions}
+    src_prompts = (
+        {c.id: src_cfg.system_prompt.render(c) for c in src_cfg.conditions}
+        if src_cfg is not None
+        else {}
+    )
+    active_task_ids = {t.id for t in _resolve_tasks_for_config(dst_cfg)}
+    max_repeats = int(dst_cfg.execution.repeats)
+
+    src_responses = load_jsonl_checkpoint(
+        src_dir / "responses.jsonl", response_key, repair_truncated=False
+    )
+    reused_responses: list[dict[str, Any]] = []
+    reused_resp_keys: set[tuple[str, str, str, int]] = set()
+
+    for rec in src_responses.values():
+        if rec.get("a2a_pattern"):
+            continue
+        sid = str(rec.get("subject_id", ""))
+        cid = str(rec.get("condition_id", ""))
+        tid = str(rec.get("task_id", ""))
+        try:
+            rep = int(rec.get("repeat", -1))
+        except (TypeError, ValueError):
+            continue
+        if sid not in compatible_subjects or cid not in dst_prompts or tid not in active_task_ids:
+            continue
+        if rep < 0 or rep >= max_repeats:
+            continue
+        dspec = dst_subjects[sid]
+        if rec.get("provider") and str(rec.get("provider")) != dspec.provider:
+            continue
+        if rec.get("model") and str(rec.get("model")) != dspec.model:
+            continue
+        rec_prompt = rec.get("system_prompt")
+        if rec_prompt is not None:
+            if str(rec_prompt) != dst_prompts[cid]:
+                continue
+        elif src_prompts.get(cid) != dst_prompts[cid]:
+            continue
+        reused_responses.append(rec)
+        reused_resp_keys.add((sid, cid, tid, rep))
+
+    reused_trajectories: list[dict[str, Any]] = []
+    if dst_cfg.evaluation_mode == "agentic":
+        src_traj = load_jsonl_checkpoint(
+            src_dir / "agent_trajectories.jsonl", trajectory_key, repair_truncated=False
+        )
+        for rec in src_traj.values():
+            key = trajectory_key(rec)
+            if key in reused_resp_keys:
+                reused_trajectories.append(rec)
+
+    same_rubric_criteria = (
+        src_cfg is None
+        or tuple(src_cfg.judging.rubric_criteria) == tuple(dst_cfg.judging.rubric_criteria)
+    )
+    src_judgments = load_jsonl_checkpoint(
+        src_dir / "judgments.jsonl", judgment_key, repair_truncated=False
+    )
+    reused_judgments: list[dict[str, Any]] = []
+    for rec in src_judgments.values():
+        if rec.get("a2a_pattern"):
+            continue
+        jid = str(rec.get("judge_id", ""))
+        if jid not in compatible_judges:
+            continue
+        sid = str(rec.get("subject_id", ""))
+        cid = str(rec.get("condition_id", ""))
+        tid = str(rec.get("task_id", ""))
+        try:
+            rep = int(rec.get("repeat", -1))
+        except (TypeError, ValueError):
+            continue
+        if (sid, cid, tid, rep) not in reused_resp_keys:
+            continue
+        kind = str(rec.get("kind", ""))
+        if kind == "rubric" and not same_rubric_criteria:
+            continue
+        if kind == "pairwise":
+            if not dst_cfg.judging.pairwise_enabled:
+                continue
+            opp = str(rec.get("opponent_id", ""))
+            if not opp or (sid, opp, tid, rep) not in reused_resp_keys:
+                continue
+        reused_judgments.append(rec)
+
+    if not dry_run:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        if reused_responses:
+            with (dst_dir / "responses.jsonl").open("w", encoding="utf-8") as fh:
+                for rec in reused_responses:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if reused_trajectories:
+            with (dst_dir / "agent_trajectories.jsonl").open("w", encoding="utf-8") as fh:
+                for rec in reused_trajectories:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if reused_judgments:
+            with (dst_dir / "judgments.jsonl").open("w", encoding="utf-8") as fh:
+                for rec in reused_judgments:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    return {
+        "source_run_id": src_dir.name,
+        "compatible": True,
+        "reason": None,
+        "responses": len(reused_responses),
+        "judgments": len(reused_judgments),
+        "trajectories": len(reused_trajectories),
+    }
 
 
 class ResumeRunRequest(BaseModel):
-    mock: bool = False
+    mock: bool | None = None
     insecure_skip_verify: bool | None = None
     concurrency: int | None = None
     subject_concurrency: int | None = None
@@ -1344,6 +1771,8 @@ class ResumeRunRequest(BaseModel):
     per_provider_rps: dict[str, float] | None = None
     adaptive_concurrency: bool | None = None
     min_concurrency: int | None = None
+    request_timeout_s: float | None = Field(default=None, ge=5.0, le=1800.0)
+    skip_preflight: bool = False
 
 
 def _apply_request_execution_overrides(
@@ -1419,6 +1848,12 @@ def _apply_request_execution_overrides(
     isv = getattr(payload, "insecure_skip_verify", None)
     if isv is not None:
         updates["insecure_skip_verify"] = bool(isv)
+    req_timeout = getattr(payload, "request_timeout_s", None)
+    if req_timeout is not None:
+        t_val = float(req_timeout)
+        if not math.isfinite(t_val) or t_val < 5.0:
+            raise ConfigError(f"request_timeout_s must be >= 5.0, got {req_timeout}.")
+        updates["request_timeout_s"] = t_val
     if not updates:
         return cfg
     return replace(cfg, execution=replace(cfg.execution, **updates))
@@ -1451,6 +1886,7 @@ class RunProcessManager:
         cfg: ExperimentConfig,
         mock: bool,
         resume: bool,
+        skip_preflight: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             existing = self._procs.get(run_id)
@@ -1519,6 +1955,8 @@ class RunProcessManager:
                 cmd.append("--resume")
             if cfg.execution.insecure_skip_verify:
                 cmd.append("--insecure-skip-verify")
+            if skip_preflight:
+                cmd.append("--skip-preflight")
 
             log_fh = log_path.open("ab")
             header = (
@@ -2139,6 +2577,12 @@ def _inspect_run_overview(
     resp_done = int(_INCREMENTAL_JSONL_CACHE.inspect(run_dir / "responses.jsonl", "responses")["count"])
     judg_done = int(_INCREMENTAL_JSONL_CACHE.inspect(run_dir / "judgments.jsonl", "judgments")["count"])
     tx_done = int(_INCREMENTAL_JSONL_CACHE.inspect(run_dir / "a2a_transcripts.jsonl", "transcripts")["count"])
+    failed_tasks_path = run_dir / "failed_tasks.jsonl"
+    failed_tasks_count = (
+        len(load_jsonl_checkpoint(failed_tasks_path, key_fn=failed_task_key))
+        if (failed_tasks_path.exists() and not failed_tasks_path.is_symlink())
+        else 0
+    )
     traj_file = run_dir / "agent_trajectories.jsonl"
     traj_stats = _summarize_trajectories_file(traj_file)
     traj_done = int(traj_stats["trajectory_count"])
@@ -2171,6 +2615,8 @@ def _inspect_run_overview(
         status = "running"
     elif (meta.get("status") == "cancelled" or progress_status == "cancelled") and summary_data is None:
         status = "cancelled"
+    elif failed_tasks_count > 0:
+        status = "failed"
     elif meta.get("status") == "failed" and summary_data is None:
         status = "failed"
     elif meta.get("exit_code") not in (None, 0) and meta.get("status") == "failed":
@@ -2305,6 +2751,16 @@ def _inspect_run_overview(
         }
     )
 
+    remaining_responses = max(0, resp_exp - resp_done)
+    remaining_judgments = max(0, judg_exp - judg_done)
+    remaining_tasks_count = max(failed_tasks_count, remaining_responses + remaining_judgments)
+    has_config_file = (run_dir / "config.yaml").exists()
+    can_resume = bool(
+        not is_running
+        and has_config_file
+        and (status in ("failed", "partial") or failed_tasks_count > 0 or remaining_tasks_count > 0)
+    )
+
     return {
         "run_id": run_id,
         "experiment_name": exp_name,
@@ -2314,9 +2770,13 @@ def _inspect_run_overview(
         "preset": preset,
         "provider_mode": provider_mode,
         "is_mock": is_mock,
+        "concurrency": cfg.execution.concurrency if cfg is not None else None,
         "has_summary": summary_data is not None,
         "has_transcripts": (run_dir / "a2a_transcripts.jsonl").exists(),
         "has_trajectories": traj_file.exists(),
+        "failed_tasks_count": failed_tasks_count,
+        "remaining_tasks_count": remaining_tasks_count,
+        "can_resume": can_resume,
         "trajectory_count": traj_done,
         "total_steps": total_steps,
         "total_tool_calls": total_tool_calls,
@@ -2342,6 +2802,8 @@ def _inspect_run_overview(
             "total_tool_calls": total_tool_calls,
             "completed_trials": completed_trials,
             "total_expected_trials": total_expected_trials,
+            "failed_tasks_count": failed_tasks_count,
+            "remaining_tasks_count": remaining_tasks_count,
             "percent": pct,
         },
     }
@@ -2534,9 +2996,20 @@ def _compute_detailed_progress(
         telem_data.setdefault("trials_per_sec", telem_data.get("responses_per_sec", 0.0))
         telem_data.setdefault("throttle_events_429", telem_data.get("rate_limit_events", 0))
 
+    failed_tasks_list: list[dict[str, Any]] = []
+    failed_tasks_path = run_dir / "failed_tasks.jsonl"
+    if failed_tasks_path.exists() and not failed_tasks_path.is_symlink():
+        try:
+            loaded_failed = load_jsonl_checkpoint(failed_tasks_path, key_fn=failed_task_key)
+            failed_tasks_list = list(loaded_failed.values())
+        except Exception:
+            failed_tasks_list = []
+
     return {
         **overview,
         "parse_failures": parse_failures,
+        "failed_tasks_count": len(failed_tasks_list),
+        "failed_tasks": failed_tasks_list,
         "cells": cells,
         "log_lines": log_lines,
         "error_events": error_events,
@@ -2627,12 +3100,16 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         project_id: str | None = Query(default=None),
         location: str = Query(default="global"),
         refresh: bool = Query(default=False),
+        verify: bool = Query(default=True),
+        include_unconfigured: bool = Query(default=False),
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             _discover_available_models,
             project_id=project_id,
             location=location,
             refresh=refresh,
+            verify=verify,
+            include_unconfigured=include_unconfigured,
         )
 
     @app.get("/api/presets")
@@ -2672,6 +3149,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "valid_agentic_tools": list(DEFAULT_AGENTIC_TOOLS),
             "valid_providers": list(DASHBOARD_LIVE_PROVIDERS),
             "provider_catalog": PROVIDER_MODEL_CATALOG,
+            "model_quota_hints": MODEL_QUOTA_HINTS,
             "default_gcp_project": detected_gcp_project,
             "valid_evaluation_modes": sorted(VALID_EVALUATION_MODES),
         }
@@ -2716,6 +3194,30 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
     async def preview_config_endpoint(payload: ValidateConfigRequest) -> dict[str, Any]:
         return _run_config_validation_or_preview(payload)
 
+    @app.post("/api/preflight")
+    async def preflight_endpoint(payload: PreflightConfigRequest) -> dict[str, Any]:
+        try:
+            cfg = _validate_and_parse_payload(payload.config, mock=payload.mock)
+        except (ConfigError, ValueError) as exc:
+            return {
+                "valid": False,
+                "ok": False,
+                "skipped": False,
+                "summary": "Configuration validation failed.",
+                "passed": 0,
+                "warned": 0,
+                "failed": 1,
+                "checks": [],
+                "errors": [_scrub_string(str(exc))],
+            }
+        report = await run_preflight_checks(cfg, probe_models=payload.probe_models)
+        body = scrub_secrets(report.to_dict())
+        body["valid"] = True
+        body["errors"] = [
+            c["message"] for c in body.get("checks", []) if c.get("status") == "fail"
+        ]
+        return body
+
     @app.get("/api/runs")
     async def list_runs() -> dict[str, Any]:
         runs_root.mkdir(parents=True, exist_ok=True)
@@ -2752,7 +3254,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             item.pop("updated_epoch", None)
         return {"runs": scrub_secrets(entries)}
 
-    def _execute_launch_run(payload: LaunchRunRequest) -> JSONResponse:
+    async def _execute_launch_run(payload: LaunchRunRequest) -> JSONResponse:
         clean_id = validate_run_slug(payload.run_id)
         run_dir = resolve_safe_run_dir(runs_root, clean_id, must_exist=False)
 
@@ -2772,7 +3274,22 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         expected = compute_expected_counts(cfg)
         clean_cfg = scrub_secrets(experiment_config_to_dict(cfg))
 
+        seed_src_dir: Path | None = None
+        if payload.seed_from_run_id:
+            clean_seed_id = validate_run_slug(payload.seed_from_run_id)
+            if clean_seed_id == clean_id:
+                raise HTTPException(
+                    status_code=422,
+                    detail="seed_from_run_id must be a different run than the new run_id (use Resume for in-place resume).",
+                )
+            seed_src_dir = resolve_safe_run_dir(runs_root, clean_seed_id, must_exist=True)
+
         if payload.dry_run:
+            seeded_preview = (
+                _seed_compatible_checkpoints(seed_src_dir, run_dir, cfg, dry_run=True)
+                if seed_src_dir is not None
+                else None
+            )
             return JSONResponse(
                 status_code=200,
                 content={
@@ -2782,6 +3299,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     "is_mock": _is_config_mock(cfg),
                     "evaluation_mode": cfg.evaluation_mode,
                     "expected_counts": expected,
+                    "seeded_preview": seeded_preview,
                     "resolved_config": clean_cfg,
                     "resolved_yaml": yaml.safe_dump(clean_cfg, sort_keys=False, allow_unicode=True),
                 },
@@ -2804,12 +3322,49 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     detail=f"Run '{clean_id}' already exists. Choose a new run name or enable Resume.",
                 )
 
+        preflight_dict: dict[str, Any] | None = None
+        should_preflight = (
+            not payload.mock
+            and not payload.skip_preflight
+            and not _is_config_mock(cfg)
+        )
+        if should_preflight:
+            pf_report = await run_preflight_checks(cfg)
+            preflight_dict = scrub_secrets(pf_report.to_dict())
+            if not pf_report.ok:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": f"Pre-flight check failed ({pf_report.summary}).",
+                        "errors": [
+                            _scrub_string(c.message)
+                            for c in pf_report.checks
+                            if c.status == "fail"
+                        ],
+                        "preflight": preflight_dict,
+                    },
+                )
+
+        seeded_counts: dict[str, Any] | None = None
+        effective_resume = bool(payload.resume)
+        if seed_src_dir is not None:
+            seeded_counts = _seed_compatible_checkpoints(
+                seed_src_dir, run_dir, cfg, dry_run=False
+            )
+            if (
+                seeded_counts["responses"] > 0
+                or seeded_counts["judgments"] > 0
+                or seeded_counts["trajectories"] > 0
+            ):
+                effective_resume = True
+
         meta = manager.launch(
             run_id=clean_id,
             run_dir=run_dir,
             cfg=cfg,
             mock=payload.mock,
-            resume=payload.resume,
+            resume=effective_resume,
+            skip_preflight=should_preflight or payload.skip_preflight,
         )
         return JSONResponse(
             status_code=202,
@@ -2820,21 +3375,51 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "is_mock": _is_config_mock(cfg),
                 "evaluation_mode": cfg.evaluation_mode,
                 "expected_counts": expected,
+                "seeded_counts": seeded_counts,
+                "resume": effective_resume,
+                "preflight": preflight_dict,
             }),
         )
 
+    @app.get("/api/runs/{run_id}/config")
+    async def get_run_config_for_duplicate(run_id: str) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        cfg = _load_run_config_safe(run_dir)
+        scrubbed_cfg = _load_raw_config_dict_scrubbed(run_dir, cfg)
+        if scrubbed_cfg is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Run '{run_id}' does not contain a loadable config.yaml.",
+            )
+        # Ensure legacy a2a configs cannot be duplicated into unsupported mode
+        if scrubbed_cfg.get("evaluation_mode") not in VALID_EVALUATION_MODES:
+            scrubbed_cfg["evaluation_mode"] = "pure_inference"
+            scrubbed_cfg.pop("a2a", None)
+        overview = _inspect_run_overview(run_dir, run_id, manager)
+        prog = overview.get("progress") or {}
+        return scrub_secrets({
+            "run_id": run_id,
+            "suggested_copy_run_id": _suggest_copy_run_id(runs_root, run_id),
+            "is_mock": bool(overview.get("is_mock", False)),
+            "evaluation_mode": scrubbed_cfg.get("evaluation_mode", "pure_inference"),
+            "completed_responses": int(prog.get("responses_done") or 0),
+            "completed_judgments": int(prog.get("judgments_done") or 0),
+            "completed_trajectories": int(prog.get("trajectories_done") or 0),
+            "config": scrubbed_cfg,
+        })
+
     @app.post("/api/runs")
     async def launch_run(payload: LaunchRunRequest) -> JSONResponse:
-        return _execute_launch_run(payload)
+        return await _execute_launch_run(payload)
 
     @app.post("/api/runs/launch")
     async def launch_run_alias(payload: LaunchRunRequest) -> JSONResponse:
-        return _execute_launch_run(payload)
+        return await _execute_launch_run(payload)
 
     @app.post("/api/runs/dry-run")
     async def dry_run_endpoint(payload: LaunchRunRequest) -> JSONResponse:
         dry_payload = payload.model_copy(update={"dry_run": True})
-        return _execute_launch_run(dry_payload)
+        return await _execute_launch_run(dry_payload)
 
     @app.post("/api/runs/{run_id}/resume")
     async def resume_existing_run(
@@ -2849,7 +3434,11 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 detail=f"Run '{run_id}' does not contain a config.yaml snapshot to resume.",
             )
         raw_text = cfg_path.read_text(encoding="utf-8")
-        use_mock = True if payload is None else payload.mock
+        if payload is not None and payload.mock is not None:
+            use_mock = bool(payload.mock)
+        else:
+            saved_cfg = _load_run_config_safe(run_dir)
+            use_mock = _is_config_mock(saved_cfg) if saved_cfg is not None else False
         try:
             cfg = _validate_and_parse_payload(
                 raw_text,
@@ -2863,12 +3452,27 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 detail={"message": "Saved config validation failed.", "errors": [_scrub_string(str(exc))]},
             ) from exc
 
+        skip_pf = bool(payload.skip_preflight) if payload is not None else False
+        if not use_mock and not skip_pf:
+            # Verify auth/token freshness on resume without burning extra model quota probes
+            pf_report = await run_preflight_checks(cfg, probe_models=False)
+            if not pf_report.ok:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": "Pre-flight authentication check failed before resuming run.",
+                        "errors": [_scrub_string(e) for e in pf_report.errors],
+                        "preflight": scrub_secrets(pf_report.to_dict()),
+                    },
+                )
+
         meta = manager.launch(
             run_id=run_id,
             run_dir=run_dir,
             cfg=cfg,
             mock=use_mock,
             resume=True,
+            skip_preflight=True,
         )
         return JSONResponse(
             status_code=202,
@@ -2878,6 +3482,8 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "pid": meta["pid"],
                 "resume": True,
                 "is_mock": _is_config_mock(cfg),
+                "concurrency": cfg.execution.concurrency,
+                "request_timeout_s": cfg.execution.request_timeout_s,
                 "evaluation_mode": cfg.evaluation_mode,
             }),
         )
@@ -2954,6 +3560,27 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
         if summary_path.exists():
             summary_obj = json.loads(summary_path.read_text(encoding="utf-8"))
             is_partial = False
+            if (
+                ("model_comparison" not in summary_obj or "judge_comparison" not in summary_obj)
+                and cfg is not None
+                and resp_file.exists()
+            ):
+                responses = list(load_jsonl_checkpoint(resp_file, key_fn=response_key).values())
+                judg_file = resolve_safe_child_file(run_dir, "judgments.jsonl")
+                judgments = (
+                    list(load_jsonl_checkpoint(judg_file, key_fn=judgment_key).values())
+                    if judg_file.exists()
+                    else []
+                )
+                mc, jc = compute_model_and_judge_comparisons(
+                    cfg,
+                    responses,
+                    judgments,
+                    n_perm=min(cfg.execution.permutation_resamples, 500),
+                    n_boot=min(cfg.execution.bootstrap_resamples, 300),
+                )
+                summary_obj.setdefault("model_comparison", mc)
+                summary_obj.setdefault("judge_comparison", jc)
         elif cfg is not None and (resp_file.exists() or traj_file.exists()):
             fast_cfg = replace(
                 cfg,

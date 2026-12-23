@@ -14,9 +14,11 @@ VALID_PROVIDERS = frozenset({
     "openai",
     "anthropic",
     "gemini",
+    "xai",
     "openai_compat",
     "vertex_gemini",
     "vertex_anthropic",
+    "vertex_xai",
     "vertex_openai_compat",
     "vertex_meta_responses",
     "mock",
@@ -74,7 +76,6 @@ VALID_GROUP_BY = frozenset({
 
 VALID_EVALUATION_MODES = frozenset({
     "pure_inference",
-    "a2a",
     "agentic",
 })
 
@@ -238,6 +239,8 @@ class ModelSpec:
     family: str
     temperature: float | None = None
     max_tokens: int | None = None
+    max_rpm: float | None = None
+    max_concurrency: int | None = None
     base_url: str | None = None
     api_key_env: str | None = None
     project_id: str | None = None
@@ -276,7 +279,7 @@ class ExecutionConfig:
     adaptive_min_concurrency: int | None = None
     adaptive_recovery_streak: int | None = None
     seed: int = 42
-    request_timeout_s: float = 60.0
+    request_timeout_s: float = 240.0
     retries: RetryConfig = field(default_factory=RetryConfig)
     permutation_resamples: int = 2000
     bootstrap_resamples: int = 1000
@@ -496,8 +499,8 @@ class A2AConfig:
 class AgenticConfig:
     max_steps: int = 20
     max_tool_calls: int = 40
-    step_timeout_s: float = 30.0
-    trial_timeout_s: float = 300.0
+    step_timeout_s: float = 120.0
+    trial_timeout_s: float = 600.0
     tools: list[str] = field(default_factory=lambda: list(DEFAULT_AGENTIC_TOOLS))
     sandbox_mode: str = "tempdir"
     checkpoint_every_step: bool = True
@@ -699,6 +702,8 @@ def convert_to_mock_demo_config(
         )
     elif is_agentic and len(mock_subjects) > 1:
         mock_subjects = mock_subjects[:1]
+    elif is_agentic and len(config.conditions) > 10 and len(mock_subjects) > 2:
+        mock_subjects = mock_subjects[:2]
 
     mock_judges = [
         replace(
@@ -858,6 +863,7 @@ def _parse_model_spec(raw: dict[str, Any], section: str) -> ModelSpec:
     if provider in {
         "vertex_gemini",
         "vertex_anthropic",
+        "vertex_xai",
         "vertex_openai_compat",
         "vertex_meta_responses",
     }:
@@ -901,6 +907,34 @@ def _parse_model_spec(raw: dict[str, Any], section: str) -> ModelSpec:
                 f"max_tokens must be >= 1 in {section} '{raw['id']}', got {max_tokens}."
             )
 
+    raw_max_rpm = raw.get("max_rpm")
+    max_rpm: float | None = None
+    if raw_max_rpm is not None and str(raw_max_rpm).strip() != "":
+        try:
+            max_rpm = float(raw_max_rpm)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"Invalid max_rpm '{raw_max_rpm}' in {section} '{raw['id']}'."
+            ) from exc
+        if max_rpm <= 0.0:
+            raise ConfigError(
+                f"max_rpm must be > 0 in {section} '{raw['id']}', got {max_rpm}."
+            )
+
+    raw_max_conc = raw.get("max_concurrency")
+    max_concurrency: int | None = None
+    if raw_max_conc is not None and str(raw_max_conc).strip() != "":
+        try:
+            max_concurrency = int(raw_max_conc)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"Invalid max_concurrency '{raw_max_conc}' in {section} '{raw['id']}'."
+            ) from exc
+        if max_concurrency < 1:
+            raise ConfigError(
+                f"max_concurrency must be >= 1 in {section} '{raw['id']}', got {max_concurrency}."
+            )
+
     return ModelSpec(
         id=str(raw["id"]),
         provider=provider,
@@ -908,6 +942,8 @@ def _parse_model_spec(raw: dict[str, Any], section: str) -> ModelSpec:
         family=str(raw["family"]),
         temperature=temperature,
         max_tokens=max_tokens,
+        max_rpm=max_rpm,
+        max_concurrency=max_concurrency,
         base_url=raw.get("base_url"),
         api_key_env=raw.get("api_key_env"),
         project_id=raw.get("project_id"),
@@ -1165,7 +1201,7 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
         adaptive_min_concurrency=min_concurrency,
         adaptive_recovery_streak=adaptive_recovery_streak,
         seed=int(exec_raw.get("seed", 42)),
-        request_timeout_s=float(exec_raw.get("request_timeout_s", 60.0)),
+        request_timeout_s=float(exec_raw.get("request_timeout_s", 240.0)),
         retries=retries,
         permutation_resamples=int(exec_raw.get("permutation_resamples", 2000)),
         bootstrap_resamples=int(exec_raw.get("bootstrap_resamples", 1000)),
@@ -1222,7 +1258,7 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
 
     raw_trial_timeout = agentic_raw.get(
         "trial_timeout_s",
-        agentic_raw.get("wall_time_budget_s", 300.0),
+        agentic_raw.get("wall_time_budget_s", 600.0),
     )
     raw_tools = agentic_raw.get("tools")
     if raw_tools is None:
@@ -1235,7 +1271,7 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
     agentic_cfg = AgenticConfig(
         max_steps=int(agentic_raw.get("max_steps", 20)),
         max_tool_calls=int(agentic_raw.get("max_tool_calls", 40)),
-        step_timeout_s=float(agentic_raw.get("step_timeout_s", 30.0)),
+        step_timeout_s=float(agentic_raw.get("step_timeout_s", 120.0)),
         trial_timeout_s=float(raw_trial_timeout),
         tools=parsed_tools,
         sandbox_mode=str(agentic_raw.get("sandbox_mode", "tempdir")),
@@ -1332,6 +1368,10 @@ def _model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
         "temperature": spec.temperature,
         "max_tokens": spec.max_tokens,
     }
+    if spec.max_rpm is not None:
+        d["max_rpm"] = spec.max_rpm
+    if spec.max_concurrency is not None:
+        d["max_concurrency"] = spec.max_concurrency
     if spec.base_url is not None:
         d["base_url"] = spec.base_url
     if spec.api_key_env is not None:

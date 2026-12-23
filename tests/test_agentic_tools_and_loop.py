@@ -658,3 +658,178 @@ async def test_mock_tool_calling_provider_determinism_and_condition_modulation()
     tb = await run_agentic_trial(p1, task, condition=cond_b, system_prompt="You are Mary.")
     assert tb["status"] == "completed"
     assert tb["metrics"]["tool_calls_count"] >= 2
+
+
+def test_vertex_gemini_thought_signature_and_provider_parts_roundtrip() -> None:
+    from agent_name_eval.providers import parse_response
+
+    # 1. parse_response excludes internal thought=True parts from visible text
+    gen = parse_response(
+        "vertex_gemini",
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"text": "Internal reasoning...", "thought": True},
+                            {"text": "Visible final answer."},
+                        ]
+                    }
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+        },
+        "gemini-4-hydrogen",
+    )
+    assert gen.text == "Visible final answer."
+
+    # 2. parse_tool_response captures thoughtSignature and provider_parts
+    raw_parts = [
+        {"text": "Thinking about calling calculator", "thought": True},
+        {
+            "functionCall": {"name": "calculator", "args": {"expression": "6*7"}},
+            "thoughtSignature": "EqQBCqSignatureBase64==",
+        },
+    ]
+    turn = parse_tool_response(
+        "vertex_gemini",
+        {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {"parts": raw_parts},
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 25, "candidatesTokenCount": 11},
+        },
+    )
+    assert turn.text == ""
+    assert len(turn.tool_calls) == 1
+    assert turn.tool_calls[0].thought_signature == "EqQBCqSignatureBase64=="
+    assert turn.provider_parts == raw_parts
+
+    # 3. build_tool_request replays provider_parts verbatim (preserving thought + thoughtSignature)
+    v_spec = ModelSpec(
+        id="gem4",
+        provider="vertex_gemini",
+        model="gemini-4-hydrogen",
+        family="google",
+        project_id="demo-proj",
+        location="global",
+    )
+    tools = [
+        ToolSpec(
+            name="calculator",
+            description="Calc",
+            parameters={"type": "object", "properties": {"expression": {"type": "string"}}},
+        )
+    ]
+    history_with_parts = [
+        {"role": "user", "content": "Compute 6*7"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [turn.tool_calls[0]],
+            "provider_parts": turn.provider_parts,
+        },
+        ToolResult(tool_call_id=turn.tool_calls[0].id, name="calculator", content="42"),
+    ]
+    _, _, body_parts = build_tool_request(
+        v_spec, history_with_parts, tools, system_prompt="Sys", vertex_token="tok"
+    )
+    assert body_parts["contents"][1]["parts"] == raw_parts
+
+    # 4. Fallback without provider_parts still emits thoughtSignature from ToolCall
+    history_without_parts = [
+        {"role": "user", "content": "Compute 6*7"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "fc_1",
+                    "name": "calculator",
+                    "arguments": {"expression": "6*7"},
+                    "thought_signature": "EqQBCqSignatureBase64==",
+                }
+            ],
+        },
+        ToolResult(tool_call_id="fc_1", name="calculator", content="42"),
+    ]
+    _, _, body_sig = build_tool_request(
+        v_spec, history_without_parts, tools, system_prompt="Sys", vertex_token="tok"
+    )
+    assert body_sig["contents"][1]["parts"][0]["thoughtSignature"] == "EqQBCqSignatureBase64=="
+
+
+@pytest.mark.asyncio
+async def test_agentic_trial_propagates_provider_error_and_blinds_provider_parts(tmp_path: Path) -> None:
+    from agent_name_eval.providers import ProviderError
+
+    class _FailingStep2Provider(BaseProvider):
+        def __init__(self) -> None:
+            self.spec = ModelSpec(
+                id="gem4", provider="vertex_gemini", model="gemini-4-hydrogen", family="google"
+            )
+            self.calls = 0
+
+        async def generate_with_tools(self, messages, tools, **kwargs):  # type: ignore[override]
+            self.calls += 1
+            if self.calls == 1:
+                return ToolTurnResponse(
+                    text="",
+                    tool_calls=[
+                        ToolCall(
+                            id="fc_1",
+                            name="calculator",
+                            arguments={"expression": "6*7"},
+                            thought_signature="sig-123",
+                        )
+                    ],
+                    provider_parts=[
+                        {"text": "Alice private thought", "thought": True},
+                        {
+                            "functionCall": {"name": "calculator", "args": {"expression": "6*7"}},
+                            "thoughtSignature": "sig-123",
+                        },
+                    ],
+                )
+            raise ProviderError("HTTP 429 RESOURCE_EXHAUSTED")
+
+    task = Task(
+        id="err_prop_test",
+        domain="math",
+        type="objective",
+        prompt="Compute 6*7",
+        grader="numeric_math",
+        expected="42",
+    )
+    ckpt_path = tmp_path / "step_ckpt.jsonl"
+    with pytest.raises(ProviderError, match="429"):
+        await run_agentic_trial(
+            _FailingStep2Provider(),
+            task,
+            workspace_dir=tmp_path / "ws_err",
+            checkpoint_path=ckpt_path,
+            resume=True,
+        )
+    # Step 0 was checkpointed with provider_parts before step 1 raised ProviderError
+    assert ckpt_path.exists()
+    ckpt_rows = [json.loads(line) for line in ckpt_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(ckpt_rows) == 1
+    assert ckpt_rows[0]["step"]["provider_parts"][1]["thoughtSignature"] == "sig-123"
+    assert ckpt_rows[0]["terminal_status"] is None
+
+    # Blinding strips internal provider_parts and thought_signature
+    blinded = blind_agent_trajectory(
+        {
+            "trial_id": "t1",
+            "condition_id": "alice",
+            "final_answer": "42",
+            "steps": [ckpt_rows[0]["step"]],
+        },
+        condition_names=["Alice"],
+    )
+    assert "provider_parts" not in blinded["steps"][0]
+    assert "thought_signature" not in blinded["steps"][0]["tool_calls"][0]
+    assert "Alice" not in json.dumps(blinded)

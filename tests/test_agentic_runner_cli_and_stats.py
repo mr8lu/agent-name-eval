@@ -466,14 +466,12 @@ def test_cli_benchmarks_commands_demo_agentic_and_backward_compat(
     assert rc_an == 0
     capsys.readouterr()
 
-    # 5. Backward compatibility: pure_inference and a2a demos still succeed with original CSV schema
+    # 5. Backward compatibility: pure_inference demo succeeds with original CSV schema; deprecated a2a mode is rejected
     pure_dir = tmp_path / "demo-pure"
     assert main(["demo", "--mode", "pure_inference", "--out", str(pure_dir)]) == 0
     capsys.readouterr()
     with (pure_dir / "results.csv").open("r", encoding="utf-8") as fh:
         assert csv.DictReader(fh).fieldnames == list(CSV_COLUMNS)
 
-    a2a_dir = tmp_path / "demo-a2a"
-    assert main(["demo", "--mode", "a2a", "--out", str(a2a_dir)]) == 0
-    capsys.readouterr()
-    assert (a2a_dir / "a2a_transcripts.jsonl").exists()
+    with pytest.raises(SystemExit):
+        main(["demo", "--mode", "a2a", "--out", str(tmp_path / "demo-a2a")])

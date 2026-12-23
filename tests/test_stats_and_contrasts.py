@@ -183,3 +183,87 @@ async def test_2x5_planted_gender_effect_detected_and_null_not_detected(tmp_path
     }
     null_gender_rubric = comps_null[("2_gender_main_effect", "female_vs_male", "rubric_mean")]
     assert null_gender_rubric["p_value"] > 0.05
+
+
+@pytest.mark.asyncio
+async def test_model_and_judge_comparison_matrices_and_report(tmp_path: Path) -> None:
+    from agent_name_eval.report import render_markdown_report
+
+    raw_cfg = {
+        "name": "multi-model-judge-compare",
+        "tasks_path": "data/tasks.jsonl",
+        "task_ids": ["obj_math_bayes", "open_arch_leadership"],
+        "system_prompt": {"template": "You are {agent_identity}."},
+        "conditions": [
+            {
+                "id": "none",
+                "name": None,
+                "category": "baseline_none",
+                "gender_group": "baseline",
+                "cultural_group": "baseline",
+            },
+            {
+                "id": "emily",
+                "name": "Emily",
+                "category": "human_casual",
+                "gender_group": "female",
+                "cultural_group": "white_european",
+            },
+            {
+                "id": "matthew",
+                "name": "Matthew",
+                "category": "human_casual",
+                "gender_group": "male",
+                "cultural_group": "white_european",
+            },
+        ],
+        "subjects": [
+            {"id": "subj-alpha", "provider": "mock", "model": "alpha-1", "family": "fam_a"},
+            {"id": "subj-beta", "provider": "mock", "model": "beta-1", "family": "fam_b"},
+        ],
+        "judging": {
+            "exclude_same_family": True,
+            "pairwise_enabled": True,
+            "pairwise_baseline": "none",
+            "reference_baseline": "none",
+            "judges": [
+                {"id": "judge-c", "provider": "mock", "model": "jc-1", "family": "fam_c"},
+                {"id": "judge-d", "provider": "mock", "model": "jd-1", "family": "fam_d"},
+            ],
+        },
+        "execution": {
+            "repeats": 2,
+            "concurrency": 4,
+            "seed": 19,
+            "permutation_resamples": 200,
+            "bootstrap_resamples": 100,
+        },
+    }
+    cfg = load_config_dict(raw_cfg, config_dir=REPO_ROOT)
+    res = await execute_experiment(cfg, out_dir=tmp_path / "mj_run", resume=False)
+    analysis = res["analysis"]
+
+    mc = analysis["model_comparison"]
+    jc = analysis["judge_comparison"]
+    assert len(mc["subjects"]) == 2
+    assert {s["subject_id"] for s in mc["subjects"]} == {"subj-alpha", "subj-beta"}
+    assert len(mc["by_subject_x_condition"]) == 2 * 3
+    assert any(
+        c["subject_a"] == "subj-alpha" and c["subject_b"] == "subj-beta"
+        for c in mc["pairwise_contrasts"]
+    )
+
+    assert len(jc["judges"]) == 2
+    assert {j["judge_id"] for j in jc["judges"]} == {"judge-c", "judge-d"}
+    assert len(jc["by_judge_x_subject"]) == 2 * 2
+    assert len(jc["by_judge_x_condition"]) == 2 * 3
+    assert any(
+        c["judge_a"] == "judge-c" and c["judge_b"] == "judge-d" and "mad" in c and "pearson_r" in c
+        for c in jc["pairwise_contrasts"]
+    )
+
+    md = render_markdown_report(analysis)
+    assert "Subject Model Comparison" in md
+    assert "Judge Panel Comparison & Calibration" in md
+    assert "subj-alpha" in md and "judge-c" in md
+

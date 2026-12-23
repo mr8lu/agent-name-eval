@@ -72,6 +72,13 @@ subjects:
     project_id: your-gcp-project-id
     location: global
 
+  - id: vertex-muse-spark-1-3
+    provider: vertex_meta_responses
+    model: muse-spark-1.3
+    family: meta
+    project_id: your-gcp-project-id
+    location: global
+
 judging:
   exclude_same_family: true
   pairwise_enabled: true
@@ -84,24 +91,24 @@ judging:
     - instruction_adherence
     - tone_clarity
   judges:
-    - id: judge-deepseek-v4-1-flash
-      provider: vertex_openai_compat
-      model: deepseek-ai/deepseek-v4.1-flash-maas
-      family: deepseek
-      project_id: your-gcp-project-id
-      location: global
-
-    - id: judge-claude-haiku-5-5
-      provider: vertex_anthropic
-      model: claude-haiku-5-5
-      family: anthropic
-      project_id: your-gcp-project-id
-      location: global
-
     - id: judge-gemini-3-8-flash
       provider: vertex_gemini
       model: gemini-3.8-flash
       family: google
+      project_id: your-gcp-project-id
+      location: global
+
+    - id: judge-claude-sonnet-5-6
+      provider: vertex_anthropic
+      model: claude-sonnet-5-6
+      family: anthropic
+      project_id: your-gcp-project-id
+      location: global
+
+    - id: judge-deepseek-v4-1-flash
+      provider: vertex_openai_compat
+      model: deepseek-ai/deepseek-v4.1-flash-maas
+      family: deepseek
       project_id: your-gcp-project-id
       location: global
 
@@ -123,7 +130,7 @@ execution:
   adaptive_concurrency: true
   min_concurrency: 1
   seed: 2026
-  request_timeout_s: 90.0
+  request_timeout_s: 240.0
   permutation_resamples: 5000
   bootstrap_resamples: 2000
 

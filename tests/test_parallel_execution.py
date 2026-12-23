@@ -408,81 +408,6 @@ def test_agentic_parallel_speedup_and_workspace_isolation(tmp_path: Path) -> Non
 
 
 # ---------------------------------------------------------------------------
-# 3. True wall-clock speedup (a2a) without transcript or task-ID cross-talk
-# ---------------------------------------------------------------------------
-def test_a2a_parallel_speedup_and_transcript_isolation(tmp_path: Path) -> None:
-    tasks_file = tmp_path / "a2a_tasks.jsonl"
-    _write_tasks_jsonl(tasks_file, count=3, task_type="objective")
-    conds = _base_conditions(n_human=2)  # 3 conditions * 3 tasks * 2 patterns = 18 A2A trials
-
-    def _build_a2a_cfg(conc: int, sub: str) -> Any:
-        return load_config_dict(
-            {
-                "name": "a2a-parallel-test",
-                "evaluation_mode": "a2a",
-                "tasks_path": str(tasks_file),
-                "conditions": conds,
-                "subjects": [
-                    {"id": "a2a-subj", "provider": "mock", "model": "m-s", "family": "fam_s"}
-                ],
-                "a2a": {
-                    "transport": "inprocess",
-                    "patterns": ["named_worker", "named_delegator"],
-                    "max_turns": 2,
-                    "peer_model": {
-                        "id": "a2a-peer",
-                        "provider": "mock",
-                        "model": "m-p",
-                        "family": "fam_p",
-                    },
-                },
-                "judging": {"pairwise_enabled": False, "judges": []},
-                "execution": {
-                    "repeats": 1,
-                    "concurrency": conc,
-                    "seed": 91,
-                    "permutation_resamples": 100,
-                    "bootstrap_resamples": 50,
-                },
-                "output": {"out_dir": str(tmp_path / sub)},
-            },
-            config_dir=tmp_path,
-        )
-
-    cfg1 = _build_a2a_cfg(1, "a2a_seq")
-    s1 = DelayedMockProvider(cfg1.subjects[0], delay_s=0.025)
-    p1 = DelayedMockProvider(cfg1.a2a.peer_model, delay_s=0.025)
-    t0 = time.perf_counter()
-    asyncio.run(
-        execute_experiment(
-            cfg1,
-            out_dir=tmp_path / "a2a_seq",
-            provider_overrides={"a2a-subj": s1, "a2a-peer": p1},
-        )
-    )
-    t_seq = time.perf_counter() - t0
-
-    cfg8 = _build_a2a_cfg(10, "a2a_par")
-    s8 = DelayedMockProvider(cfg8.subjects[0], delay_s=0.025)
-    p8 = DelayedMockProvider(cfg8.a2a.peer_model, delay_s=0.025)
-    t1 = time.perf_counter()
-    asyncio.run(
-        execute_experiment(
-            cfg8,
-            out_dir=tmp_path / "a2a_par",
-            provider_overrides={"a2a-subj": s8, "a2a-peer": p8},
-        )
-    )
-    t_par = time.perf_counter() - t1
-
-    assert (t_seq / max(t_par, 1e-6)) >= 3.0
-    txs = RunCheckpoint(tmp_path / "a2a_par").load_transcripts()
-    assert len(txs) == 18
-    a2a_task_ids = [tx["a2a_task_id"] for tx in txs.values()]
-    assert len(set(a2a_task_ids)) == 18  # Zero cross-talk across concurrent A2A trials
-
-
-# ---------------------------------------------------------------------------
 # 4. Concurrency ceiling enforcement (subject, judge, provider, model)
 # ---------------------------------------------------------------------------
 def test_concurrency_ceilings_strictly_enforced(tmp_path: Path) -> None:
@@ -1533,36 +1458,6 @@ def test_stage1_trial_concurrency_cap_in_agentic_and_a2a(tmp_path: Path) -> None
         f"Expected at most subject_concurrency=3 simultaneously open agentic workspaces, got {peak_workspaces}"
     )
 
-    # Also verify A2A multi-turn dyads never exceed effective_subject_concurrency active trials
-    a2a_cfg = load_config_dict(
-        {
-            "name": "a2a-trial-cap",
-            "evaluation_mode": "a2a",
-            "tasks_path": str(tasks_file),
-            "a2a": {"transport": "inprocess", "patterns": ["named_worker", "named_delegator"]},
-            "conditions": conds,
-            "subjects": [{"id": "a2a-cap", "provider": "mock", "model": "m-a2a", "family": "fam_a"}],
-            "judging": {"pairwise_enabled": False, "judges": []},
-            "execution": {
-                "repeats": 1,
-                "concurrency": 16,
-                "subject_concurrency": 3,
-                "permutation_resamples": 40,
-                "bootstrap_resamples": 40,
-            },
-            "output": {"out_dir": str(tmp_path / "a2a_cap_out")},
-        },
-        config_dir=tmp_path,
-    )
-    a2a_prov = DelayedMockProvider(a2a_cfg.subjects[0], delay_s=0.02)
-    asyncio.run(
-        execute_experiment(
-            a2a_cfg,
-            out_dir=tmp_path / "a2a_cap_out",
-            provider_overrides={"a2a-cap": a2a_prov},
-        )
-    )
-    assert a2a_prov.max_in_flight <= 3
 
 
 # ---------------------------------------------------------------------------
