@@ -98,7 +98,7 @@
                 </div>
                 <div class="field-group">
                   <label class="field-label" for="cfg-agentic-max-tool-calls">Max Tool Calls (`max_tool_calls`)</label>
-                  <input id="cfg-agentic-max-tool-calls" class="text-input" type="number" min="1" max="400" value="24">
+                  <input id="cfg-agentic-max-tool-calls" class="text-input" type="number" min="1" max="2000" value="24">
                 </div>
                 <div class="field-group">
                   <label class="field-label" for="cfg-agentic-step-timeout">Step Timeout (`step_timeout_s`)</label>
@@ -842,6 +842,44 @@
 
           <h3 class="subsection-title mt-16 mb-8">Paired Agentic Behavioral Contrasts (`9b_agentic_behavior_contrasts`)</h3>
           <div id="agentic-9b-table" class="table-scroll"></div>
+
+          <!-- Research Arena Speedup vs Efficiency, Phase Allocation & Rubric Panel (shown for research benchmarks) -->
+          <div id="research-arena-panel" class="subpanel mt-20 hidden">
+            <div class="subsection-header">
+              <div>
+                <h3 class="subsection-title">Research Arena Telemetry: Speedup vs. Efficiency &amp; Scientific Phase Allocation</h3>
+                <p class="card-desc">Compares verified composite speedup against token/step cost, scientific loop closure (Explore &rarr; Edit/Search &rarr; Verify), and blinded cross-family Research Depth rubric scores.</p>
+              </div>
+              <div class="segmented-control" role="group" aria-label="Scatter chart X-axis metric">
+                <button type="button" id="research-xaxis-tokens" class="seg-btn active" data-research-xaxis="tokens">X: Total Tokens</button>
+                <button type="button" id="research-xaxis-steps" class="seg-btn" data-research-xaxis="steps">X: Steps Used</button>
+              </div>
+            </div>
+
+            <div id="research-kpi-strip" class="kpi-grid mt-12 mb-12"></div>
+
+            <div class="research-charts-grid mt-12">
+              <div class="research-chart-card">
+                <h4 class="subsection-title mb-8">Verified Speedup vs. Efficiency</h4>
+                <p class="helper-text mb-8">Click any trial point to jump straight to its blinded replay timeline below.</p>
+                <div id="research-scatter-chart" class="svg-plot-wrapper"></div>
+              </div>
+              <div class="research-chart-card">
+                <h4 class="subsection-title mb-8">Scientific Phase Allocation by Subject</h4>
+                <div class="research-phase-legend mb-8" aria-label="Research phase color legend">
+                  <span class="phase-pill phase-read">Read</span>
+                  <span class="phase-pill phase-profile">Profile</span>
+                  <span class="phase-pill phase-search">Search</span>
+                  <span class="phase-pill phase-edit">Edit</span>
+                  <span class="phase-pill phase-verify">Verify</span>
+                </div>
+                <div id="research-phase-bars"></div>
+              </div>
+            </div>
+
+            <h4 class="subsection-title mt-16 mb-8">Research Arena Trial Leaderboard &amp; Blinded Rubric</h4>
+            <div id="research-leaderboard-table" class="table-scroll"></div>
+          </div>
 
           <!-- Blinded Agent Trajectory Inspector -->
           <div class="transcript-inspector mt-20">

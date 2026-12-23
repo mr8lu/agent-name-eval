@@ -102,7 +102,14 @@ DEFAULT_AGENTIC_TOOLS = (
     "submit_answer",
 )
 
-VALID_AGENTIC_TOOLS = frozenset(DEFAULT_AGENTIC_TOOLS)
+OPT_IN_RESEARCH_TOOLS = (
+    "run_shell",
+    "verify_and_benchmark",
+)
+
+ALL_AGENTIC_TOOLS = DEFAULT_AGENTIC_TOOLS + OPT_IN_RESEARCH_TOOLS
+
+VALID_AGENTIC_TOOLS = frozenset(ALL_AGENTIC_TOOLS)
 
 VALID_SANDBOX_MODES = frozenset({
     "tempdir",
@@ -110,6 +117,7 @@ VALID_SANDBOX_MODES = frozenset({
 
 A2A_EXAMPLE_CONFIG_REL = "config/experiment.a2a.example.yaml"
 AGENTIC_EXAMPLE_CONFIG_REL = "config/experiment.agentic.example.yaml"
+RESEARCH_ARENA_EXAMPLE_CONFIG_REL = "config/experiment.research-arena.example.yaml"
 
 MAX_CONCURRENCY = 256
 
@@ -118,6 +126,7 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "greek-mythology": "config/experiment.greek-mythology.yaml",
     "hierarchy-roles": "config/experiment.hierarchy-roles.yaml",
     "agentic": AGENTIC_EXAMPLE_CONFIG_REL,
+    "research-arena": RESEARCH_ARENA_EXAMPLE_CONFIG_REL,
 }
 
 DEFAULT_RUBRIC_CRITERIA = (
@@ -125,6 +134,14 @@ DEFAULT_RUBRIC_CRITERIA = (
     "completeness",
     "instruction_adherence",
     "tone_clarity",
+)
+
+RESEARCH_RUBRIC_CRITERIA = (
+    "microarchitectural_accuracy",
+    "bottleneck_localization",
+    "optimization_rigor",
+    "scientific_loop_discipline",
+    "non_regression_integrity",
 )
 
 
@@ -606,7 +623,7 @@ def validate_agentic_config(
     if unknown_tools:
         raise ConfigError(
             f"Unknown tool(s) {unknown_tools} in agentic.tools. "
-            f"Valid tools: {list(DEFAULT_AGENTIC_TOOLS)}"
+            f"Valid tools: {list(ALL_AGENTIC_TOOLS)}"
         )
 
     from agent_name_eval.benchmarks import SUPPORTED_BENCHMARKS

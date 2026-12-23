@@ -2438,3 +2438,123 @@ body {
 
 
 
+
+
+/* ---------------- RESEARCH ARENA CHARTS & REPLAY TIMELINE (WCAG AA/AAA) ---------------- */
+.research-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.research-chart-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  padding: 14px;
+}
+
+.research-phase-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.phase-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid transparent;
+  letter-spacing: 0.01em;
+}
+
+.phase-pill.phase-read { background: #e2e8f0; color: #0f172a; border-color: #94a3b8; }
+.phase-pill.phase-profile { background: #e0f2fe; color: #0c4a6e; border-color: #7dd3fc; }
+.phase-pill.phase-search { background: #ede9fe; color: #4c1d95; border-color: #c4b5fd; }
+.phase-pill.phase-edit { background: #fef3c7; color: #78350f; border-color: #fcd34d; }
+.phase-pill.phase-verify { background: #dcfce7; color: #14532d; border-color: #86efac; }
+
+.research-phase-row {
+  margin-bottom: 12px;
+}
+
+.research-phase-row-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+
+.research-phase-bar {
+  display: flex;
+  width: 100%;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  border: 1px solid var(--border-light);
+  background: var(--bg-subtle);
+}
+
+.research-phase-seg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffffff;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.research-phase-seg.phase-read { background: #334155; }
+.research-phase-seg.phase-profile { background: #0369a1; }
+.research-phase-seg.phase-search { background: #6d28d9; }
+.research-phase-seg.phase-edit { background: #b45309; }
+.research-phase-seg.phase-verify { background: #047857; }
+
+.research-replay-ribbon {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+}
+
+.replay-jump-btn {
+  cursor: pointer;
+}
+
+.replay-jump-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.traj-step-card.highlighted {
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.research-row-clickable {
+  cursor: pointer;
+}
+
+.research-row-clickable:hover {
+  background: var(--accent-soft);
+}

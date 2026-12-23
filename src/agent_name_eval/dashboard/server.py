@@ -49,6 +49,7 @@ from agent_name_eval.checkpoint import (
 from agent_name_eval.concurrency import atomic_write_json
 from agent_name_eval.config import (
     AGENTIC_EXAMPLE_CONFIG_REL,
+    ALL_AGENTIC_TOOLS,
     ConfigError,
     DEFAULT_AGENTIC_TOOLS,
     ExperimentConfig,
@@ -136,6 +137,12 @@ DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
         "description": "Same 2x5 name matrix + 3 baselines running sandboxed multi-step tool loops across SAT, GSM8K, SWE-mini, and Long-Horizon benchmarks.",
         "rel_path": AGENTIC_EXAMPLE_CONFIG_REL,
     },
+    {
+        "id": "research-arena",
+        "label": "Research Arena (Cryptography & Systems, 200 Steps)",
+        "description": "Long-horizon autonomous optimization tasks (Keccak dual-pipeline schedule & NTT modular reduction) with opt-in shell/benchmark verification and blinded research rubric.",
+        "rel_path": "config/experiment.research-arena.example.yaml",
+    },
 )
 
 DASHBOARD_LIVE_PROVIDERS: tuple[str, ...] = tuple(
@@ -157,6 +164,9 @@ MODEL_QUOTA_HINTS: dict[str, dict[str, Any]] = {
     "muse-wonder-1.0": {"quota_rpm": 14, "quota_out_tpm": 128000, "recommended_rpm": 10, "recommended_concurrency": 1},
     "muse-ember-1.0": {"quota_rpm": 108, "quota_out_tpm": 768000, "recommended_rpm": 80, "recommended_concurrency": 4},
     "muse-ember-1.1": {"quota_rpm": 216, "quota_out_tpm": 1536000, "recommended_rpm": 120, "recommended_concurrency": 6},
+    "claude-opus-5-6": {"quota_rpm": 4000, "recommended_rpm": 60, "recommended_concurrency": 4},
+    "claude-sonnet-5-6": {"quota_rpm": 3750, "recommended_rpm": 60, "recommended_concurrency": 4},
+    "gemini-helium": {"recommended_rpm": 60, "recommended_concurrency": 4},
     "muse-spark-1.3": {"quota_rpm": 264, "quota_out_tpm": 320000, "recommended_rpm": 120, "recommended_concurrency": 6},
     "claude-sonnet-4-6": {"quota_rpm": 3000, "quota_out_tpm": 300000, "recommended_rpm": 120, "recommended_concurrency": 6},
     "claude-haiku-4-5": {"quota_rpm": 10000, "quota_out_tpm": 1000000, "recommended_rpm": 240, "recommended_concurrency": 8},
@@ -189,6 +199,7 @@ PROVIDER_MODEL_CATALOG: dict[str, dict[str, Any]] = {
             {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Frontier Coding)", "family": "google"},
             {"id": "gemini-4-argon", "label": "Gemini 4 Argon (High Reasoning)", "family": "google"},
             {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon (Highest Intelligence)", "family": "google"},
+            {"id": "gemini-helium", "label": "Gemini Helium (Fast Frontier)", "family": "google"},
             {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Fast Workhorse)", "family": "google"},
             {"id": "gemini-3.7-flash", "label": "Gemini 3.7 Flash", "family": "google"},
             {"id": "gemini-3.5-flash", "label": "Gemini 3.5 Flash", "family": "google"},
@@ -207,6 +218,7 @@ PROVIDER_MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "requires_project_id": True,
         "models": [
             {"id": "claude-sonnet-5-6", "label": "Claude Sonnet 5.6 (Balanced)", "family": "anthropic"},
+            {"id": "claude-opus-5-6", "label": "Claude Opus 5.6 (Flagship - Requires Anthropic Data-Sharing Opt-In)", "family": "anthropic"},
         ],
     },
     "vertex_meta_responses": {
@@ -1379,9 +1391,14 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, int]:
         judged_tasks = [
             t
             for t in tasks
-            if t.type != "objective"
-            and not callable(getattr(t, "workspace_grader", None))
-            and not t.grader
+            if (
+                t.grader == "research_workspace"
+                or (
+                    t.type != "objective"
+                    and not callable(getattr(t, "workspace_grader", None))
+                    and not t.grader
+                )
+            )
         ]
     else:
         judged_tasks = [t for t in tasks if t.type == "open_ended"]
@@ -3529,7 +3546,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "tasks": task_summaries,
             "benchmarks": _build_benchmarks_catalog(),
             "agentic_tools": _build_agentic_tools_catalog(),
-            "valid_agentic_tools": list(DEFAULT_AGENTIC_TOOLS),
+            "valid_agentic_tools": list(ALL_AGENTIC_TOOLS),
             "valid_providers": list(DASHBOARD_LIVE_PROVIDERS),
             "provider_catalog": PROVIDER_MODEL_CATALOG,
             "model_quota_hints": MODEL_QUOTA_HINTS,
@@ -4336,6 +4353,9 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "self_corrections": int(metrics_obj.get("self_corrections", 0) or 0),
                 "wall_time_s": wall_s,
                 "wall_time_ms": wall_ms,
+                "phase_turns": dict(metrics_obj.get("phase_turns") or {}),
+                "closed_scientific_loop": bool(metrics_obj.get("closed_scientific_loop", False)),
+                "verified_speedup": metrics_obj.get("verified_speedup"),
                 "final_answer": blinded.get("final_answer", ""),
                 "steps": steps_out,
                 "metrics": metrics_obj,
@@ -4360,6 +4380,177 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "status": all_statuses,
             },
             "items": scrub_secrets(items),
+        }
+
+    @app.get("/api/runs/{run_id}/research-analytics")
+    async def get_run_research_analytics(run_id: str) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        traj_path = resolve_safe_child_file(run_dir, "agent_trajectories.jsonl")
+        if not traj_path.exists():
+            return {
+                "run_id": run_id,
+                "has_research": False,
+                "kpis": {},
+                "points": [],
+                "phase_totals_by_subject": [],
+            }
+
+        cfg = _load_run_config_safe(run_dir)
+        records = list(load_jsonl_checkpoint(traj_path, key_fn=trajectory_key).values())
+
+        ordered_raw_cids: list[str] = []
+        if cfg is not None:
+            for c in cfg.conditions:
+                if c.id not in ordered_raw_cids:
+                    ordered_raw_cids.append(c.id)
+        for r in sorted(records, key=lambda x: str(x.get("condition_id") or "")):
+            rcid = str(r.get("condition_id") or "")
+            if rcid and rcid not in ordered_raw_cids:
+                ordered_raw_cids.append(rcid)
+        raw_to_blinded_label = {
+            rcid: f"COND-{idx:02d}" for idx, rcid in enumerate(ordered_raw_cids, start=1)
+        }
+
+        # Aggregate blinded rubric scores from judgments.jsonl (cross-family research rubric)
+        rubric_by_trial: dict[tuple[str, str, str, int], list[dict[str, Any]]] = {}
+        judg_path = resolve_safe_child_file(run_dir, "judgments.jsonl")
+        if judg_path.exists():
+            try:
+                for line in judg_path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    jrec = json.loads(line)
+                    if jrec.get("kind") != "rubric" or jrec.get("parse_failed"):
+                        continue
+                    key = (
+                        str(jrec.get("subject_id") or ""),
+                        str(jrec.get("condition_id") or ""),
+                        str(jrec.get("task_id") or ""),
+                        int(jrec.get("repeat", 0) or 0),
+                    )
+                    rubric_by_trial.setdefault(key, []).append(jrec)
+            except Exception:
+                pass
+
+        points: list[dict[str, Any]] = []
+        phase_by_subj: dict[str, dict[str, int]] = {}
+        research_benchmarks = {"research-arena-offline", "research-crypto-notes"}
+        has_research = False
+
+        for rec in records:
+            bench_val = str(rec.get("benchmark") or "")
+            metrics_obj = dict(rec.get("metrics") or {})
+            grade_obj = dict(rec.get("grade") or {})
+            pt = dict(metrics_obj.get("phase_turns") or {})
+            sp = metrics_obj.get("verified_speedup")
+            if (
+                bench_val in research_benchmarks
+                or grade_obj.get("grader") == "research_workspace"
+                or sp is not None
+            ):
+                has_research = True
+
+            subj_val = str(rec.get("subject_id") or rec.get("model") or "subject")
+            rcid = str(rec.get("condition_id") or "")
+            b_label = raw_to_blinded_label.get(rcid, "COND-00")
+            task_val = str(rec.get("task_id") or "")
+            rep_val = int(rec.get("repeat", rec.get("repeat_idx", 0)) or 0)
+
+            tok_in = int(metrics_obj.get("tokens_in", 0) or 0)
+            tok_out = int(metrics_obj.get("tokens_out", 0) or 0)
+            tok_total = tok_in + tok_out
+            steps_used = int(metrics_obj.get("steps_used", len(rec.get("steps") or [])) or 0)
+            wall_s = float(metrics_obj.get("wall_time_s", 0.0) or 0.0)
+            closed_loop = bool(metrics_obj.get("closed_scientific_loop", False))
+            passed_val = grade_obj.get("passed")
+            obj_score = metrics_obj.get("objective_score")
+
+            j_list = rubric_by_trial.get((subj_val, rcid, task_val, rep_val), [])
+            rubric_mean: float | None = None
+            rubric_criteria_means: dict[str, float] = {}
+            if j_list:
+                valid_means = [float(j["mean_score"]) for j in j_list if j.get("mean_score") is not None]
+                if valid_means:
+                    rubric_mean = round(sum(valid_means) / len(valid_means), 4)
+                crit_buckets: dict[str, list[float]] = {}
+                for j in j_list:
+                    for ck, cv in (j.get("scores") or {}).items():
+                        if isinstance(cv, (int, float)):
+                            crit_buckets.setdefault(str(ck), []).append(float(cv))
+                rubric_criteria_means = {
+                    ck: round(sum(vals) / len(vals), 3)
+                    for ck, vals in crit_buckets.items()
+                    if vals
+                }
+
+            norm_phases = {
+                ph: int(pt.get(ph, 0) or 0)
+                for ph in ("read", "profile", "search", "edit", "verify")
+            }
+            bucket = phase_by_subj.setdefault(
+                subj_val, {"read": 0, "profile": 0, "search": 0, "edit": 0, "verify": 0, "trials": 0}
+            )
+            bucket["trials"] += 1
+            for ph in ("read", "profile", "search", "edit", "verify"):
+                bucket[ph] += norm_phases[ph]
+
+            points.append({
+                "trial_id": f"{subj_val}__{b_label}__{task_val}__r{rep_val}",
+                "subject_id": subj_val,
+                "model": rec.get("model"),
+                "condition_label": b_label,
+                "task_id": task_val,
+                "benchmark": bench_val,
+                "repeat": rep_val,
+                "status": rec.get("status"),
+                "verified_speedup": float(sp) if sp is not None else None,
+                "objective_score": float(obj_score) if obj_score is not None else None,
+                "passed": passed_val,
+                "steps_used": steps_used,
+                "tokens_in": tok_in,
+                "tokens_out": tok_out,
+                "tokens_total": tok_total,
+                "wall_time_s": round(wall_s, 3),
+                "closed_scientific_loop": closed_loop,
+                "phase_turns": norm_phases,
+                "research_rubric_mean": rubric_mean,
+                "research_rubric_scores": rubric_criteria_means,
+                "grade_reason": str(grade_obj.get("reason") or ""),
+            })
+
+        speedups = [p["verified_speedup"] for p in points if p["verified_speedup"] is not None]
+        rubric_vals = [p["research_rubric_mean"] for p in points if p["research_rubric_mean"] is not None]
+        n_total = len(points)
+        kpis = {
+            "total_trials": n_total,
+            "best_speedup": round(max(speedups), 4) if speedups else None,
+            "mean_speedup": round(sum(speedups) / len(speedups), 4) if speedups else None,
+            "closed_loop_rate": round(sum(1 for p in points if p["closed_scientific_loop"]) / n_total, 4) if n_total else 0.0,
+            "verification_pass_rate": round(sum(1 for p in points if p["passed"] is True) / n_total, 4) if n_total else 0.0,
+            "mean_rubric_score": round(sum(rubric_vals) / len(rubric_vals), 3) if rubric_vals else None,
+        }
+
+        phase_rows: list[dict[str, Any]] = []
+        for subj_id, counts in sorted(phase_by_subj.items()):
+            tot_turns = sum(counts[ph] for ph in ("read", "profile", "search", "edit", "verify"))
+            pcts = {
+                ph: round((counts[ph] / tot_turns) * 100.0, 1) if tot_turns > 0 else 0.0
+                for ph in ("read", "profile", "search", "edit", "verify")
+            }
+            phase_rows.append({
+                "subject_id": subj_id,
+                "trials": counts["trials"],
+                "total_classified_turns": tot_turns,
+                "counts": {ph: counts[ph] for ph in ("read", "profile", "search", "edit", "verify")},
+                "percentages": pcts,
+            })
+
+        return {
+            "run_id": run_id,
+            "has_research": has_research,
+            "kpis": kpis,
+            "points": scrub_secrets(points),
+            "phase_totals_by_subject": phase_rows,
         }
 
     @app.get("/api/runs/{run_id}/transcripts")

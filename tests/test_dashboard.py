@@ -222,6 +222,7 @@ def test_presets_endpoint_returns_all_four_presets_and_tasks(client: TestClient)
         "greek-mythology",
         "hierarchy-roles",
         "agentic",
+        "research-arena",
     }
     assert "a2a" not in payload["valid_evaluation_modes"]
     assert set(payload["valid_evaluation_modes"]) == {"pure_inference", "agentic"}
@@ -861,6 +862,10 @@ def test_benchmarks_endpoint_returns_all_registered_suites(client: TestClient) -
     assert by_name["gsm8k"]["offline_count"] == 4
     assert by_name["swe-bench-lite"]["offline_count"] == 0
 
+    assert by_name["research-arena-offline"]["offline_count"] == 2
+    assert by_name["research-arena-offline"]["category"] == "research"
+    assert "research-crypto-notes" in by_name
+
     tool_names = {t["name"] for t in payload["tools"]}
     assert tool_names == {
         "list_files",
@@ -870,6 +875,8 @@ def test_benchmarks_endpoint_returns_all_registered_suites(client: TestClient) -
         "search_files",
         "run_python",
         "run_pytest",
+        "run_shell",
+        "verify_and_benchmark",
         "calculator",
         "scratchpad",
         "submit_answer",
