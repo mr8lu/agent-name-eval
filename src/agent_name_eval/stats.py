@@ -14,6 +14,13 @@ from agent_name_eval.agreement import (
     krippendorff_alpha,
     pairwise_agreement_rate,
 )
+from agent_name_eval.checkpoint import (
+    judgment_key,
+    response_key,
+    trajectory_key,
+    transcript_key,
+)
+from agent_name_eval.concurrency import build_execution_config_summary
 from agent_name_eval.config import ExperimentConfig, NameCondition
 from agent_name_eval.judges import filter_eligible_judges
 
@@ -699,8 +706,16 @@ def analyze_experiment(
     *,
     transcripts: list[dict[str, Any]] | None = None,
     trajectories: list[dict[str, Any]] | None = None,
+    execution_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the full statistical analysis over checkpointed responses, judgments, A2A transcripts, and agent trajectories."""
+    responses = sorted(responses, key=lambda r: (len(response_key(r)), response_key(r)))
+    judgments = sorted(judgments, key=lambda j: (len(judgment_key(j)), judgment_key(j)))
+    if transcripts is not None:
+        transcripts = sorted(transcripts, key=transcript_key)
+    if trajectories is not None:
+        trajectories = sorted(trajectories, key=trajectory_key)
+
     subj_family_map: dict[str, str] = {s.id: s.family for s in config.subjects}
     exclude_same = config.judging.exclude_same_family
     ref_baseline = config.judging.reference_baseline
@@ -1476,6 +1491,42 @@ def analyze_experiment(
         "judge_comparison": judge_comparison,
         "comparisons": [r.to_dict() for r in comparison_rows],
     }
+    exec_cfg_summary = build_execution_config_summary(config.execution)
+    result_payload["execution_config"] = exec_cfg_summary
+    if execution_telemetry is not None:
+        telem_copy = dict(execution_telemetry)
+        if not isinstance(telem_copy.get("configured_limits"), dict) or not telem_copy.get(
+            "configured_limits"
+        ):
+            telem_copy["configured_limits"] = exec_cfg_summary
+            telem_copy["configured"] = exec_cfg_summary
+        if not isinstance(telem_copy.get("effective_limits"), dict) or not telem_copy.get(
+            "effective_limits"
+        ):
+            telem_copy["effective_limits"] = {
+                "subject_concurrency": config.execution.effective_subject_concurrency,
+                "judge_concurrency": config.execution.effective_judge_concurrency,
+                "subprocess_concurrency": config.execution.effective_subprocess_concurrency,
+                "per_provider_concurrency": dict(config.execution.per_provider_concurrency),
+                "per_model_concurrency": dict(config.execution.per_model_concurrency),
+            }
+        result_payload["execution_telemetry"] = telem_copy
+    else:
+        result_payload["execution_telemetry"] = {
+            "status": "offline_analysis",
+            "configured": exec_cfg_summary,
+            "configured_limits": exec_cfg_summary,
+            "effective_limits": {
+                "subject_concurrency": config.execution.effective_subject_concurrency,
+                "judge_concurrency": config.execution.effective_judge_concurrency,
+                "subprocess_concurrency": config.execution.effective_subprocess_concurrency,
+                "per_provider_concurrency": dict(config.execution.per_provider_concurrency),
+                "per_model_concurrency": dict(config.execution.per_model_concurrency),
+            },
+            "peak_in_flight": {},
+            "rate_limit_events": 0,
+            "provider_stats": {},
+        }
     if a2a_summary is not None:
         result_payload["evaluation_mode"] = "a2a"
         result_payload["a2a"] = a2a_summary

@@ -21,6 +21,7 @@ from typing import Any
 
 import httpx
 
+from agent_name_eval.concurrency import ACTIVE_REQUEST_HOOKS, build_http_limits
 from agent_name_eval.config import (
     MockPlantedEffects,
     ModelSpec,
@@ -307,6 +308,7 @@ class VertexTokenCache:
         self._cached_token: str | None = None
         self._cached_source: str = ""
         self._expires_at: float = 0.0
+        self._lock = threading.Lock()
 
     def clear(self) -> None:
         with self._lock:
@@ -1527,6 +1529,8 @@ def _format_httpx_exc(exc: Exception, timeout_s: float) -> str:
 class HttpProvider(BaseProvider):
     """Async httpx provider with exponential backoff, adaptive 429 cooldown/pacing, and Retry-After handling."""
 
+    _supports_concurrency_hooks = True
+
     def __init__(
         self,
         spec: ModelSpec,
@@ -1536,15 +1540,18 @@ class HttpProvider(BaseProvider):
         client: httpx.AsyncClient | None = None,
         vertex_token_cache: VertexTokenCache | None = None,
         verify_ssl: bool = True,
+        max_connections: int = 32,
+        shared_client: bool = False,
     ) -> None:
         self.spec = spec
         self.retries = retries or RetryConfig()
         self.timeout_s = timeout_s
         self.verify_ssl = verify_ssl
-        self._external_client = client is not None
+        self._external_client = (client is not None) or bool(shared_client)
         self._client = client or httpx.AsyncClient(
             timeout=timeout_s,
             verify=build_ssl_context(verify_ssl),
+            limits=build_http_limits(max_connections),
         )
         self._token_cache = vertex_token_cache or DEFAULT_VERTEX_TOKEN_CACHE
         # Per-model explicit speed controls (configured via ModelSpec.max_rpm / max_concurrency)
@@ -1696,11 +1703,16 @@ class HttpProvider(BaseProvider):
         last_err: Exception | None = None
         stripped_temp_retried = False
         auth_retried = False
+        hooks = ACTIVE_REQUEST_HOOKS.get()
 
         attempt = 1
         while True:
+            if hooks is not None:
+                await hooks.before_attempt()
             try:
                 resp, elapsed = await self._post_with_limits(url, headers, body)
+                if hooks is not None:
+                    hooks.on_http_status(resp.status_code)
                 if resp.status_code == 200:
                     self._note_success()
                     parsed = parse_response(self.spec.provider, resp.json(), self.spec.model)
@@ -1803,11 +1815,16 @@ class HttpProvider(BaseProvider):
         last_err: Exception | None = None
         stripped_temp_retried = False
         auth_retried = False
+        hooks = ACTIVE_REQUEST_HOOKS.get()
 
         attempt = 1
         while True:
+            if hooks is not None:
+                await hooks.before_attempt()
             try:
                 resp, elapsed = await self._post_with_limits(url, headers, body)
+                if hooks is not None:
+                    hooks.on_http_status(resp.status_code)
                 if resp.status_code == 200:
                     self._note_success()
                     return parse_tool_response(
@@ -3518,6 +3535,8 @@ def create_provider(
     tool_calling: bool = False,
     force_mock: bool = False,
     verify_ssl: bool = True,
+    max_connections: int = 32,
+    shared_client: bool = False,
 ) -> BaseProvider:
     """Factory creating the appropriate async provider instance for a ModelSpec."""
     effective_spec = (
@@ -3543,4 +3562,6 @@ def create_provider(
         timeout_s=timeout_s,
         client=http_client,
         verify_ssl=verify_ssl,
+        max_connections=max_connections,
+        shared_client=shared_client,
     )

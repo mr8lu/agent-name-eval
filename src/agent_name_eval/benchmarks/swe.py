@@ -231,7 +231,29 @@ def grade_swe_workspace(
             )
 
         targets = [*fail_to_pass, *pass_to_pass]
-        cmd = [py_exe, "-B", "-m", "pytest", "-q", *targets] if targets else [py_exe, "-B", "-m", "pytest", "-q"]
+        lean_flags = [
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:doctest",
+            "-p",
+            "no:junitxml",
+            "-p",
+            "no:pastebin",
+            "-p",
+            "no:legacypath",
+            "-p",
+            "no:stepwise",
+            "-p",
+            "no:debugging",
+            "-p",
+            "no:faulthandler",
+        ]
+        cmd = (
+            [py_exe, "-B", "-m", "pytest", *lean_flags, "-q", *targets]
+            if targets
+            else [py_exe, "-B", "-m", "pytest", *lean_flags, "-q"]
+        )
         env = _build_restricted_env(eval_dir)
         try:
             proc = subprocess.run(

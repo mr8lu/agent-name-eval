@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import functools
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -45,6 +46,7 @@ from agent_name_eval.checkpoint import (
     trajectory_key,
     transcript_key,
 )
+from agent_name_eval.concurrency import atomic_write_json
 from agent_name_eval.config import (
     AGENTIC_EXAMPLE_CONFIG_REL,
     ConfigError,
@@ -77,6 +79,8 @@ ALLOWED_ARTIFACTS: dict[str, str] = {
     "report.md": "text/markdown; charset=utf-8",
     "summary.json": "application/json; charset=utf-8",
     "results.csv": "text/csv; charset=utf-8",
+    "progress.json": "application/json; charset=utf-8",
+    "phase_timings.json": "application/json; charset=utf-8",
 }
 
 SAFE_TOKEN_COUNT_KEYS = frozenset({
@@ -1039,7 +1043,7 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
         "json_retries": cfg.judging.json_retries,
         "judges": [_model_spec_to_dict(j) for j in cfg.judging.judges],
     }
-    out["execution"] = {
+    exec_dict: dict[str, Any] = {
         "repeats": cfg.execution.repeats,
         "concurrency": cfg.execution.concurrency,
         "seed": cfg.execution.seed,
@@ -1047,6 +1051,10 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
         "permutation_resamples": cfg.execution.permutation_resamples,
         "bootstrap_resamples": cfg.execution.bootstrap_resamples,
         "insecure_skip_verify": cfg.execution.insecure_skip_verify,
+        "adaptive_concurrency": cfg.execution.adaptive_concurrency,
+        "min_concurrency": cfg.execution.effective_min_concurrency,
+        "adaptive_min_concurrency": cfg.execution.effective_min_concurrency,
+        "adaptive_recovery_streak": cfg.execution.adaptive_recovery_streak,
         "retries": {
             "max_attempts": cfg.execution.retries.max_attempts,
             "initial_backoff_s": cfg.execution.retries.initial_backoff_s,
@@ -1054,6 +1062,23 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
             "jitter": cfg.execution.retries.jitter,
         },
     }
+    if cfg.execution.subject_concurrency is not None:
+        exec_dict["subject_concurrency"] = cfg.execution.subject_concurrency
+    if cfg.execution.judge_concurrency is not None:
+        exec_dict["judge_concurrency"] = cfg.execution.judge_concurrency
+    if cfg.execution.subprocess_concurrency is not None:
+        exec_dict["subprocess_concurrency"] = cfg.execution.subprocess_concurrency
+    if cfg.execution.per_provider_concurrency:
+        exec_dict["per_provider_concurrency"] = dict(cfg.execution.per_provider_concurrency)
+    if cfg.execution.per_model_concurrency:
+        exec_dict["per_model_concurrency"] = dict(cfg.execution.per_model_concurrency)
+    if cfg.execution.requests_per_minute is not None:
+        exec_dict["requests_per_minute"] = cfg.execution.requests_per_minute
+    if cfg.execution.max_rps is not None:
+        exec_dict["max_rps"] = cfg.execution.max_rps
+    if cfg.execution.per_provider_rps:
+        exec_dict["per_provider_rps"] = dict(cfg.execution.per_provider_rps)
+    out["execution"] = exec_dict
 
     eff = cfg.mock_effects
     if (
@@ -1518,6 +1543,18 @@ class LaunchRunRequest(BaseModel):
     mock: bool = False
     resume: bool = False
     dry_run: bool = False
+    concurrency: int | None = None
+    subject_concurrency: int | None = None
+    judge_concurrency: int | None = None
+    subprocess_concurrency: int | None = None
+    per_provider_concurrency: dict[str, int] | None = None
+    per_model_concurrency: dict[str, int] | None = None
+    requests_per_minute: float | None = None
+    max_rps: float | None = None
+    per_provider_rps: dict[str, float] | None = None
+    adaptive_concurrency: bool | None = None
+    min_concurrency: int | None = None
+    request_timeout_s: float | None = Field(default=None, ge=5.0, le=1800.0)
     skip_preflight: bool = False
     seed_from_run_id: str | None = Field(default=None, max_length=80)
 
@@ -1724,9 +1761,103 @@ def _seed_compatible_checkpoints(
 class ResumeRunRequest(BaseModel):
     mock: bool | None = None
     insecure_skip_verify: bool | None = None
-    concurrency: int | None = Field(default=None, ge=1, le=64)
+    concurrency: int | None = None
+    subject_concurrency: int | None = None
+    judge_concurrency: int | None = None
+    subprocess_concurrency: int | None = None
+    per_provider_concurrency: dict[str, int] | None = None
+    per_model_concurrency: dict[str, int] | None = None
+    requests_per_minute: float | None = None
+    max_rps: float | None = None
+    per_provider_rps: dict[str, float] | None = None
+    adaptive_concurrency: bool | None = None
+    min_concurrency: int | None = None
     request_timeout_s: float | None = Field(default=None, ge=5.0, le=1800.0)
     skip_preflight: bool = False
+
+
+def _apply_request_execution_overrides(
+    cfg: ExperimentConfig,
+    payload: LaunchRunRequest | ResumeRunRequest | None,
+) -> ExperimentConfig:
+    if payload is None:
+        return cfg
+    updates: dict[str, Any] = {}
+    for field_name in (
+        "concurrency",
+        "subject_concurrency",
+        "judge_concurrency",
+        "subprocess_concurrency",
+        "min_concurrency",
+    ):
+        val = getattr(payload, field_name, None)
+        if val is not None:
+            if isinstance(val, bool) or int(val) < 1:
+                raise ConfigError(f"{field_name} must be an integer >= 1, got {val}.")
+            updates[field_name] = int(val)
+    ppc = getattr(payload, "per_provider_concurrency", None)
+    if ppc is not None:
+        updates["per_provider_concurrency"] = dict(ppc)
+    pmc = getattr(payload, "per_model_concurrency", None)
+    if pmc is not None:
+        updates["per_model_concurrency"] = dict(pmc)
+    ppr = getattr(payload, "per_provider_rps", None)
+    if ppr is not None:
+        updates["per_provider_rps"] = dict(ppr)
+    if "min_concurrency" in updates:
+        updates["adaptive_min_concurrency"] = updates["min_concurrency"]
+    elif cfg.execution.effective_min_concurrency > 1:
+        next_conc = int(updates.get("concurrency", cfg.execution.concurrency))
+        next_subj_opt = updates.get("subject_concurrency", cfg.execution.subject_concurrency)
+        next_judge_opt = updates.get("judge_concurrency", cfg.execution.judge_concurrency)
+        next_eff_subj = int(next_subj_opt) if next_subj_opt is not None else next_conc
+        next_eff_judge = int(next_judge_opt) if next_judge_opt is not None else next_conc
+        caps = [next_eff_subj, next_eff_judge]
+        caps.extend(
+            int(v)
+            for v in updates.get(
+                "per_provider_concurrency", cfg.execution.per_provider_concurrency
+            ).values()
+        )
+        caps.extend(
+            int(v)
+            for v in updates.get(
+                "per_model_concurrency", cfg.execution.per_model_concurrency
+            ).values()
+        )
+        ceiling = min(caps) if caps else next_conc
+        if cfg.execution.effective_min_concurrency > ceiling:
+            updates["min_concurrency"] = max(1, ceiling)
+            updates["adaptive_min_concurrency"] = max(1, ceiling)
+    rpm_raw = getattr(payload, "requests_per_minute", None)
+    if rpm_raw is not None:
+        rpm_val = float(rpm_raw)
+        if not math.isfinite(rpm_val) or rpm_val <= 0.0:
+            raise ConfigError(
+                f"requests_per_minute must be a finite positive number > 0, got {rpm_raw}."
+            )
+        updates["requests_per_minute"] = int(rpm_val) if rpm_val.is_integer() else rpm_val
+    if payload.max_rps is not None:
+        rps_val = float(payload.max_rps)
+        if not math.isfinite(rps_val) or rps_val <= 0.0:
+            raise ConfigError(f"max_rps must be a finite positive number > 0, got {payload.max_rps}.")
+        updates["max_rps"] = rps_val
+        updates["max_requests_per_second"] = rps_val
+    adap = getattr(payload, "adaptive_concurrency", None)
+    if adap is not None:
+        updates["adaptive_concurrency"] = bool(adap)
+    isv = getattr(payload, "insecure_skip_verify", None)
+    if isv is not None:
+        updates["insecure_skip_verify"] = bool(isv)
+    req_timeout = getattr(payload, "request_timeout_s", None)
+    if req_timeout is not None:
+        t_val = float(req_timeout)
+        if not math.isfinite(t_val) or t_val < 5.0:
+            raise ConfigError(f"request_timeout_s must be >= 5.0, got {req_timeout}.")
+        updates["request_timeout_s"] = t_val
+    if not updates:
+        return cfg
+    return replace(cfg, execution=replace(cfg.execution, **updates))
 
 
 class RunProcessManager:
@@ -1736,6 +1867,7 @@ class RunProcessManager:
         self.runs_dir = runs_dir
         self._lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._cancelled_runs: set[str] = set()
         self._paused: set[str] = set()
         self._stopping: dict[str, str] = {}
         self._deleting: set[str] = set()
@@ -1891,6 +2023,7 @@ class RunProcessManager:
                     status_code=409,
                     detail=f"Run '{run_id}' is already running.",
                 )
+            self._cancelled_runs.discard(run_id)
 
             self._paused.discard(run_id)
             self._stopping.pop(run_id, None)
@@ -1918,7 +2051,38 @@ class RunProcessManager:
                 str(run_dir),
                 "--mode",
                 cfg.evaluation_mode,
+                "--concurrency",
+                str(cfg.execution.concurrency),
             ]
+            if cfg.execution.subject_concurrency is not None:
+                cmd.extend(["--subject-concurrency", str(cfg.execution.subject_concurrency)])
+            if cfg.execution.judge_concurrency is not None:
+                cmd.extend(["--judge-concurrency", str(cfg.execution.judge_concurrency)])
+            if cfg.execution.subprocess_concurrency is not None:
+                cmd.extend(["--subprocess-concurrency", str(cfg.execution.subprocess_concurrency)])
+            if cfg.execution.per_provider_concurrency:
+                ppc_arg = ",".join(
+                    f"{k}={v}" for k, v in sorted(cfg.execution.per_provider_concurrency.items())
+                )
+                cmd.extend(["--per-provider-concurrency", ppc_arg])
+            if cfg.execution.per_model_concurrency:
+                pmc_arg = ",".join(
+                    f"{k}={v}" for k, v in sorted(cfg.execution.per_model_concurrency.items())
+                )
+                cmd.extend(["--per-model-concurrency", pmc_arg])
+            if cfg.execution.requests_per_minute is not None:
+                cmd.extend(["--requests-per-minute", str(cfg.execution.requests_per_minute)])
+            if cfg.execution.max_rps is not None:
+                cmd.extend(["--max-rps", str(cfg.execution.max_rps)])
+            if cfg.execution.per_provider_rps:
+                ppr_arg = ",".join(
+                    f"{k}={v}" for k, v in sorted(cfg.execution.per_provider_rps.items())
+                )
+                cmd.extend(["--per-provider-rps", ppr_arg])
+            if cfg.execution.effective_min_concurrency > 1:
+                cmd.extend(["--min-concurrency", str(cfg.execution.effective_min_concurrency)])
+            if not cfg.execution.adaptive_concurrency:
+                cmd.append("--no-adaptive-concurrency")
             if resume:
                 cmd.append("--resume")
             if cfg.execution.insecure_skip_verify:
@@ -1963,7 +2127,7 @@ class RunProcessManager:
                 "exit_code": None,
                 "expected": expected,
             }
-            meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            atomic_write_json(meta_path, meta)
 
             watcher = threading.Thread(
                 target=self._watch_process,
@@ -1972,6 +2136,168 @@ class RunProcessManager:
             )
             watcher.start()
             return meta
+
+    def cancel(self, run_id: str, run_dir: Path, *, timeout_s: float = 2.5) -> dict[str, Any]:
+        """Gracefully terminate a tracked running subprocess (SIGTERM -> SIGKILL fallback) including child group."""
+        with self._lock:
+            proc = self._procs.get(run_id)
+            if proc is None or proc.poll() is not None:
+                if proc is not None:
+                    self._procs.pop(run_id, None)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Run '{run_id}' is not currently running.",
+                )
+            self._cancelled_runs.add(run_id)
+
+        pid = proc.pid
+        if hasattr(os, "killpg") and hasattr(signal, "SIGTERM"):
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        # Ensure no child processes (e.g. agentic pytest/python workers) in the session group remain alive.
+        if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+        with self._lock:
+            if self._procs.get(run_id) is proc:
+                self._procs.pop(run_id, None)
+
+        finished_at = _utc_now_iso()
+        rc = proc.returncode
+        meta_path = run_dir / ".dashboard_meta.json"
+        existing_meta: dict[str, Any] = {}
+        if meta_path.exists() and not meta_path.is_symlink():
+            try:
+                loaded_m = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_m, dict):
+                    existing_meta = loaded_m
+            except Exception:
+                existing_meta = {}
+        updated_meta = {
+            **existing_meta,
+            "run_id": run_id,
+            "status": "cancelled",
+            "pid": pid,
+            "finished_at": finished_at,
+            "exit_code": rc,
+        }
+        try:
+            atomic_write_json(meta_path, updated_meta)
+        except OSError:
+            pass
+
+        self._mark_telemetry_cancelled(run_dir)
+        return updated_meta
+
+    @staticmethod
+    def _mark_telemetry_cancelled(run_dir: Path) -> None:
+        resp_done = int(
+            _INCREMENTAL_JSONL_CACHE.inspect(run_dir / "responses.jsonl", "responses")["count"]
+        )
+        judg_done = int(
+            _INCREMENTAL_JSONL_CACHE.inspect(run_dir / "judgments.jsonl", "judgments")["count"]
+        )
+        now_epoch = round(time.time(), 3)
+        now_iso = _utc_now_iso()
+        wrote_progress = False
+        for fname in (".concurrency_telemetry.json", "progress.json", "phase_timings.json"):
+            fpath = run_dir / fname
+            if fpath.exists() and not fpath.is_symlink():
+                try:
+                    obj = json.loads(fpath.read_text(encoding="utf-8"))
+                    if isinstance(obj, dict):
+                        obj["status"] = "cancelled"
+                        obj["phase"] = "cancelled"
+                        obj["current_stage"] = "cancelled"
+                        eff_resp = max(int(obj.get("responses_completed", 0) or 0), resp_done)
+                        eff_judg = max(int(obj.get("judgments_completed", 0) or 0), judg_done)
+                        obj["responses_completed"] = eff_resp
+                        obj["judgments_completed"] = eff_judg
+                        obj["completed"] = eff_resp + eff_judg
+                        exp_total = int(obj.get("responses_expected", 0) or 0) + int(
+                            obj.get("judgments_expected", 0) or 0
+                        )
+                        if exp_total > 0 or "total" not in obj:
+                            obj["total"] = max(int(obj.get("total", 0) or 0), exp_total)
+                        obj.setdefault("failed", 0)
+                        obj["in_flight_total"] = 0
+                        obj.setdefault(
+                            "throughput_rps",
+                            float(
+                                (obj.get("throughput") or {}).get("items_per_sec")
+                                or obj.get("responses_per_sec")
+                                or 0.0
+                            ),
+                        )
+                        obj["throttle_events_429"] = int(
+                            obj.get("throttle_events_429")
+                            or obj.get("rate_limit_events")
+                            or 0
+                        )
+                        obj["active_in_flight"] = {"subject": 0, "judge": 0, "subprocess": 0}
+                        if "in_flight" in obj:
+                            obj["in_flight"] = {"subject": 0, "judge": 0, "subprocess": 0}
+                        obj["updated_at"] = now_iso
+                        obj["updated_epoch"] = now_epoch
+                        atomic_write_json(fpath, obj)
+                        if fname == "progress.json":
+                            wrote_progress = True
+                except Exception:
+                    pass
+        if not wrote_progress:
+            try:
+                atomic_write_json(
+                    run_dir / "progress.json",
+                    {
+                        "status": "cancelled",
+                        "phase": "cancelled",
+                        "current_stage": "cancelled",
+                        "completed": resp_done + judg_done,
+                        "total": resp_done + judg_done,
+                        "failed": 0,
+                        "in_flight_total": 0,
+                        "throughput_rps": 0.0,
+                        "throttle_events_429": 0,
+                        "updated_at": now_iso,
+                        "responses_completed": resp_done,
+                        "judgments_completed": judg_done,
+                        "active_in_flight": {"subject": 0, "judge": 0, "subprocess": 0},
+                        "updated_epoch": now_epoch,
+                    },
+                )
+            except OSError:
+                pass
 
     def pause(self, run_id: str, run_dir: Path) -> dict[str, Any]:
         if not hasattr(signal, "SIGSTOP"):
@@ -2070,6 +2396,8 @@ class RunProcessManager:
                     {"run_id": run_id, "status": final_status, "paused_at": None, "finished_at": now},
                 )
                 self._append_log(run_dir, f"[{now}] Run marked {final_status} via dashboard")
+                if final_status == "cancelled":
+                    self._mark_telemetry_cancelled(run_dir)
             return {
                 "run_id": run_id,
                 "status": final_status,
@@ -2149,6 +2477,8 @@ class RunProcessManager:
                 run_dir,
                 f"[{finished_at}] Run {final_status} via dashboard (PID {pid}); checkpoints preserved.",
             )
+            if final_status == "cancelled":
+                self._mark_telemetry_cancelled(run_dir)
 
         return {
             "run_id": run_id,
@@ -2208,6 +2538,7 @@ class RunProcessManager:
         with self._lock:
             if self._procs.get(run_id) is proc:
                 self._procs.pop(run_id, None)
+            was_cancelled = run_id in self._cancelled_runs
             self._paused.discard(run_id)
             requested_status = self._stopping.pop(run_id, None)
             is_deleting = run_id in self._deleting
@@ -2215,11 +2546,24 @@ class RunProcessManager:
         if is_deleting or not run_dir.exists():
             return
 
+        prog_cancelled = False
+        prog_path = run_dir / "progress.json"
+        if prog_path.exists() and not prog_path.is_symlink():
+            try:
+                prog_obj = json.loads(prog_path.read_text(encoding="utf-8"))
+                prog_cancelled = isinstance(prog_obj, dict) and prog_obj.get("status") == "cancelled"
+            except Exception:
+                prog_cancelled = False
+        sig_exit = rc in (130, 143, -int(signal.SIGINT), -int(signal.SIGTERM))
         summary_exists = (run_dir / "summary.json").exists()
         if requested_status in ("stopped", "cancelled"):
             final_status = requested_status
+        elif (was_cancelled or prog_cancelled or sig_exit) and not summary_exists:
+            final_status = "cancelled"
+        elif rc == 0 and summary_exists:
+            final_status = "completed"
         else:
-            final_status = "completed" if (rc == 0 and summary_exists) else "failed"
+            final_status = "failed"
         updated_meta = {
             **initial_meta,
             "status": final_status,
@@ -2228,12 +2572,11 @@ class RunProcessManager:
             "exit_code": rc,
         }
         try:
-            (run_dir / ".dashboard_meta.json").write_text(
-                json.dumps(updated_meta, indent=2),
-                encoding="utf-8",
-            )
+            atomic_write_json(run_dir / ".dashboard_meta.json", updated_meta)
         except OSError:
             pass
+        if final_status == "cancelled":
+            self._mark_telemetry_cancelled(run_dir)
 
 
 def validate_run_slug(run_id: str) -> str:
@@ -2294,73 +2637,273 @@ def resolve_safe_child_file(run_dir: Path, filename: str) -> Path:
     return child_real
 
 
+_RUN_CONFIG_CACHE_LOCK = threading.Lock()
+_RUN_CONFIG_CACHE: dict[Path, tuple[int, int, int, ExperimentConfig | None]] = {}
+
+
 def _load_run_config_safe(run_dir: Path) -> ExperimentConfig | None:
     cfg_path = run_dir / "config.yaml"
     if not cfg_path.exists() or cfg_path.is_symlink():
         return None
     try:
-        return load_config(cfg_path)
-    except Exception:
+        st = cfg_path.stat()
+    except OSError:
         return None
+    resolved = cfg_path.resolve(strict=False)
+    sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+    with _RUN_CONFIG_CACHE_LOCK:
+        cached = _RUN_CONFIG_CACHE.get(resolved)
+        if cached is not None and cached[:3] == sig:
+            return cached[3]
+    try:
+        loaded: ExperimentConfig | None = load_config(cfg_path)
+    except Exception:
+        loaded = None
+    with _RUN_CONFIG_CACHE_LOCK:
+        _RUN_CONFIG_CACHE[resolved] = (*sig, loaded)
+    return loaded
+
+
+class _JsonlIncrementalState:
+    __slots__ = (
+        "ino",
+        "offset",
+        "mtime_ns",
+        "head_sig",
+        "digests",
+        "by_condition",
+        "steps_by_condition",
+        "tool_calls_by_condition",
+        "total_steps",
+        "total_tool_calls",
+        "parse_failures",
+        "error_events",
+    )
+
+    def __init__(self, ino: int) -> None:
+        self.ino = ino
+        self.offset = 0
+        self.mtime_ns = -1
+        self.head_sig = b""
+        self.digests: dict[Any, tuple[str, int, int, bool, str]] = {}
+        self.by_condition: dict[str, int] = defaultdict(int)
+        self.steps_by_condition: dict[str, int] = defaultdict(int)
+        self.tool_calls_by_condition: dict[str, int] = defaultdict(int)
+        self.total_steps = 0
+        self.total_tool_calls = 0
+        self.parse_failures = 0
+        self.error_events: list[str] = []
+
+
+class _IncrementalJsonlSummaryCache:
+    """Thread-safe byte-offset incremental JSONL summary cache avoiding full re-parses on 2s polls."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._states: dict[tuple[Path, str], _JsonlIncrementalState] = {}
+        self.cache_hits = 0
+        self.incremental_reads = 0
+        self.full_scans = 0
+
+    def _key_fn_for_kind(self, kind: str) -> Any:
+        if kind == "responses":
+            return response_key
+        if kind == "judgments":
+            return judgment_key
+        if kind == "transcripts":
+            return transcript_key
+        return trajectory_key
+
+    def _apply_record(self, state: _JsonlIncrementalState, kind: str, rec: dict[str, Any]) -> None:
+        key_fn = self._key_fn_for_kind(kind)
+        try:
+            rkey = key_fn(rec)
+        except Exception:
+            return
+
+        old = state.digests.get(rkey)
+        if old is not None:
+            old_cid, old_steps, old_tcalls, old_pf, _ = old
+            if old_cid:
+                state.by_condition[old_cid] = max(0, state.by_condition[old_cid] - 1)
+                state.steps_by_condition[old_cid] = max(
+                    0, state.steps_by_condition[old_cid] - old_steps
+                )
+                state.tool_calls_by_condition[old_cid] = max(
+                    0, state.tool_calls_by_condition[old_cid] - old_tcalls
+                )
+            state.total_steps = max(0, state.total_steps - old_steps)
+            state.total_tool_calls = max(0, state.total_tool_calls - old_tcalls)
+            if old_pf:
+                state.parse_failures = max(0, state.parse_failures - 1)
+
+        cid = str(rec.get("condition_id") or "")
+        n_steps = 0
+        n_tcalls = 0
+        parse_failed = False
+        err_msg = ""
+
+        if kind == "trajectories":
+            metrics = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
+            steps_list = rec.get("steps") if isinstance(rec.get("steps"), list) else []
+            n_steps = int(metrics.get("steps_used", len(steps_list)))
+            if "tool_calls_count" in metrics and metrics["tool_calls_count"] is not None:
+                n_tcalls = int(metrics["tool_calls_count"])
+            else:
+                n_tcalls = sum(
+                    len(s.get("tool_calls") or [])
+                    for s in steps_list
+                    if isinstance(s, dict)
+                )
+        elif kind == "judgments" and rec.get("parse_failed"):
+            parse_failed = True
+            err_msg = (
+                f"Judge JSON parse failure: judge={rec.get('judge_id')} "
+                f"kind={rec.get('kind')} condition={cid} task={rec.get('task_id')}"
+            )
+
+        state.digests[rkey] = (cid, n_steps, n_tcalls, parse_failed, err_msg)
+        state.total_steps += n_steps
+        state.total_tool_calls += n_tcalls
+        if cid:
+            state.by_condition[cid] += 1
+            if kind == "trajectories":
+                state.steps_by_condition[cid] += n_steps
+                state.tool_calls_by_condition[cid] += n_tcalls
+        if parse_failed:
+            state.parse_failures += 1
+            if len(state.error_events) < 25 and err_msg:
+                state.error_events.append(err_msg)
+
+    def _snapshot(self, state: _JsonlIncrementalState | None) -> dict[str, Any]:
+        if state is None:
+            return {
+                "count": 0,
+                "trajectory_count": 0,
+                "total_steps": 0,
+                "total_tool_calls": 0,
+                "by_condition": {},
+                "steps_by_condition": {},
+                "tool_calls_by_condition": {},
+                "parse_failures": 0,
+                "error_events": [],
+            }
+        cnt = len(state.digests)
+        return {
+            "count": cnt,
+            "trajectory_count": cnt,
+            "total_steps": state.total_steps,
+            "total_tool_calls": state.total_tool_calls,
+            "by_condition": {k: v for k, v in state.by_condition.items() if v > 0},
+            "steps_by_condition": dict(state.steps_by_condition),
+            "tool_calls_by_condition": dict(state.tool_calls_by_condition),
+            "parse_failures": state.parse_failures,
+            "error_events": list(state.error_events),
+        }
+
+    def inspect(self, path: Path, kind: str) -> dict[str, Any]:
+        if not path.exists() or path.is_symlink():
+            resolved = path.resolve(strict=False)
+            with self._lock:
+                self._states.pop((resolved, kind), None)
+            return self._snapshot(None)
+
+        try:
+            st = path.stat()
+        except OSError:
+            return self._snapshot(None)
+
+        resolved = path.resolve(strict=False)
+        cache_key = (resolved, kind)
+
+        with self._lock:
+            state = self._states.get(cache_key)
+            if (
+                state is not None
+                and state.ino == st.st_ino
+                and state.offset == st.st_size
+                and state.mtime_ns == st.st_mtime_ns
+            ):
+                self.cache_hits += 1
+                return self._snapshot(state)
+
+            need_reset = (
+                state is None
+                or state.ino != st.st_ino
+                or st.st_size < state.offset
+            )
+
+            try:
+                with path.open("rb") as fh:
+                    if not need_reset and state is not None and state.offset > 0:
+                        head_check = fh.read(min(128, state.offset))
+                        if head_check != state.head_sig:
+                            need_reset = True
+
+                    if need_reset or state is None:
+                        state = _JsonlIncrementalState(st.st_ino)
+                        self._states[cache_key] = state
+                        self.full_scans += 1
+                        fh.seek(0)
+                    else:
+                        if st.st_size == state.offset:
+                            state.mtime_ns = st.st_mtime_ns
+                            self.cache_hits += 1
+                            return self._snapshot(state)
+                        self.incremental_reads += 1
+                        fh.seek(state.offset)
+
+                    chunk = fh.read()
+                    nl_pos = chunk.rfind(b"\x0a")
+                    if nl_pos >= 0:
+                        complete_bytes = chunk[: nl_pos + 1]
+                        if state.offset == 0:
+                            state.head_sig = complete_bytes[:128]
+                        state.offset += len(complete_bytes)
+                        for raw_line in complete_bytes.splitlines():
+                            stripped = raw_line.strip()
+                            if not stripped:
+                                continue
+                            try:
+                                obj = json.loads(stripped.decode("utf-8"))
+                            except Exception:
+                                continue
+                            if isinstance(obj, dict):
+                                self._apply_record(state, kind, obj)
+                    elif state.offset == 0 and st.st_size > 0:
+                        # Single line without trailing newline yet; parse non-destructively without advancing offset
+                        stripped = chunk.strip()
+                        if stripped.startswith(b"{") and stripped.endswith(b"}"):
+                            try:
+                                obj = json.loads(stripped.decode("utf-8"))
+                                if isinstance(obj, dict):
+                                    temp_state = _JsonlIncrementalState(st.st_ino)
+                                    self._apply_record(temp_state, kind, obj)
+                                    return self._snapshot(temp_state)
+                            except Exception:
+                                pass
+
+                    if state.offset == st.st_size:
+                        state.mtime_ns = st.st_mtime_ns
+            except OSError:
+                return self._snapshot(state)
+
+            return self._snapshot(state)
+
+
+_INCREMENTAL_JSONL_CACHE = _IncrementalJsonlSummaryCache()
 
 
 def _summarize_trajectories_file(traj_path: Path) -> dict[str, Any]:
-    """Count deduplicated trajectories, total steps, and total tool calls from agent_trajectories.jsonl."""
-    if not traj_path.exists() or traj_path.is_symlink():
-        return {
-            "trajectory_count": 0,
-            "total_steps": 0,
-            "total_tool_calls": 0,
-            "by_condition": {},
-            "steps_by_condition": {},
-            "tool_calls_by_condition": {},
-        }
-
-    try:
-        records = list(load_jsonl_checkpoint(traj_path, key_fn=trajectory_key, repair_truncated=False).values())
-    except Exception:
-        return {
-            "trajectory_count": 0,
-            "total_steps": 0,
-            "total_tool_calls": 0,
-            "by_condition": {},
-            "steps_by_condition": {},
-            "tool_calls_by_condition": {},
-        }
-
-    total_steps = 0
-    total_tool_calls = 0
-    by_cond: dict[str, int] = defaultdict(int)
-    steps_by_cond: dict[str, int] = defaultdict(int)
-    tcalls_by_cond: dict[str, int] = defaultdict(int)
-
-    for rec in records:
-        cid = str(rec.get("condition_id") or "")
-        metrics = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
-        steps_list = rec.get("steps") if isinstance(rec.get("steps"), list) else []
-        n_steps = int(metrics.get("steps_used", len(steps_list)))
-        if "tool_calls_count" in metrics and metrics["tool_calls_count"] is not None:
-            n_tcalls = int(metrics["tool_calls_count"])
-        else:
-            n_tcalls = sum(
-                len(s.get("tool_calls") or [])
-                for s in steps_list
-                if isinstance(s, dict)
-            )
-        total_steps += n_steps
-        total_tool_calls += n_tcalls
-        if cid:
-            by_cond[cid] += 1
-            steps_by_cond[cid] += n_steps
-            tcalls_by_cond[cid] += n_tcalls
-
+    """Count deduplicated trajectories, total steps, and total tool calls incrementally."""
+    snap = _INCREMENTAL_JSONL_CACHE.inspect(traj_path, "trajectories")
     return {
-        "trajectory_count": len(records),
-        "total_steps": total_steps,
-        "total_tool_calls": total_tool_calls,
-        "by_condition": dict(by_cond),
-        "steps_by_condition": dict(steps_by_cond),
-        "tool_calls_by_condition": dict(tcalls_by_cond),
+        "trajectory_count": snap["trajectory_count"],
+        "total_steps": snap["total_steps"],
+        "total_tool_calls": snap["total_tool_calls"],
+        "by_condition": snap["by_condition"],
+        "steps_by_condition": snap["steps_by_condition"],
+        "tool_calls_by_condition": snap["tool_calls_by_condition"],
     }
 
 
@@ -2388,9 +2931,9 @@ def _inspect_run_overview(
 
     cfg = _load_run_config_safe(run_dir)
 
-    resp_done = _count_jsonl_lines_fast(run_dir / "responses.jsonl")
-    judg_done = _count_jsonl_lines_fast(run_dir / "judgments.jsonl")
-    tx_done = _count_jsonl_lines_fast(run_dir / "a2a_transcripts.jsonl")
+    resp_done = int(_INCREMENTAL_JSONL_CACHE.inspect(run_dir / "responses.jsonl", "responses")["count"])
+    judg_done = int(_INCREMENTAL_JSONL_CACHE.inspect(run_dir / "judgments.jsonl", "judgments")["count"])
+    tx_done = int(_INCREMENTAL_JSONL_CACHE.inspect(run_dir / "a2a_transcripts.jsonl", "transcripts")["count"])
     failed_tasks_path = run_dir / "failed_tasks.jsonl"
     failed_tasks_count = (
         len(load_jsonl_checkpoint(failed_tasks_path, key_fn=failed_task_key))
@@ -2414,6 +2957,16 @@ def _inspect_run_overview(
         )
     )
 
+    progress_path = run_dir / "progress.json"
+    progress_status: str | None = None
+    if progress_path.exists() and not progress_path.is_symlink():
+        try:
+            prog_obj = json.loads(progress_path.read_text(encoding="utf-8"))
+            if isinstance(prog_obj, dict) and isinstance(prog_obj.get("status"), str):
+                progress_status = prog_obj["status"]
+        except Exception:
+            progress_status = None
+
     proc_state, live_pid = manager.get_process_state(run_id, run_dir)
     is_running = proc_state == "running"
     is_paused = proc_state == "paused"
@@ -2423,7 +2976,7 @@ def _inspect_run_overview(
         status = "paused"
     elif is_running:
         status = "running"
-    elif meta_status == "cancelled" and summary_data is None:
+    elif (meta_status == "cancelled" or progress_status == "cancelled") and summary_data is None:
         status = "cancelled"
     elif meta_status == "stopped" and summary_data is None:
         status = "stopped"
@@ -2537,6 +3090,8 @@ def _inspect_run_overview(
     mtime = run_dir.stat().st_mtime
     for candidate_name in (
         "summary.json",
+        "phase_timings.json",
+        "progress.json",
         "agent_trajectories.jsonl",
         "judgments.jsonl",
         "responses.jsonl",
@@ -2667,41 +3222,17 @@ def _compute_detailed_progress(
         except Exception:
             meta = {}
 
-    resp_by_cond: dict[str, int] = defaultdict(int)
-    judg_by_cond: dict[str, int] = defaultdict(int)
-    tx_by_cond: dict[str, int] = defaultdict(int)
-    error_events: list[str] = []
-    parse_failures = 0
-
-    resp_path = run_dir / "responses.jsonl"
-    if resp_path.exists() and not resp_path.is_symlink():
-        for rec in load_jsonl_checkpoint(resp_path, key_fn=response_key).values():
-            cid = str(rec.get("condition_id", ""))
-            if cid:
-                resp_by_cond[cid] += 1
-
-    judg_path = run_dir / "judgments.jsonl"
-    if judg_path.exists() and not judg_path.is_symlink():
-        for jrec in load_jsonl_checkpoint(judg_path, key_fn=judgment_key).values():
-            cid = str(jrec.get("condition_id", ""))
-            if cid:
-                judg_by_cond[cid] += 1
-            if jrec.get("parse_failed"):
-                parse_failures += 1
-                if len(error_events) < 25:
-                    error_events.append(
-                        f"Judge JSON parse failure: judge={jrec.get('judge_id')} "
-                        f"kind={jrec.get('kind')} condition={cid} task={jrec.get('task_id')}"
-                    )
-
-    tx_path = run_dir / "a2a_transcripts.jsonl"
-    if tx_path.exists() and not tx_path.is_symlink():
-        for trec in load_jsonl_checkpoint(tx_path, key_fn=transcript_key).values():
-            cid = str(trec.get("condition_id", ""))
-            if cid:
-                tx_by_cond[cid] += 1
-
+    resp_snap = _INCREMENTAL_JSONL_CACHE.inspect(run_dir / "responses.jsonl", "responses")
+    judg_snap = _INCREMENTAL_JSONL_CACHE.inspect(run_dir / "judgments.jsonl", "judgments")
+    tx_snap = _INCREMENTAL_JSONL_CACHE.inspect(run_dir / "a2a_transcripts.jsonl", "transcripts")
     traj_stats = _summarize_trajectories_file(run_dir / "agent_trajectories.jsonl")
+
+    resp_by_cond = resp_snap["by_condition"]
+    judg_by_cond = judg_snap["by_condition"]
+    tx_by_cond = tx_snap["by_condition"]
+    parse_failures = int(judg_snap["parse_failures"])
+    error_events: list[str] = list(judg_snap["error_events"])
+
     traj_by_cond = traj_stats["by_condition"]
     steps_by_cond = traj_stats["steps_by_condition"]
     tcalls_by_cond = traj_stats["tool_calls_by_condition"]
@@ -2772,8 +3303,13 @@ def _compute_detailed_progress(
     log_path = run_dir / "run.log"
     if log_path.exists() and not log_path.is_symlink():
         try:
-            raw_text = log_path.read_text(encoding="utf-8", errors="replace")
-            all_lines = [_scrub_string(ln) for ln in raw_text.splitlines()]
+            log_size = log_path.stat().st_size
+            with log_path.open("rb") as lfh:
+                if log_size > 65536:
+                    lfh.seek(log_size - 65536)
+                    _ = lfh.readline()  # align to line boundary
+                tail_text = lfh.read().decode("utf-8", errors="replace")
+            all_lines = [_scrub_string(ln) for ln in tail_text.splitlines()]
             log_lines = all_lines[-120:]
             for ln in all_lines:
                 lower = ln.lower()
@@ -2781,6 +3317,66 @@ def _compute_detailed_progress(
                     error_events.append(ln)
         except OSError:
             log_lines = []
+
+    telem_data: dict[str, Any] | None = None
+    for telem_fname in (".concurrency_telemetry.json", "progress.json", "phase_timings.json"):
+        telem_path = run_dir / telem_fname
+        if telem_path.exists() and not telem_path.is_symlink():
+            try:
+                loaded_telem = json.loads(telem_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_telem, dict):
+                    if telem_data is None:
+                        telem_data = dict(loaded_telem)
+                    else:
+                        for k, v in loaded_telem.items():
+                            telem_data.setdefault(k, v)
+            except Exception:
+                pass
+    if telem_data is None:
+        summary_path = run_dir / "summary.json"
+        if summary_path.exists() and not summary_path.is_symlink():
+            try:
+                s_obj = json.loads(summary_path.read_text(encoding="utf-8"))
+                if isinstance(s_obj, dict) and isinstance(s_obj.get("execution_telemetry"), dict):
+                    telem_data = dict(s_obj["execution_telemetry"])
+            except Exception:
+                telem_data = None
+    if telem_data is None and cfg is not None:
+        telem_data = {
+            "status": overview["status"],
+            "current_stage": "completed" if overview["status"] == "completed" else "initializing",
+            "elapsed_s": 0.0,
+            "eta_s": None,
+            "responses_completed": overview["progress"]["responses_done"],
+            "responses_expected": overview["progress"]["responses_expected"],
+            "judgments_completed": overview["progress"]["judgments_done"],
+            "judgments_expected": overview["progress"]["judgments_expected"],
+            "responses_per_sec": 0.0,
+            "trials_per_sec": 0.0,
+            "judgments_per_sec": 0.0,
+            "active_in_flight": {"subject": 0, "judge": 0, "subprocess": 0},
+            "peak_in_flight": {"subject": 0, "judge": 0, "subprocess": 0},
+            "configured_limits": {
+                "concurrency": cfg.execution.concurrency,
+                "subject_concurrency": cfg.execution.effective_subject_concurrency,
+                "judge_concurrency": cfg.execution.effective_judge_concurrency,
+                "subprocess_concurrency": cfg.execution.effective_subprocess_concurrency,
+                "requests_per_minute": cfg.execution.requests_per_minute,
+                "effective_requests_per_minute": cfg.execution.effective_requests_per_minute,
+                "max_rps": cfg.execution.effective_max_rps,
+            },
+            "effective_limits": {
+                "subject_concurrency": cfg.execution.effective_subject_concurrency,
+                "judge_concurrency": cfg.execution.effective_judge_concurrency,
+                "subprocess_concurrency": cfg.execution.effective_subprocess_concurrency,
+            },
+            "rate_limit_events": 0,
+            "throttle_events_429": 0,
+            "provider_stats": {},
+        }
+    elif isinstance(telem_data, dict):
+        telem_data.setdefault("trials_per_sec", telem_data.get("responses_per_sec", 0.0))
+        telem_data.setdefault("throttle_events_429", telem_data.get("rate_limit_events", 0))
 
     failed_tasks_list: list[dict[str, Any]] = []
     failed_tasks_path = run_dir / "failed_tasks.jsonl"
@@ -2799,6 +3395,7 @@ def _compute_detailed_progress(
         "cells": cells,
         "log_lines": log_lines,
         "error_events": error_events,
+        "telemetry": telem_data,
     }
 
 
@@ -3050,6 +3647,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 mock=payload.mock,
                 out_dir_override=str(Path("runs") / clean_id),
             )
+            cfg = _apply_request_execution_overrides(cfg, payload)
         except (ConfigError, ValueError) as exc:
             raise HTTPException(
                 status_code=422,
@@ -3201,6 +3799,11 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
     async def launch_run_alias(payload: LaunchRunRequest) -> JSONResponse:
         return await _execute_launch_run(payload)
 
+    @app.post("/api/runs/dry-run")
+    async def dry_run_endpoint(payload: LaunchRunRequest) -> JSONResponse:
+        dry_payload = payload.model_copy(update={"dry_run": True})
+        return await _execute_launch_run(dry_payload)
+
     @app.post("/api/runs/{run_id}/pause")
     async def pause_running_job(run_id: str) -> JSONResponse:
         run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
@@ -3223,10 +3826,10 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
     async def cancel_run_job(run_id: str) -> JSONResponse:
         run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
         overview = _inspect_run_overview(run_dir, run_id, manager)
-        if overview["status"] == "completed":
+        if overview["status"] in ("completed", "cancelled"):
             raise HTTPException(
                 status_code=409,
-                detail=f"Run '{run_id}' is already completed and cannot be cancelled.",
+                detail=f"Run '{run_id}' is already {overview['status']} and cannot be cancelled.",
             )
         res = await asyncio.to_thread(
             manager.stop,
@@ -3235,6 +3838,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             final_status="cancelled",
             allow_inactive=True,
         )
+        res.setdefault("resumable", True)
         return JSONResponse(status_code=200, content=scrub_secrets(res))
 
     @app.delete("/api/runs/{run_id}")
@@ -3302,15 +3906,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 mock=use_mock,
                 out_dir_override=str(Path("runs") / run_id),
             )
-            exec_updates: dict[str, Any] = {}
-            if payload is not None and payload.insecure_skip_verify is not None:
-                exec_updates["insecure_skip_verify"] = bool(payload.insecure_skip_verify)
-            if payload is not None and payload.concurrency is not None:
-                exec_updates["concurrency"] = int(payload.concurrency)
-            if payload is not None and payload.request_timeout_s is not None:
-                exec_updates["request_timeout_s"] = float(payload.request_timeout_s)
-            if exec_updates:
-                cfg = replace(cfg, execution=replace(cfg.execution, **exec_updates))
+            cfg = _apply_request_execution_overrides(cfg, payload)
         except (ConfigError, ValueError) as exc:
             raise HTTPException(
                 status_code=422,
@@ -3913,7 +4509,18 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 status_code=404,
                 detail=f"Artifact '{artifact_name}' not found for run '{run_id}'.",
             )
-        content_bytes = file_path.read_bytes()
+        raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+        if artifact_name.endswith(".json"):
+            try:
+                parsed_json = json.loads(raw_text)
+                scrubbed_json = scrub_secrets(parsed_json)
+                content_bytes = json.dumps(
+                    scrubbed_json, ensure_ascii=False, indent=2
+                ).encode("utf-8")
+            except Exception:
+                content_bytes = _scrub_string(raw_text).encode("utf-8")
+        else:
+            content_bytes = _scrub_string(raw_text).encode("utf-8")
         return Response(
             content=content_bytes,
             media_type=ALLOWED_ARTIFACTS[artifact_name],

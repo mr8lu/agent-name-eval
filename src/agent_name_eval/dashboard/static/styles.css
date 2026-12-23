@@ -707,7 +707,24 @@ body {
   font-weight: 600;
 }
 
-.btn-danger-xs:focus-visible {
+.btn-danger-xs:hover:not(:disabled),
+.btn-danger-sm:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.btn-danger-sm {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border: 1px solid var(--danger-border);
+  padding: 5px 11px;
+  font-size: 12.5px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.btn-danger-xs:focus-visible,
+.btn-danger-sm:focus-visible {
   outline: 2px solid #991b1b;
   outline-offset: 2px;
 }

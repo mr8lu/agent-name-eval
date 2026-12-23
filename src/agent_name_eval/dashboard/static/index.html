@@ -385,10 +385,69 @@
                 <input id="cfg-repeats" class="text-input" type="number" min="1" max="20" value="2">
               </div>
               <div class="field-group">
-                <label class="field-label" for="cfg-concurrency">Concurrency</label>
-                <input id="cfg-concurrency" class="text-input" type="number" min="1" max="64" value="16">
+                <label class="field-label" for="cfg-concurrency">Base Concurrency</label>
+                <input id="cfg-concurrency" class="text-input" type="number" min="1" max="256" value="16">
               </div>
             </div>
+
+            <details class="advanced-disclosure mt-12">
+              <summary class="advanced-summary">Parallel Pool &amp; Rate-Limit Controls (Subject/Judge Pools, AIMD Backoff, Per-Provider Limits)</summary>
+              <div class="advanced-body">
+                <div class="form-row four-col">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-subject-concurrency">Subject Pool Concurrency</label>
+                    <input id="cfg-subject-concurrency" class="text-input" type="number" min="1" max="256" placeholder="Auto (= Base)">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-judge-concurrency">Judge Pool Concurrency</label>
+                    <input id="cfg-judge-concurrency" class="text-input" type="number" min="1" max="256" placeholder="Auto (= Base)">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-subprocess-concurrency">Subprocess Pool Limit</label>
+                    <input id="cfg-subprocess-concurrency" class="text-input" type="number" min="1" max="128" placeholder="Auto (CPU)">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-min-concurrency">Min Concurrency Floor</label>
+                    <input id="cfg-min-concurrency" class="text-input" type="number" min="1" max="256" value="1" placeholder="1">
+                  </div>
+                </div>
+
+                <div class="form-row three-col mt-12">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-requests-per-minute">Requests / Min (RPM)</label>
+                    <input id="cfg-requests-per-minute" class="text-input" type="number" min="1" step="1" placeholder="Unbounded">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-max-rps">Optional Global Max RPS Override</label>
+                    <input id="cfg-max-rps" class="text-input" type="number" min="0.1" step="0.5" placeholder="Unbounded">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">Adaptive 429 Concurrency Backoff</label>
+                    <div class="toggle-box">
+                      <label class="checkbox-label">
+                        <input type="checkbox" id="cfg-adaptive-concurrency" checked>
+                        <span>Auto AIMD backoff on HTTP 429 &amp; recovery on 200 OK</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="form-row three-col mt-12">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-per-provider-concurrency">Per-Provider Concurrency (KEY=INT)</label>
+                    <input id="cfg-per-provider-concurrency" class="text-input mono" type="text" placeholder="e.g. vertex_gemini=8, openai=4">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-per-model-concurrency">Per-Model Concurrency (MODEL=INT)</label>
+                    <input id="cfg-per-model-concurrency" class="text-input mono" type="text" placeholder="e.g. gpt-4o=4, gemini-2.5-pro=6">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-per-provider-rps">Per-Provider Max RPS (KEY=FLOAT)</label>
+                    <input id="cfg-per-provider-rps" class="text-input mono" type="text" placeholder="e.g. vertex_anthropic=5.0, openai=2.5">
+                  </div>
+                </div>
+              </div>
+            </details>
 
             <div class="field-group mt-16">
               <div class="subsection-header">
@@ -579,6 +638,7 @@
               <button type="button" id="monitor-stop-run-btn" class="seg-btn seg-btn-warn hidden" title="Stop running process (SIGTERM) and keep completed checkpoints so you can resume later">Stop</button>
               <button type="button" id="monitor-cancel-run-btn" class="seg-btn seg-btn-danger hidden" title="Stop and mark this run as cancelled">Cancel</button>
             </div>
+            <button type="button" id="monitor-resume-run-btn" class="btn btn-secondary btn-sm hidden">Resume Run</button>
             <div id="monitor-resume-controls" class="resume-inline-controls hidden">
               <label class="resume-conc-label" for="monitor-resume-concurrency" title="Override concurrency when resuming (lower helps avoid HTTP 429 rate limits)">
                 <span>Concurrency</span>
@@ -672,6 +732,8 @@
               <a id="dl-report-md" class="btn btn-secondary btn-sm" href="#" download>Report (Markdown)</a>
               <a id="dl-summary-json" class="btn btn-secondary btn-sm" href="#" download>Summary (JSON)</a>
               <a id="dl-results-csv" class="btn btn-secondary btn-sm" href="#" download>Dataset (CSV)</a>
+              <a id="dl-phase-timings-json" class="btn btn-secondary btn-sm" href="#" download>Timings (JSON)</a>
+              <a id="dl-progress-json" class="btn btn-secondary btn-sm" href="#" download>Progress (JSON)</a>
             </div>
           </div>
         </div>

@@ -150,6 +150,40 @@ function highlightBlindingTokens(rawText) {
     .replaceAll("[WORKER]", '<span class="redaction-mark">[WORKER]</span>');
 }
 
+function formatKeyValMap(mapObj) {
+  if (!mapObj || typeof mapObj !== "object") return "";
+  return Object.entries(mapObj)
+    .filter(([k, v]) => k && v !== null && v !== undefined && v !== "")
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+}
+
+function parseKeyValInput(rawStr, asFloat = false) {
+  const out = {};
+  const tokens = String(rawStr || "")
+    .split(/[,\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const tok of tokens) {
+    const eqIdx = tok.indexOf("=");
+    if (eqIdx <= 0) {
+      out[tok] = "";
+      continue;
+    }
+    const key = tok.slice(0, eqIdx).trim();
+    const rawVal = tok.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    if (asFloat) {
+      const fVal = Number(rawVal);
+      out[key] = rawVal !== "" && Number.isFinite(fVal) ? fVal : rawVal;
+    } else {
+      const iVal = Number(rawVal);
+      out[key] = rawVal !== "" && Number.isInteger(iVal) ? iVal : rawVal;
+    }
+  }
+  return out;
+}
+
 function showBanner(msg, kind = "info") {
   const el = document.getElementById("global-banner");
   if (!msg) {
@@ -376,6 +410,26 @@ function syncFormFromWorkingConfig() {
   if (reqTimeoutEl) {
     reqTimeoutEl.value = exec.request_timeout_s ?? 240;
   }
+  const subjConcEl = document.getElementById("cfg-subject-concurrency");
+  if (subjConcEl) subjConcEl.value = exec.subject_concurrency ?? "";
+  const judgeConcEl = document.getElementById("cfg-judge-concurrency");
+  if (judgeConcEl) judgeConcEl.value = exec.judge_concurrency ?? "";
+  const subprocConcEl = document.getElementById("cfg-subprocess-concurrency");
+  if (subprocConcEl) subprocConcEl.value = exec.subprocess_concurrency ?? "";
+  const minConcEl = document.getElementById("cfg-min-concurrency");
+  if (minConcEl) minConcEl.value = exec.min_concurrency ?? exec.adaptive_min_concurrency ?? 1;
+  const rpmEl = document.getElementById("cfg-requests-per-minute");
+  if (rpmEl) rpmEl.value = exec.requests_per_minute ?? "";
+  const maxRpsEl = document.getElementById("cfg-max-rps");
+  if (maxRpsEl) maxRpsEl.value = exec.max_rps ?? "";
+  const adaptiveConcEl = document.getElementById("cfg-adaptive-concurrency");
+  if (adaptiveConcEl) adaptiveConcEl.checked = exec.adaptive_concurrency !== false;
+  const ppcEl = document.getElementById("cfg-per-provider-concurrency");
+  if (ppcEl) ppcEl.value = formatKeyValMap(exec.per_provider_concurrency);
+  const pmcEl = document.getElementById("cfg-per-model-concurrency");
+  if (pmcEl) pmcEl.value = formatKeyValMap(exec.per_model_concurrency);
+  const pprEl = document.getElementById("cfg-per-provider-rps");
+  if (pprEl) pprEl.value = formatKeyValMap(exec.per_provider_rps);
   document.getElementById("cfg-seed").value = exec.seed ?? 42;
   const insecureSsl = Boolean(exec.insecure_skip_verify);
   const insecureSslEl = document.getElementById("cfg-insecure-skip-verify");
@@ -1721,7 +1775,7 @@ function collectConfigPayloadFromUI() {
     launchSslEl.checked = cfgSslEl.checked;
   }
   const reqTimeoutVal = parseFloat(document.getElementById("cfg-request-timeout")?.value);
-  cfg.execution = {
+  const nextExec = {
     ...(cfg.execution || {}),
     repeats: parseInt(document.getElementById("cfg-repeats").value, 10) || 1,
     concurrency: parseInt(document.getElementById("cfg-concurrency").value, 10) || 8,
@@ -1729,6 +1783,69 @@ function collectConfigPayloadFromUI() {
     seed: parseInt(document.getElementById("cfg-seed").value, 10) || 42,
     insecure_skip_verify: insecureSkipVerify,
   };
+  const rawSubjConc = (document.getElementById("cfg-subject-concurrency")?.value || "").trim();
+  if (rawSubjConc !== "") {
+    nextExec.subject_concurrency = parseInt(rawSubjConc, 10);
+  } else {
+    delete nextExec.subject_concurrency;
+  }
+  const rawJudgeConc = (document.getElementById("cfg-judge-concurrency")?.value || "").trim();
+  if (rawJudgeConc !== "") {
+    nextExec.judge_concurrency = parseInt(rawJudgeConc, 10);
+  } else {
+    delete nextExec.judge_concurrency;
+  }
+  const rawSubprocConc = (document.getElementById("cfg-subprocess-concurrency")?.value || "").trim();
+  if (rawSubprocConc !== "") {
+    nextExec.subprocess_concurrency = parseInt(rawSubprocConc, 10);
+  } else {
+    delete nextExec.subprocess_concurrency;
+  }
+  const rawMinConc = (document.getElementById("cfg-min-concurrency")?.value || "").trim();
+  if (rawMinConc !== "") {
+    const parsedMin = Number(rawMinConc);
+    nextExec.min_concurrency = Number.isInteger(parsedMin) ? parsedMin : rawMinConc;
+    nextExec.adaptive_min_concurrency = nextExec.min_concurrency;
+  } else {
+    nextExec.min_concurrency = 1;
+    nextExec.adaptive_min_concurrency = 1;
+  }
+  const rawRpm = (document.getElementById("cfg-requests-per-minute")?.value || "").trim();
+  if (rawRpm !== "") {
+    const parsedRpm = parseFloat(rawRpm);
+    nextExec.requests_per_minute = Number.isInteger(parsedRpm) ? parseInt(rawRpm, 10) : parsedRpm;
+  } else {
+    delete nextExec.requests_per_minute;
+  }
+  const rawMaxRps = (document.getElementById("cfg-max-rps")?.value || "").trim();
+  if (rawMaxRps !== "") {
+    nextExec.max_rps = parseFloat(rawMaxRps);
+  } else {
+    delete nextExec.max_rps;
+  }
+  const rawPpc = (document.getElementById("cfg-per-provider-concurrency")?.value || "").trim();
+  if (rawPpc !== "") {
+    nextExec.per_provider_concurrency = parseKeyValInput(rawPpc, false);
+  } else {
+    delete nextExec.per_provider_concurrency;
+  }
+  const rawPmc = (document.getElementById("cfg-per-model-concurrency")?.value || "").trim();
+  if (rawPmc !== "") {
+    nextExec.per_model_concurrency = parseKeyValInput(rawPmc, false);
+  } else {
+    delete nextExec.per_model_concurrency;
+  }
+  const rawPpr = (document.getElementById("cfg-per-provider-rps")?.value || "").trim();
+  if (rawPpr !== "") {
+    nextExec.per_provider_rps = parseKeyValInput(rawPpr, true);
+  } else {
+    delete nextExec.per_provider_rps;
+  }
+  const adaptiveEl = document.getElementById("cfg-adaptive-concurrency");
+  if (adaptiveEl) {
+    nextExec.adaptive_concurrency = Boolean(adaptiveEl.checked);
+  }
+  cfg.execution = nextExec;
 
   const proj = document.getElementById("cfg-vertex-project").value.trim() || state.defaultGcpProject;
   const loc = document.getElementById("cfg-vertex-location").value.trim() || "global";
@@ -2218,6 +2335,16 @@ async function resumeRunById(runId, opts = {}) {
   }
 }
 
+async function handleResumeRunById(runId) {
+  if (!runId) {
+    showBanner("Select an existing run to resume first.", "error");
+    return;
+  }
+  await resumeRunById(runId, {
+    buttonEl: document.getElementById("btn-resume-selected"),
+  });
+}
+
 async function handleResumeSelectedRun() {
   const sel = document.getElementById("resume-run-select");
   const runId = sel.value;
@@ -2243,6 +2370,23 @@ function statusBadgeHtml(status) {
     status === "cancelled" ? "badge-cancelled" :
     status === "failed" ? "badge-failed" : "badge-partial";
   return `<span class="badge ${cls}">${esc(status)}</span>`;
+}
+
+async function handleCancelRun(runId) {
+  if (!runId) return;
+  try {
+    const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: "POST",
+    });
+    showBanner(
+      `Cancelled run '${res.run_id}'. Partial JSONL checkpoints remain intact and resumable.`,
+      "info",
+    );
+    await refreshRunsList(true);
+  } catch (err) {
+    showBanner(`Cancel failed for '${runId}': ${err.message}`, "error");
+    await refreshRunsList(true);
+  }
 }
 
 async function refreshRunsList(alsoRefreshDetail = false) {
@@ -2414,6 +2558,18 @@ function renderMonitorRunsTable() {
     });
   });
 
+  tbody.querySelectorAll("[data-cancel-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      handleCancelRun(btn.dataset.cancelRun);
+    });
+  });
+
+  tbody.querySelectorAll("[data-resume-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      handleResumeRunById(btn.dataset.resumeRun);
+    });
+  });
+
   tbody.querySelectorAll("[data-view-results]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.resultsRunId = btn.dataset.viewResults;
@@ -2532,6 +2688,18 @@ async function loadMonitorDetail(runId) {
       dupBtn.onclick = () => duplicateRunToConfigure(d.run_id);
     }
 
+    const quickResumeBtn = document.getElementById("monitor-resume-run-btn");
+    if (quickResumeBtn) {
+      const showQuickResume = !d.can_resume && (d.status === "cancelled" || d.status === "partial" || d.status === "failed");
+      if (showQuickResume) {
+        quickResumeBtn.classList.remove("hidden");
+        quickResumeBtn.onclick = () => handleResumeRunById(d.run_id);
+      } else {
+        quickResumeBtn.classList.add("hidden");
+        quickResumeBtn.onclick = null;
+      }
+    }
+
     const openBtn = document.getElementById("monitor-open-results-btn");
     openBtn.classList.remove("hidden");
     openBtn.onclick = () => {
@@ -2604,6 +2772,32 @@ async function loadMonitorDetail(runId) {
             <span class="mono">${totSteps} steps | ${totTools} tool calls</span>
           </div>
           <div class="helper-text mono">Completed trials: ${p.completed_trials ?? trajDone} / ${p.total_expected_trials ?? trajExp}</div>
+        </div>
+      `;
+    }
+    if (d.telemetry && typeof d.telemetry === "object") {
+      const tm = d.telemetry;
+      const act = tm.active_in_flight || {};
+      const peak = tm.peak_in_flight || {};
+      const eff = tm.effective_limits || {};
+      const inFlightTotal = tm.in_flight_total ?? ((act.subject || 0) + (act.judge || 0) + (act.subprocess || 0));
+      const rpsStr = `${Number(tm.responses_per_sec || 0).toFixed(2)} trials/s | ${Number(tm.judgments_per_sec || 0).toFixed(2)} judg/s`;
+      const timingStr = d.status === "running" && tm.eta_s != null
+        ? `ETA ${Number(tm.eta_s).toFixed(1)}s`
+        : `Elapsed ${Number(tm.elapsed_s || 0).toFixed(1)}s`;
+      const rlCount = Number(tm.throttle_events_429 ?? tm.rate_limit_events ?? 0);
+      phasesHtml += `
+        <div class="phase-card">
+          <div class="phase-card-top">
+            <span>Parallel Concurrency &amp; Throughput (${inFlightTotal} in-flight)</span>
+            <span class="mono">${esc(rpsStr)} (${esc(timingStr)})</span>
+          </div>
+          <div class="helper-text mono">
+            Subj ${act.subject ?? 0}/${eff.subject_concurrency ?? "?"} (peak ${peak.subject ?? 0}) |
+            Judge ${act.judge ?? 0}/${eff.judge_concurrency ?? "?"} (peak ${peak.judge ?? 0}) |
+            Subproc ${act.subprocess ?? 0}/${eff.subprocess_concurrency ?? "?"} (peak ${peak.subprocess ?? 0}) |
+            429 throttles: ${rlCount}
+          </div>
         </div>
       `;
     }
@@ -2709,6 +2903,10 @@ async function loadRunResults(runId) {
   document.getElementById("dl-report-md").href = `${dlBase}/report.md`;
   document.getElementById("dl-summary-json").href = `${dlBase}/summary.json`;
   document.getElementById("dl-results-csv").href = `${dlBase}/results.csv`;
+  const dlTimings = document.getElementById("dl-phase-timings-json");
+  if (dlTimings) dlTimings.href = `${dlBase}/phase_timings.json`;
+  const dlProg = document.getElementById("dl-progress-json");
+  if (dlProg) dlProg.href = `${dlBase}/progress.json`;
 
   const emptyEl = document.getElementById("results-empty-state");
   const contentEl = document.getElementById("results-content-wrapper");
@@ -4398,6 +4596,16 @@ function bindEvents() {
     "cfg-repeats",
     "cfg-concurrency",
     "cfg-request-timeout",
+    "cfg-subject-concurrency",
+    "cfg-judge-concurrency",
+    "cfg-subprocess-concurrency",
+    "cfg-min-concurrency",
+    "cfg-requests-per-minute",
+    "cfg-max-rps",
+    "cfg-per-provider-concurrency",
+    "cfg-per-model-concurrency",
+    "cfg-per-provider-rps",
+    "cfg-adaptive-concurrency",
     "cfg-seed",
     "cfg-vertex-project",
     "cfg-vertex-location",
