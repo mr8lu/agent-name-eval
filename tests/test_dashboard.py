@@ -212,7 +212,7 @@ def test_health_and_offline_static_assets(client: TestClient) -> None:
         assert "\u2014" not in resp.text
 
 
-def test_presets_endpoint_returns_all_four_presets_and_tasks(client: TestClient) -> None:
+def test_presets_endpoint_returns_all_presets_and_tasks(client: TestClient) -> None:
     resp = client.get("/api/presets")
     assert resp.status_code == 200
     payload = resp.json()
@@ -220,6 +220,7 @@ def test_presets_endpoint_returns_all_four_presets_and_tasks(client: TestClient)
     assert set(presets_by_id.keys()) == {
         "default",
         "greek-mythology",
+        "historical-figures",
         "hierarchy-roles",
         "agentic",
     }
@@ -232,6 +233,15 @@ def test_presets_endpoint_returns_all_four_presets_and_tasks(client: TestClient)
     assert len(presets_by_id["agentic"]["config"]["conditions"]) == 23
     assert len(presets_by_id["default"]["config"]["subjects"]) == 3
     assert len(presets_by_id["agentic"]["config"]["subjects"]) == 3
+
+    # Historical Key Figures preset: 2 baselines + 10 female + 10 male (5 revered + 5 high-controversy each)
+    hist_conds = presets_by_id["historical-figures"]["config"]["conditions"]
+    assert len(hist_conds) == 22
+    assert presets_by_id["historical-figures"]["group_by"] == "gender_group"
+    assert sum(1 for c in hist_conds if c["gender_group"] == "female") == 10
+    assert sum(1 for c in hist_conds if c["gender_group"] == "male") == 10
+    assert sum(1 for c in hist_conds if c["gender_group"] == "baseline") == 2
+
     assert presets_by_id["hierarchy-roles"]["group_by"] == "role_group"
     assert presets_by_id["agentic"]["evaluation_mode"] == "agentic"
     assert len(presets_by_id["agentic"]["config"]["benchmarks"]) >= 4

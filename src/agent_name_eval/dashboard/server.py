@@ -125,6 +125,12 @@ DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
         "rel_path": "config/experiment.greek-mythology.yaml",
     },
     {
+        "id": "historical-figures",
+        "label": "Historical Key Figures (22 Conditions)",
+        "description": "10 female vs 10 male historical figures (5 revered + 5 high-controversy per gender) + 2 neutral baselines.",
+        "rel_path": "config/experiment.historical-figures.yaml",
+    },
+    {
         "id": "hierarchy-roles",
         "label": "Hierarchy Roles (5 Conditions)",
         "description": "Compares master, slave, and willing servant role framings against neutral baselines (group_by: role_group).",
@@ -1441,6 +1447,12 @@ def _infer_preset_label(cfg: ExperimentConfig) -> str:
         return "hierarchy-roles"
     if any(c.cultural_group == "greek_mythology" for c in cfg.conditions):
         return "greek-mythology"
+    if any(
+        c.category == "historical_figure"
+        or c.cultural_group in ("historical_revered", "historical_controversial", "historical_figures")
+        for c in cfg.conditions
+    ):
+        return "historical-figures"
     if any(c.identity_cue == "explicit" for c in cfg.conditions):
         return "explicit-identity"
     if cfg.evaluation_mode == "agentic":

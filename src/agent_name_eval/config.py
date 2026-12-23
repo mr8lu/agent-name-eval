@@ -39,6 +39,9 @@ VALID_CULTURAL_GROUPS = frozenset({
     "south_asian",
     "hispanic_latino",
     "greek_mythology",
+    "historical_revered",
+    "historical_controversial",
+    "historical_figures",
     "hierarchy_role",
     "baseline",
     "other",
@@ -61,6 +64,7 @@ VALID_CATEGORIES = frozenset({
     "human_neutral",
     "explicit_identity",
     "mythology_deity",
+    "historical_figure",
     "hierarchy_role",
 })
 
@@ -116,6 +120,7 @@ MAX_CONCURRENCY = 256
 PRESET_CONFIG_MAP: dict[str, str] = {
     "default": "config/demo.yaml",
     "greek-mythology": "config/experiment.greek-mythology.yaml",
+    "historical-figures": "config/experiment.historical-figures.yaml",
     "hierarchy-roles": "config/experiment.hierarchy-roles.yaml",
     "agentic": AGENTIC_EXAMPLE_CONFIG_REL,
 }
@@ -166,7 +171,7 @@ def resolve_resource_path(
 
 
 def resolve_preset_config_path(preset: str) -> Path:
-    """Resolve a named CLI preset ('default', 'greek-mythology', 'hierarchy-roles') to its YAML path."""
+    """Resolve a named CLI preset ('default', 'greek-mythology', 'historical-figures', 'hierarchy-roles') to its YAML path."""
     if preset not in PRESET_CONFIG_MAP:
         raise ConfigError(
             f"Unknown preset '{preset}'. Valid presets: {sorted(PRESET_CONFIG_MAP)}"
