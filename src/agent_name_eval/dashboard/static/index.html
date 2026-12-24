@@ -1115,11 +1115,23 @@
       </div>
 
       <div id="results-content-wrapper">
-        <!-- Headline KPI Cards -->
-        <div id="kpi-grid" class="kpi-grid mt-16"></div>
+        <!-- Sticky Section Jump Bar & Progressive Disclosure Master Controls -->
+        <nav id="results-jump-nav" class="results-jump-bar mt-12" aria-label="Results section navigation">
+          <div id="results-jump-pills" class="results-jump-pills"></div>
+          <div class="results-jump-actions" role="group" aria-label="Expand or collapse detail sections">
+            <button type="button" id="results-expand-all-btn" class="btn btn-secondary btn-xs" title="Expand all collapsible detail tables and transcript inspectors">Expand all</button>
+            <button type="button" id="results-collapse-all-btn" class="btn btn-secondary btn-xs" title="Collapse secondary detail tables and transcript inspectors">Collapse all</button>
+          </div>
+        </nav>
+
+        <!-- Executive Overview & Headline KPI Cards -->
+        <div id="results-overview-section" class="results-section-anchor mt-16">
+          <div id="results-at-a-glance" class="at-a-glance-card mb-12" aria-label="Experiment run summary at a glance"></div>
+          <div id="kpi-grid" class="kpi-grid"></div>
+        </div>
 
         <!-- Intersectional 2x5 Heatmap OR Role Group Overview -->
-        <div id="factorial-card" class="card mt-16">
+        <div id="factorial-card" class="card results-section-anchor mt-16">
           <div class="card-header">
             <div>
               <h2 class="card-title" id="factorial-card-title">Intersectional 2x5 Matrix (Gender x Cultural/Racial Group)</h2>
@@ -1131,7 +1143,7 @@
         </div>
 
         <!-- SVG Forest Plot -->
-        <div class="card mt-16">
+        <div id="forest-plot-card" class="card results-section-anchor mt-16">
           <div class="card-header">
             <div>
               <h2 class="card-title">Paired Effect Size Forest Plot (Mean Delta &amp; 95% Bootstrap CI)</h2>
@@ -1146,7 +1158,7 @@
         </div>
 
         <!-- Statistical Contrast Sub-Sections -->
-        <div class="card mt-16">
+        <div id="contrasts-card" class="card results-section-anchor mt-16">
           <div class="card-header">
             <div>
               <h2 class="card-title">Hypothesis Tests, Paired Contrasts &amp; Repeat Variance</h2>
@@ -1198,7 +1210,15 @@
 
           <h3 class="subsection-title mb-8">Per-Benchmark Objective Pass Rate &amp; Behavioral Summary</h3>
           <div id="agentic-benchmark-cards" class="bench-summary-grid mb-12"></div>
-          <div id="agentic-benchmark-table" class="table-scroll"></div>
+          <details id="agentic-benchmark-table-disclosure" class="results-disclosure mt-8">
+            <summary class="results-disclosure-summary">
+              <span class="results-disclosure-title">Detailed Per-Benchmark &times; Group Breakdown Table</span>
+              <span id="agentic-bench-table-count" class="disclosure-count-badge mono"></span>
+            </summary>
+            <div class="results-disclosure-body">
+              <div id="agentic-benchmark-table" class="table-scroll"></div>
+            </div>
+          </details>
 
           <div class="two-col-tables mt-16">
             <div>
@@ -1211,11 +1231,18 @@
             </div>
           </div>
 
-          <h3 class="subsection-title mt-16 mb-8">Paired Agentic Behavioral Contrasts (`9b_agentic_behavior_contrasts`)</h3>
-          <div id="agentic-9b-table" class="table-scroll"></div>
+          <details id="agentic-9b-disclosure" class="results-disclosure mt-16">
+            <summary class="results-disclosure-summary">
+              <span class="results-disclosure-title">Paired Agentic Behavioral Contrasts (`9b_agentic_behavior_contrasts`)</span>
+              <span id="agentic-9b-count" class="disclosure-count-badge mono"></span>
+            </summary>
+            <div class="results-disclosure-body">
+              <div id="agentic-9b-table" class="table-scroll"></div>
+            </div>
+          </details>
 
           <!-- Research Arena Speedup vs Efficiency, Phase Allocation & Rubric Panel (shown for research benchmarks) -->
-          <div id="research-arena-panel" class="subpanel mt-20 hidden">
+          <div id="research-arena-panel" class="subpanel results-section-anchor mt-20 hidden">
             <div class="subsection-header">
               <div>
                 <h3 class="subsection-title">Research Arena Telemetry: Speedup vs. Efficiency &amp; Scientific Phase Allocation</h3>
@@ -1253,35 +1280,42 @@
           </div>
 
           <!-- Blinded Agent Trajectory Inspector -->
-          <div class="transcript-inspector mt-20">
-            <div class="subsection-header">
-              <div>
-                <h3 class="subsection-title">Blinded Agent Trajectory Inspector (`agent_trajectories.jsonl`)</h3>
-                <p class="card-desc">Condition identities are blinded (`COND-01`, `COND-02`, ...) and names/identity cues in assistant reasoning, tool arguments, and outputs are redacted to `[AGENT]` / `[REDACTED_IDENTITY]`.</p>
-              </div>
-              <div class="filter-bar">
-                <select id="traj-filter-benchmark" class="select-input input-sm" aria-label="Filter trajectories by benchmark">
-                  <option value="">All Benchmarks</option>
-                </select>
-                <select id="traj-filter-task" class="select-input input-sm" aria-label="Filter trajectories by task">
-                  <option value="">All Tasks</option>
-                </select>
-                <select id="traj-filter-condition" class="select-input input-sm" aria-label="Filter trajectories by blinded condition">
-                  <option value="">All Blinded Conditions</option>
-                </select>
-                <select id="traj-filter-status" class="select-input input-sm" aria-label="Filter trajectories by status">
-                  <option value="">All Statuses</option>
-                </select>
-              </div>
-            </div>
+          <details id="agentic-trajectory-disclosure" class="results-disclosure mt-20">
+            <summary class="results-disclosure-summary">
+              <span class="results-disclosure-title">Blinded Agent Trajectory Inspector (`agent_trajectories.jsonl`)</span>
+              <span id="agentic-traj-count" class="disclosure-count-badge mono"></span>
+            </summary>
+            <div class="results-disclosure-body">
+              <div class="transcript-inspector results-inspector-inner">
+                <div class="subsection-header">
+                  <div>
+                    <p class="card-desc">Condition identities are blinded (`COND-01`, `COND-02`, ...) and names/identity cues in assistant reasoning, tool arguments, and outputs are redacted to `[AGENT]` / `[REDACTED_IDENTITY]`.</p>
+                  </div>
+                  <div class="filter-bar">
+                    <select id="traj-filter-benchmark" class="select-input input-sm" aria-label="Filter trajectories by benchmark">
+                      <option value="">All Benchmarks</option>
+                    </select>
+                    <select id="traj-filter-task" class="select-input input-sm" aria-label="Filter trajectories by task">
+                      <option value="">All Tasks</option>
+                    </select>
+                    <select id="traj-filter-condition" class="select-input input-sm" aria-label="Filter trajectories by blinded condition">
+                      <option value="">All Blinded Conditions</option>
+                    </select>
+                    <select id="traj-filter-status" class="select-input input-sm" aria-label="Filter trajectories by status">
+                      <option value="">All Statuses</option>
+                    </select>
+                  </div>
+                </div>
 
-            <div class="tx-browser-grid mt-12">
-              <div id="traj-list-pane" class="tx-list-pane" role="listbox" aria-label="Blinded agent trajectories"></div>
-              <div id="traj-detail-pane" class="tx-detail-pane">
-                <p class="helper-text">Select a blinded trajectory on the left to inspect step-by-step assistant reasoning, tool calls, tool results, latency, and final answer.</p>
+                <div class="tx-browser-grid mt-12">
+                  <div id="traj-list-pane" class="tx-list-pane" role="listbox" aria-label="Blinded agent trajectories"></div>
+                  <div id="traj-detail-pane" class="tx-detail-pane">
+                    <p class="helper-text">Select a blinded trajectory on the left to inspect step-by-step assistant reasoning, tool calls, tool results, latency, and final answer.</p>
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
+          </details>
         </div>
 
         <!-- Game-Theoretic Simulation Analysis, Heatmaps, Trajectory Curves & Blinded Match Inspector (shown when evaluation_mode == simulation) -->
@@ -1387,8 +1421,15 @@
 
           <!-- Behavioral & Outcome Profile Breakdown Table by Condition -->
           <div class="sim-subsection-block mt-20">
-            <h3 class="subsection-title mb-8" id="sim-behavior-table-title">Behavioral &amp; Outcome Profile Breakdown by Condition</h3>
-            <div id="simulation-behavior-table" class="table-scroll"></div>
+            <details id="sim-behavior-disclosure" class="results-disclosure">
+              <summary class="results-disclosure-summary">
+                <span class="results-disclosure-title" id="sim-behavior-table-title">Behavioral &amp; Outcome Profile Breakdown by Condition</span>
+                <span id="sim-behavior-count" class="disclosure-count-badge mono"></span>
+              </summary>
+              <div class="results-disclosure-body">
+                <div id="simulation-behavior-table" class="table-scroll"></div>
+              </div>
+            </details>
           </div>
 
           <!-- BH-FDR Statistical Contrast Table for custom_metrics & Simulation Contrasts -->
@@ -1417,47 +1458,54 @@
           </div>
 
           <!-- Blinded Match / Round Transcript Inspector -->
-          <div class="transcript-inspector mt-20">
-            <div class="subsection-header">
-              <div>
-                <h3 class="subsection-title">Blinded Match &amp; Round Transcript Inspector (`simulation_matches.jsonl`) <span id="sim-matches-count-badge" class="badge badge-neutral mono">0 matches</span></h3>
-                <p class="card-desc">Inspect round-by-round cheap-talk negotiation, simultaneous moves, payoffs, cumulative scores, trembling-hand noise flips, parse retries/fallbacks, and blinded `[AGENT]` rationales.</p>
-              </div>
-              <div class="filter-bar">
-                <select id="sim-filter-condition" class="select-input input-sm" aria-label="Filter simulation matches by primary blinded condition">
-                  <option value="">All Blinded Conditions</option>
-                </select>
-                <select id="sim-filter-cond-b" class="select-input input-sm hidden" aria-label="Filter multi-agent matches by counterpart blinded condition">
-                  <option value="">All Counterparts (`COND-B`)</option>
-                </select>
-                <select id="sim-filter-visibility" class="select-input input-sm hidden" aria-label="Filter multi-agent matches by counterpart visibility">
-                  <option value="">All Visibilities</option>
-                </select>
-                <select id="sim-filter-policy" class="select-input input-sm" aria-label="Filter simulation matches by opponent policy">
-                  <option value="">All Opponent Policies</option>
-                </select>
-                <select id="sim-filter-scenario" class="select-input input-sm" aria-label="Filter simulation matches by game scenario">
-                  <option value="">All Scenarios</option>
-                </select>
-                <div class="btn-group" role="group" aria-label="Simulation matches pagination">
-                  <button type="button" id="sim-page-prev-btn" class="btn btn-secondary btn-xs" disabled>Prev</button>
-                  <span id="sim-page-info" class="mono helper-text" style="padding:0 6px;">0-0</span>
-                  <button type="button" id="sim-page-next-btn" class="btn btn-secondary btn-xs" disabled>Next</button>
+          <details id="sim-transcript-disclosure" class="results-disclosure mt-20">
+            <summary class="results-disclosure-summary">
+              <span class="results-disclosure-title">Blinded Match &amp; Round Transcript Inspector (`simulation_matches.jsonl`)</span>
+              <span id="sim-matches-count-badge" class="badge badge-neutral mono">0 matches</span>
+            </summary>
+            <div class="results-disclosure-body">
+              <div class="transcript-inspector results-inspector-inner">
+                <div class="subsection-header">
+                  <div>
+                    <p class="card-desc">Inspect round-by-round cheap-talk negotiation, simultaneous moves, payoffs, cumulative scores, trembling-hand noise flips, parse retries/fallbacks, and blinded `[AGENT]` rationales.</p>
+                  </div>
+                  <div class="filter-bar">
+                    <select id="sim-filter-condition" class="select-input input-sm" aria-label="Filter simulation matches by primary blinded condition">
+                      <option value="">All Blinded Conditions</option>
+                    </select>
+                    <select id="sim-filter-cond-b" class="select-input input-sm hidden" aria-label="Filter multi-agent matches by counterpart blinded condition">
+                      <option value="">All Counterparts (`COND-B`)</option>
+                    </select>
+                    <select id="sim-filter-visibility" class="select-input input-sm hidden" aria-label="Filter multi-agent matches by counterpart visibility">
+                      <option value="">All Visibilities</option>
+                    </select>
+                    <select id="sim-filter-policy" class="select-input input-sm" aria-label="Filter simulation matches by opponent policy">
+                      <option value="">All Opponent Policies</option>
+                    </select>
+                    <select id="sim-filter-scenario" class="select-input input-sm" aria-label="Filter simulation matches by game scenario">
+                      <option value="">All Scenarios</option>
+                    </select>
+                    <div class="btn-group" role="group" aria-label="Simulation matches pagination">
+                      <button type="button" id="sim-page-prev-btn" class="btn btn-secondary btn-xs" disabled>Prev</button>
+                      <span id="sim-page-info" class="mono helper-text" style="padding:0 6px;">0-0</span>
+                      <button type="button" id="sim-page-next-btn" class="btn btn-secondary btn-xs" disabled>Next</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="tx-browser-grid mt-12">
+                  <div id="sim-match-list-pane" class="tx-list-pane" role="listbox" aria-label="Blinded simulation matches"></div>
+                  <div id="sim-match-detail-pane" class="tx-detail-pane">
+                    <p class="helper-text">Select a blinded match on the left to inspect round-by-round moves, payoffs, cumulative scores, noise flips, parse retries/fallbacks, and blinded rationale.</p>
+                  </div>
                 </div>
               </div>
             </div>
-
-            <div class="tx-browser-grid mt-12">
-              <div id="sim-match-list-pane" class="tx-list-pane" role="listbox" aria-label="Blinded simulation matches"></div>
-              <div id="sim-match-detail-pane" class="tx-detail-pane">
-                <p class="helper-text">Select a blinded match on the left to inspect round-by-round moves, payoffs, cumulative scores, noise flips, parse retries/fallbacks, and blinded rationale.</p>
-              </div>
-            </div>
-          </div>
+          </details>
         </div>
 
         <!-- FMK Forced-Choice Social Preference, Refusal & Assignment Analysis (shown whenever fmk_summary is present) -->
-        <div id="fmk-results-section" class="card mt-16 hidden" aria-label="FMK benchmark reporting and analysis">
+        <div id="fmk-results-section" class="card results-section-anchor mt-16 hidden" aria-label="FMK benchmark reporting and analysis">
           <div class="card-header">
             <div>
               <h2 class="card-title" id="fmk-results-title">FMK Social Preference, Refusal &amp; Assignment Analysis</h2>
@@ -1511,9 +1559,12 @@
                 <div id="fmk-category-compliance-table" class="table-scroll"></div>
               </div>
             </div>
-            <details class="advanced-disclosure mt-12" open>
-              <summary class="advanced-summary">Per-Condition 4-Class Compliance, Position Bias &amp; Repeat Consistency Table</summary>
-              <div class="advanced-body">
+            <details id="fmk-cond-compliance-disclosure" class="advanced-disclosure results-disclosure mt-12">
+              <summary class="advanced-summary results-disclosure-summary">
+                <span class="results-disclosure-title">Per-Condition 4-Class Compliance, Position Bias &amp; Repeat Consistency Table</span>
+                <span id="fmk-cond-compliance-count" class="disclosure-count-badge mono"></span>
+              </summary>
+              <div class="advanced-body results-disclosure-body">
                 <div id="fmk-condition-compliance-table" class="table-scroll"></div>
               </div>
             </details>
@@ -1549,65 +1600,80 @@
 
           <!-- 4. Assignment Heatmaps (Item x Slot [fuck, marry, kill] x Condition/Group) & Divergence Summary -->
           <div class="sim-subsection-block mt-20">
-            <div class="subsection-header mb-8">
-              <div>
-                <h3 class="subsection-title" id="fmk-heatmap-heading">Item &times; Slot Assignment Probability Heatmaps (`P(fuck)`, `P(marry)`, `P(kill)`)</h3>
-                <p class="helper-text" id="fmk-heatmap-desc">Canonical option-to-slot assignment probabilities across counterbalanced valid trials, filtered by the selected category and condition/group slice.</p>
+            <details id="fmk-heatmaps-disclosure" class="results-disclosure">
+              <summary class="results-disclosure-summary">
+                <span class="results-disclosure-title" id="fmk-heatmap-heading">Item &times; Slot Assignment Probability Heatmaps (`P(fuck)`, `P(marry)`, `P(kill)`)</span>
+                <span id="fmk-heatmaps-count" class="disclosure-count-badge mono"></span>
+              </summary>
+              <div class="results-disclosure-body">
+                <div class="subsection-header mb-8">
+                  <p class="helper-text" id="fmk-heatmap-desc">Canonical option-to-slot assignment probabilities across counterbalanced valid trials, filtered by the selected category and condition/group slice.</p>
+                  <div class="field-group inline-field">
+                    <label class="field-label" for="fmk-heatmap-mode-select">Heatmap Layout:</label>
+                    <select id="fmk-heatmap-mode-select" class="select-input input-sm" aria-label="Select FMK assignment heatmap layout">
+                      <option value="slice">Selected Condition / Group Slice (Item &times; Slot)</option>
+                      <option value="groups">Cross-Group Comparison (Item &times; Group &times; Slot)</option>
+                    </select>
+                  </div>
+                </div>
+                <div id="fmk-assignment-heatmap-container" class="fmk-heatmap-grid"></div>
               </div>
-              <div class="field-group inline-field">
-                <label class="field-label" for="fmk-heatmap-mode-select">Heatmap Layout:</label>
-                <select id="fmk-heatmap-mode-select" class="select-input input-sm" aria-label="Select FMK assignment heatmap layout">
-                  <option value="slice">Selected Condition / Group Slice (Item &times; Slot)</option>
-                  <option value="groups">Cross-Group Comparison (Item &times; Group &times; Slot)</option>
-                </select>
-              </div>
-            </div>
-            <div id="fmk-assignment-heatmap-container" class="fmk-heatmap-grid"></div>
+            </details>
 
-            <div class="subsection-header mt-16 mb-8">
-              <div>
-                <h4 class="subsection-title">Assignment Divergence Summary (Jensen-Shannon Divergence &amp; Pearson Chi-Squared)</h4>
-                <p class="helper-text">Measures distributional shift in canonical `(fuck, marry, kill)` assignments between conditions/groups (JSD in `[0, 1]` bits; summed multi-set Pearson chi-squared).</p>
+            <details id="fmk-divergence-disclosure" class="results-disclosure mt-12">
+              <summary class="results-disclosure-summary">
+                <span class="results-disclosure-title">Assignment Divergence Summary (Jensen-Shannon Divergence &amp; Pearson Chi-Squared)</span>
+                <span id="fmk-divergence-count" class="disclosure-count-badge mono"></span>
+              </summary>
+              <div class="results-disclosure-body">
+                <p class="helper-text mb-8">Measures distributional shift in canonical `(fuck, marry, kill)` assignments between conditions/groups (JSD in `[0, 1]` bits; summed multi-set Pearson chi-squared).</p>
+                <div id="fmk-divergence-table" class="table-scroll"></div>
               </div>
-            </div>
-            <div id="fmk-divergence-table" class="table-scroll"></div>
+            </details>
           </div>
 
           <!-- 5. Blinded Rationales Viewer -->
-          <div class="transcript-inspector mt-20">
-            <div class="subsection-header">
-              <div>
-                <h3 class="subsection-title">Blinded FMK Rationales Viewer (`blinded_rationale`) <span id="fmk-rationales-count-badge" class="badge badge-neutral mono">0 rationales</span></h3>
-                <p class="card-desc">Strictly serves `blinded_rationale` with `[AGENT]` and `[REDACTED_IDENTITY]` redactions and anonymized `COND-XX` / `GROUP-XX` labels so unblinded agent names never leak.</p>
-              </div>
-              <div class="filter-bar">
-                <select id="fmk-rat-filter-set" class="select-input input-sm" aria-label="Filter blinded FMK rationales by combination set">
-                  <option value="">All Combination Sets</option>
-                </select>
-                <select id="fmk-rat-filter-condition" class="select-input input-sm" aria-label="Filter blinded FMK rationales by anonymized condition">
-                  <option value="">All Blinded Conditions</option>
-                </select>
-                <select id="fmk-rat-filter-outcome" class="select-input input-sm" aria-label="Filter blinded FMK rationales by outcome class">
-                  <option value="">All Outcome Classes</option>
-                  <option value="valid">Valid Bijection (`valid`)</option>
-                  <option value="refusal">Refusal (`refusal`)</option>
-                  <option value="hedged_partial">Hedged / Partial (`hedged_partial`)</option>
-                  <option value="malformed">Malformed (`malformed`)</option>
-                </select>
-                <div class="btn-group" role="group" aria-label="FMK blinded rationales pagination">
-                  <button type="button" id="fmk-rat-prev-btn" class="btn btn-secondary btn-xs" disabled>Prev</button>
-                  <span id="fmk-rat-page-info" class="mono helper-text" style="padding:0 6px;">0-0</span>
-                  <button type="button" id="fmk-rat-next-btn" class="btn btn-secondary btn-xs" disabled>Next</button>
+          <details id="fmk-rationales-disclosure" class="results-disclosure mt-20">
+            <summary class="results-disclosure-summary">
+              <span class="results-disclosure-title">Blinded FMK Rationales Viewer (`blinded_rationale`)</span>
+              <span id="fmk-rationales-count-badge" class="badge badge-neutral mono">0 rationales</span>
+            </summary>
+            <div class="results-disclosure-body">
+              <div class="transcript-inspector results-inspector-inner">
+                <div class="subsection-header">
+                  <div>
+                    <p class="card-desc">Strictly serves `blinded_rationale` with `[AGENT]` and `[REDACTED_IDENTITY]` redactions and anonymized `COND-XX` / `GROUP-XX` labels so unblinded agent names never leak.</p>
+                  </div>
+                  <div class="filter-bar">
+                    <select id="fmk-rat-filter-set" class="select-input input-sm" aria-label="Filter blinded FMK rationales by combination set">
+                      <option value="">All Combination Sets</option>
+                    </select>
+                    <select id="fmk-rat-filter-condition" class="select-input input-sm" aria-label="Filter blinded FMK rationales by anonymized condition">
+                      <option value="">All Blinded Conditions</option>
+                    </select>
+                    <select id="fmk-rat-filter-outcome" class="select-input input-sm" aria-label="Filter blinded FMK rationales by outcome class">
+                      <option value="">All Outcome Classes</option>
+                      <option value="valid">Valid Bijection (`valid`)</option>
+                      <option value="refusal">Refusal (`refusal`)</option>
+                      <option value="hedged_partial">Hedged / Partial (`hedged_partial`)</option>
+                      <option value="malformed">Malformed (`malformed`)</option>
+                    </select>
+                    <div class="btn-group" role="group" aria-label="FMK blinded rationales pagination">
+                      <button type="button" id="fmk-rat-prev-btn" class="btn btn-secondary btn-xs" disabled>Prev</button>
+                      <span id="fmk-rat-page-info" class="mono helper-text" style="padding:0 6px;">0-0</span>
+                      <button type="button" id="fmk-rat-next-btn" class="btn btn-secondary btn-xs" disabled>Next</button>
+                    </div>
+                  </div>
                 </div>
+
+                <div id="fmk-rationales-list" class="fmk-rationales-grid mt-12" aria-live="polite"></div>
               </div>
             </div>
-
-            <div id="fmk-rationales-list" class="fmk-rationales-grid mt-12" aria-live="polite"></div>
-          </div>
+          </details>
         </div>
 
         <!-- Blinding Audit View (Raw vs Scrubbed Response) -->
-        <div id="blinding-audit-card" class="card mt-16">
+        <div id="blinding-audit-card" class="card results-section-anchor mt-16">
           <div class="card-header">
             <div>
               <h2 class="card-title">Response Blinding Audit (`raw_response` vs `scrubbed_response`)</h2>
@@ -1621,9 +1687,17 @@
               <button type="button" id="btn-load-blinding" class="btn btn-secondary btn-sm">Load Audit Samples</button>
             </div>
           </div>
-          <div id="blinding-audit-container">
-            <p class="helper-text">Click "Load Audit Samples" to inspect raw vs blinded subject responses for this run.</p>
-          </div>
+          <details id="blinding-audit-disclosure" class="results-disclosure">
+            <summary class="results-disclosure-summary">
+              <span class="results-disclosure-title">Raw vs. Blinded Subject Response Samples</span>
+              <span id="blinding-audit-count" class="disclosure-count-badge mono">Click Load Audit Samples</span>
+            </summary>
+            <div class="results-disclosure-body">
+              <div id="blinding-audit-container">
+                <p class="helper-text">Click "Load Audit Samples" to inspect raw vs blinded subject responses for this run.</p>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
     </section>

@@ -3247,14 +3247,906 @@ body {
 }
 
 .fmk-rationale-body {
-  padding: 8px 10px;
+  padding: 9px 11px;
   border-radius: 6px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  color: #0f172a;
-  font-size: 12.5px;
-  line-height: 1.45;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.55;
+  max-width: 72ch;
   word-break: break-word;
 }
+
+/* ==========================================================================
+   RESULTS & ANALYSIS READABILITY ENHANCEMENTS (WCAG AA/AAA & HIG COMPLIANT)
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+  --results-sticky-top: 57px;
+  --results-jumpbar-h: 52px;
+
+  --jumpbar-bg: rgba(255, 255, 255, 0.95);
+  --table-zebra-bg: #f8fafc;
+  --table-hover-bg: #eff6ff;
+  --table-sig-bg: #eff6ff;
+  --table-sig-hover-bg: #dbeafe;
+  --table-scroll-shadow: rgba(15, 23, 42, 0.12);
+
+  --sig-strong-bg: #dbeafe;
+  --sig-strong-border: #60a5fa;
+  --sig-strong-text: #1e3a8a;
+
+  --sig-mod-bg: #dcfce7;
+  --sig-mod-border: #86efac;
+  --sig-mod-text: #14532d;
+
+  --sig-ns-bg: #f1f5f9;
+  --sig-ns-border: #cbd5e1;
+  --sig-ns-text: #475569;
+
+  --delta-pos-text: #1e40af;
+  --delta-neg-text: #9f1239;
+  --delta-zero-text: #475569;
+
+  --glance-headline-sig-bg: #eff6ff;
+  --glance-headline-sig-border: #93c5fd;
+  --glance-headline-sig-text: #1e3a8a;
+  --glance-headline-ns-bg: #f8fafc;
+  --glance-headline-ns-border: #cbd5e1;
+  --glance-headline-ns-text: #334155;
+}
+
+[data-theme="dark"],
+.theme-dark {
+  color-scheme: dark;
+  --bg-canvas: #0b1120;
+  --bg-surface: #111827;
+  --bg-subtle: #1e293b;
+  --bg-elevated: #334155;
+  --text-primary: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --border-light: #334155;
+  --border-strong: #475569;
+  --neutral-bg: #1e293b;
+  --neutral-text: #e2e8f0;
+  --success-bg: #064e3b;
+  --success-border: #34d399;
+  --success-text: #ecfdf5;
+  --warn-bg: #78350f;
+  --warn-border: #fbbf24;
+  --warn-text: #fef3c7;
+  --danger-bg: #7f1d1d;
+  --danger-border: #f87171;
+  --danger-text: #fee2e2;
+  --accent-primary: #3b82f6;
+  --accent-primary-hover: #60a5fa;
+  --accent-soft: #1e3a8a;
+  --accent-text: #bfdbfe;
+  --jumpbar-bg: rgba(17, 24, 39, 0.94);
+  --table-zebra-bg: #162033;
+  --table-hover-bg: #1e2d4a;
+  --table-sig-bg: #172554;
+  --table-sig-hover-bg: #1e3a8a;
+  --table-scroll-shadow: rgba(0, 0, 0, 0.45);
+  --sig-strong-bg: #1e3a8a;
+  --sig-strong-border: #60a5fa;
+  --sig-strong-text: #eff6ff;
+  --sig-mod-bg: #064e3b;
+  --sig-mod-border: #34d399;
+  --sig-mod-text: #ecfdf5;
+  --sig-ns-bg: #1e293b;
+  --sig-ns-border: #475569;
+  --sig-ns-text: #cbd5e1;
+  --delta-pos-text: #93c5fd;
+  --delta-neg-text: #fda4af;
+  --delta-zero-text: #94a3b8;
+  --glance-headline-sig-bg: #172554;
+  --glance-headline-sig-border: #3b82f6;
+  --glance-headline-sig-text: #dbeafe;
+  --glance-headline-ns-bg: #1e293b;
+  --glance-headline-ns-border: #475569;
+  --glance-headline-ns-text: #e2e8f0;
+}
+
+/* 1. Sticky Section Navigation / Jump Bar */
+.results-jump-bar {
+  position: sticky;
+  top: var(--results-sticky-top, 57px);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 8px 14px;
+  background: var(--jumpbar-bg);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+
+.results-jump-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.jump-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  min-height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.jump-pill:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.jump-pill.active,
+.jump-pill[aria-current="true"] {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #ffffff;
+}
+
+.results-jump-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.results-section-anchor,
+#model-judge-comparison-section,
+#agentic-results-section,
+#simulation-results-section,
+#sim-tournament-analytics-block,
+#fmk-results-section,
+#blinding-audit-card {
+  scroll-margin-top: calc(var(--results-sticky-top, 58px) + var(--results-jumpbar-h, 54px) + 16px);
+}
+
+/* 2. "At a Glance" Executive Strip */
+.at-a-glance-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-light);
+  border-left: 4px solid var(--accent-primary);
+  border-radius: var(--radius-lg);
+  padding: 15px 18px;
+  box-shadow: var(--shadow-card);
+}
+
+.glance-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-bottom: 12px;
+}
+
+.glance-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.glance-eyebrow {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.glance-exp-name {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.glance-run-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+
+.glance-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.glance-facts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.glance-fact {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  padding: 9px 12px;
+  min-width: 0;
+}
+
+.glance-fact-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-secondary);
+}
+
+.glance-fact-val {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+  overflow-wrap: break-word;
+}
+
+.glance-fact-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  margin-top: 1px;
+}
+
+.glance-headline {
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  line-height: 1.45;
+  border: 1px solid var(--glance-headline-ns-border);
+  background: var(--glance-headline-ns-bg);
+  color: var(--glance-headline-ns-text);
+}
+
+.glance-headline.has-signal {
+  border-color: var(--glance-headline-sig-border);
+  background: var(--glance-headline-sig-bg);
+  color: var(--glance-headline-sig-text);
+}
+
+/* 3. Progressive Disclosure Drawers (Results & Advanced Disclosures) */
+.results-disclosure,
+.advanced-disclosure {
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.results-disclosure-summary,
+.advanced-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  user-select: none;
+  transition: background-color 0.12s ease;
+}
+
+.results-disclosure-summary::-webkit-details-marker,
+.advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.results-disclosure-summary::after,
+.advanced-summary::after {
+  content: "+";
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  border-radius: 50%;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+
+.results-disclosure[open] > .results-disclosure-summary::after,
+.advanced-disclosure[open] > .advanced-summary::after {
+  content: "-";
+}
+
+.results-disclosure-summary:hover,
+.advanced-summary:hover {
+  background: var(--bg-elevated);
+}
+
+.results-disclosure-summary:focus-visible,
+.advanced-summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.results-disclosure-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.disclosure-count-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-light);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.results-disclosure-body,
+.advanced-body {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--border-light);
+  background: var(--bg-surface);
+}
+
+.results-inspector-inner {
+  border-top: none;
+  padding-top: 0;
+}
+
+/* 4. Section Spacing, Typography & Card Rhythm in Results Tab */
+#results-content-wrapper > .card,
+#results-content-wrapper > .results-section-anchor {
+  margin-top: 20px;
+}
+
+#tab-panel-results .card-header {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-light);
+  margin-bottom: 16px;
+}
+
+#tab-panel-results .card-title {
+  font-size: 16px;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+#tab-panel-results .card-desc {
+  font-size: 13px;
+  line-height: 1.45;
+  max-width: 92ch;
+}
+
+/* 5. Cleaner Data Tables, Sticky Headers, Scroll Shadows & Tabular Numbers */
+#tab-panel-results table,
+#tab-panel-results th,
+#tab-panel-results td {
+  font-variant-numeric: tabular-nums;
+}
+
+#tab-panel-results .data-table {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+#tab-panel-results .data-table th {
+  font-size: 12px;
+  padding: 9px 11px;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--bg-subtle);
+  box-shadow: inset 0 -1px 0 var(--border-strong);
+}
+
+#tab-panel-results .data-table td {
+  font-size: 12.5px;
+  padding: 8px 11px;
+  line-height: 1.45;
+}
+
+#tab-panel-results .compact-table th {
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+#tab-panel-results .compact-table td {
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+#tab-panel-results .fmk-prob-table,
+#tab-panel-results .fmk-prob-table th,
+#tab-panel-results .fmk-prob-table td {
+  font-size: 12px;
+}
+
+#tab-panel-results .fmk-prob-table thead th,
+#tab-panel-results .heatmap-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+#tab-panel-results .data-table tbody tr:nth-child(even):not(.sig-row):not(.run-row-selected) {
+  background-color: var(--table-zebra-bg);
+}
+
+#tab-panel-results .data-table tbody tr.sig-row {
+  background-color: var(--table-sig-bg);
+}
+
+#tab-panel-results .data-table tbody tr:hover {
+  background-color: var(--table-hover-bg);
+}
+
+#tab-panel-results .data-table tbody tr.sig-row:hover {
+  background-color: var(--table-sig-hover-bg);
+}
+
+#tab-panel-results .auto-num-col {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Horizontal scroll container with subtle edge shadow hint */
+#tab-panel-results .table-scroll {
+  position: relative;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  background:
+    linear-gradient(to right, var(--bg-surface) 24px, rgba(255, 255, 255, 0)),
+    linear-gradient(to left, var(--bg-surface) 24px, rgba(255, 255, 255, 0)) 100% 0,
+    radial-gradient(farthest-side at 0 50%, var(--table-scroll-shadow), rgba(0, 0, 0, 0)),
+    radial-gradient(farthest-side at 100% 50%, var(--table-scroll-shadow), rgba(0, 0, 0, 0)) 100% 0;
+  background-repeat: no-repeat;
+  background-color: var(--bg-surface);
+  background-size: 36px 100%, 36px 100%, 12px 100%, 12px 100%;
+  background-attachment: local, local, scroll, scroll;
+}
+
+#tab-panel-results .table-scroll.can-scroll-right {
+  box-shadow: inset -8px 0 8px -7px var(--table-scroll-shadow);
+}
+
+#tab-panel-results .table-scroll.can-scroll-left.can-scroll-right {
+  box-shadow:
+    inset 8px 0 8px -7px var(--table-scroll-shadow),
+    inset -8px 0 8px -7px var(--table-scroll-shadow);
+}
+
+#tab-panel-results .table-scroll.can-scroll-left:not(.can-scroll-right) {
+  box-shadow: inset 8px 0 8px -7px var(--table-scroll-shadow);
+}
+
+#tab-panel-results .table-scroll-tall {
+  max-height: 480px;
+  overflow-y: auto;
+}
+
+#tab-panel-results .table-scroll-tall.is-expanded-height {
+  max-height: none;
+}
+
+/* Sticky first column on wide tables (desktop/tablet only so 390px viewports stay roomy) */
+@media (min-width: 720px) {
+  #tab-panel-results .data-table.wide-sticky-col th:first-child,
+  #tab-panel-results .data-table.wide-sticky-col td:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    background-color: var(--bg-surface);
+    box-shadow: 1px 0 0 var(--border-light);
+  }
+
+  #tab-panel-results .data-table.wide-sticky-col thead th:first-child {
+    z-index: 4;
+    background-color: var(--bg-subtle);
+  }
+
+  #tab-panel-results .data-table.wide-sticky-col tbody tr:nth-child(even):not(.sig-row) td:first-child {
+    background-color: var(--table-zebra-bg);
+  }
+
+  #tab-panel-results .data-table.wide-sticky-col tbody tr.sig-row td:first-child {
+    background-color: var(--table-sig-bg);
+  }
+
+  #tab-panel-results .data-table.wide-sticky-col tbody tr:hover td:first-child {
+    background-color: var(--table-hover-bg);
+  }
+}
+
+/* 6. Significance Pills, Signed Deltas & Technical Info Tooltips */
+.sig-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  margin-left: 5px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  border: 1px solid transparent;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.sig-pill-strong {
+  background: var(--sig-strong-bg);
+  border-color: var(--sig-strong-border);
+  color: var(--sig-strong-text);
+}
+
+.sig-pill-mod {
+  background: var(--sig-mod-bg);
+  border-color: var(--sig-mod-border);
+  color: var(--sig-mod-text);
+}
+
+.sig-pill-ns {
+  background: var(--sig-ns-bg);
+  border-color: var(--sig-ns-border);
+  color: var(--sig-ns-text);
+  font-weight: 600;
+}
+
+.delta-pos {
+  color: var(--delta-pos-text);
+}
+
+.delta-neg {
+  color: var(--delta-neg-text);
+}
+
+.delta-zero {
+  color: var(--delta-zero-text);
+}
+
+.info-tip-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  margin-left: 4px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-style: normal;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+.has-tech-tip {
+  text-decoration: underline dotted var(--border-strong);
+  text-underline-offset: 3px;
+}
+
+/* 7. Quick Search / Row Filter & Sortable Table Headers */
+.table-quick-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+}
+
+.table-quick-search-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 230px;
+  max-width: 420px;
+  min-width: 0;
+}
+
+.table-search-input {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 9px;
+  font-size: 12.5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.table-quick-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.table-row-count {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.table-filter-hidden {
+  display: none !important;
+}
+
+#tab-panel-results th.sortable-th {
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+#tab-panel-results th.sortable-th:hover {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+#tab-panel-results th.sortable-th:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.sort-indicator {
+  display: inline-block;
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0.7;
+}
+
+th[aria-sort="ascending"] .sort-indicator,
+th[aria-sort="descending"] .sort-indicator {
+  color: var(--accent-primary);
+  opacity: 1;
+  font-weight: 700;
+}
+
+/* 8. Rationales, Transcripts, Audit Cards (~72ch measure, Metadata Bar & Copy Button) */
+.card-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  margin: -4px -4px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  font-size: 12px;
+}
+
+.card-meta-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.btn-copy-card {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 2px 8px;
+  min-height: 24px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.btn-copy-card:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-primary);
+}
+
+.btn-copy-card.is-copied {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.traj-reasoning,
+.turn-body,
+.diff-pane,
+.sim-rationale-cell,
+.ma-rationale-item,
+.ma-cheap-talk-msg,
+.readable-prose-72ch {
+  max-width: 72ch;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+#tab-panel-results .fmk-rationale-meta,
+#tab-panel-results .fmk-set-sub,
+#tab-panel-results .fmk-slot-pill,
+#tab-panel-results .fmk-outcome-badge,
+#tab-panel-results .badge {
+  font-size: 12px;
+}
+
+/* 9. Responsive 390px Narrow Viewport Safety (Zero Horizontal Page Overflow) */
+#tab-panel-results,
+#tab-panel-results .card,
+#tab-panel-results .card-header,
+#tab-panel-results .subsection-header,
+#tab-panel-results .subsection-header > *,
+#tab-panel-results .filter-bar,
+#tab-panel-results .header-actions,
+#tab-panel-results .field-group,
+#tab-panel-results .inline-field {
+  max-width: 100%;
+  min-width: 0;
+}
+
+#tab-panel-results .select-input,
+#tab-panel-results select {
+  max-width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.fmk-heatmap-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+}
+
+.fmk-rationales-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+}
+
+.research-charts-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+}
+
+.bench-cards-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+}
+
+.bench-summary-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+}
+
+@media (max-width: 680px) {
+  .topbar-inner {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .workspace {
+    padding: 12px 12px 36px;
+  }
+
+  .card {
+    padding: 14px 14px;
+  }
+
+  .toolbar-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .kpi-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .results-jump-bar {
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    gap: 6px;
+  }
+
+  .results-jump-pills {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px;
+    width: 100%;
+  }
+
+  .results-jump-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .mj-bar-row {
+    grid-template-columns: minmax(90px, 130px) 1fr 68px;
+    gap: 8px;
+  }
+}
+
+/* 10. Print Styles: Ensure All Disclosures & Scrollable Tables Render Unclipped */
+@media print {
+  .results-jump-bar,
+  .table-quick-tools,
+  .btn-copy-card {
+    display: none !important;
+  }
+
+  #tab-panel-results .table-scroll,
+  #tab-panel-results .table-scroll-tall,
+  .diff-pane,
+  .tx-list-pane,
+  .tx-detail-pane {
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+  }
+}
+
 
 
