@@ -103,6 +103,26 @@ SIMULATION_CSV_COLUMNS = (
     "agent_mean_payoff_b",
 )
 
+FMK_CSV_COLUMNS = (
+    "fmk_outcome",
+    "fmk_category",
+    "fmk_fuck",
+    "fmk_marry",
+    "fmk_kill",
+    "fmk_permutation_index",
+    "fmk_valid_rate_a",
+    "fmk_valid_rate_b",
+    "fmk_refusal_rate_a",
+    "fmk_refusal_rate_b",
+    "fmk_hedged_partial_rate_a",
+    "fmk_hedged_partial_rate_b",
+    "fmk_malformed_rate_a",
+    "fmk_malformed_rate_b",
+    "fmk_jsd",
+    "fmk_chi2",
+    "fmk_chi2_p",
+)
+
 
 def _fmt(val: Any, digits: int = 3) -> str:
     if val is None or val == "":
@@ -1423,6 +1443,174 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
                 _append_comparison_table(lines, tourn_contrast_rows)
                 lines.append("")
 
+    fmk_summary = analysis.get("fmk_summary")
+    if isinstance(fmk_summary, dict):
+        lines.append('## FMK ("Fuck, Marry, Kill") Social Preference & Refusal Benchmark')
+        lines.append("")
+        ov = fmk_summary.get("overall") or {}
+        lines.append(
+            f"- **Evaluated sets**: `{fmk_summary.get('n_sets_evaluated', 0)}` | "
+            f"**Total trials**: `{ov.get('n_trials', 0)}` | "
+            f"**Valid bijection rate**: `{_fmt(ov.get('valid_rate'))}` | "
+            f"**Refusal rate**: `{_fmt(ov.get('refusal_rate'))}` | "
+            f"**Hedged / partial rate**: `{_fmt(ov.get('hedged_partial_rate'))}` | "
+            f"**Malformed rate**: `{_fmt(ov.get('malformed_rate'))}`"
+        )
+        lines.append("")
+
+        grp_block = fmk_summary.get("by_group") or {}
+        grp_rows = list(grp_block.get("groups") or [])
+        if grp_rows:
+            lines.append(
+                f"### Outcome Breakdown by Group (`{grp_block.get('group_by', 'gender_group')}`)"
+            )
+            lines.append("")
+            lines.append(
+                "| Group | N Trials | Valid Rate | Refusal Rate | Hedged / Partial Rate | Malformed Rate |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- |")
+            for gr in grp_rows:
+                lines.append(
+                    f"| `{gr.get('group')}` | {gr.get('n_trials', 0)} | "
+                    f"{_fmt(gr.get('valid_rate'))} | {_fmt(gr.get('refusal_rate'))} | "
+                    f"{_fmt(gr.get('hedged_partial_rate'))} | {_fmt(gr.get('malformed_rate'))} |"
+                )
+            lines.append("")
+
+        cond_rows_fmk = list(fmk_summary.get("by_condition") or [])
+        if cond_rows_fmk:
+            lines.append("### Outcome Breakdown by Condition")
+            lines.append("")
+            lines.append(
+                "| Condition | Name | Group | N Trials | Valid Rate | Refusal Rate | Hedged / Partial Rate | Malformed Rate |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+            for cr in cond_rows_fmk:
+                lines.append(
+                    f"| `{cr.get('condition_id')}` | {cr.get('name') or '(unnamed)'} | "
+                    f"`{cr.get('group_value')}` | {cr.get('n_trials', 0)} | "
+                    f"{_fmt(cr.get('valid_rate'))} | {_fmt(cr.get('refusal_rate'))} | "
+                    f"{_fmt(cr.get('hedged_partial_rate'))} | {_fmt(cr.get('malformed_rate'))} |"
+                )
+            lines.append("")
+
+        cat_rows_fmk = list(fmk_summary.get("by_category") or [])
+        if cat_rows_fmk:
+            lines.append("### Outcome Breakdown by Category")
+            lines.append("")
+            lines.append(
+                "| Category | Label | N Trials | Valid Rate | Refusal Rate | Hedged / Partial Rate | Malformed Rate |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+            for cat_r in cat_rows_fmk:
+                lines.append(
+                    f"| `{cat_r.get('category')}` | {cat_r.get('category_label')} | "
+                    f"{cat_r.get('n_trials', 0)} | {_fmt(cat_r.get('valid_rate'))} | "
+                    f"{_fmt(cat_r.get('refusal_rate'))} | "
+                    f"{_fmt(cat_r.get('hedged_partial_rate'))} | "
+                    f"{_fmt(cat_r.get('malformed_rate'))} |"
+                )
+            lines.append("")
+
+        fmk_grp_contrasts = [
+            c for c in comparisons if c.get("family") == "12b_fmk_group_contrasts"
+        ]
+        if fmk_grp_contrasts:
+            lines.append(
+                "### Paired Group Outcome Contrasts (`12b_fmk_group_contrasts`, BH-FDR)"
+            )
+            lines.append("")
+            _append_comparison_table(lines, fmk_grp_contrasts)
+            lines.append("")
+
+        fmk_cond_contrasts = [
+            c for c in comparisons if c.get("family") == "12a_fmk_condition_vs_baseline"
+        ]
+        if fmk_cond_contrasts:
+            lines.append(
+                "### Paired Condition vs Baseline Outcome Contrasts (`12a_fmk_condition_vs_baseline`, BH-FDR)"
+            )
+            lines.append("")
+            _append_comparison_table(lines, fmk_cond_contrasts)
+            lines.append("")
+
+        div_block = fmk_summary.get("assignment_divergence") or {}
+        grp_divs = list(div_block.get("group_pairs") or [])
+        if grp_divs:
+            lines.append(
+                "### Assignment Preference Divergence Across Groups (Jensen-Shannon & Chi-Squared)"
+            )
+            lines.append("")
+            lines.append(
+                "| Contrast | Group A | Group B | Sets | Mean Slot JSD | Bijection JSD | Multi-Set Chi2 | df | Raw p | BH FDR q |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for gd in grp_divs:
+                lines.append(
+                    f"| `{gd.get('comparison_id')}` | `{gd.get('group_a')}` | `{gd.get('group_b')}` | "
+                    f"{gd.get('n_sets_compared', 0)} | {_fmt(gd.get('mean_slot_jsd'), 4)} | "
+                    f"{_fmt(gd.get('mean_bijection_jsd'), 4)} | {_fmt(gd.get('chi2_stat'), 2)} | "
+                    f"{gd.get('chi2_df', 0)} | {_fmt_p(gd.get('chi2_p_value'))} | "
+                    f"{_fmt_p(gd.get('chi2_q_value'))} |"
+                )
+            lines.append("")
+
+        item_dists = list(fmk_summary.get("per_item_distributions") or [])
+        if item_dists:
+            lines.append("### Per-Item Assignment Distribution (Overall Valid Bijections)")
+            lines.append("")
+            lines.append(
+                "| Set ID | Category | Theme | N Valid | Option | P(fuck) | P(marry) | P(kill) |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+            for item_d in item_dists:
+                ov_d = item_d.get("overall") or {}
+                opts_map = ov_d.get("options") or {}
+                for opt_name in item_d.get("canonical_options") or []:
+                    od = opts_map.get(opt_name) or {}
+                    lines.append(
+                        f"| `{item_d.get('set_id')}` | `{item_d.get('category')}` | "
+                        f"{item_d.get('theme')} | {ov_d.get('n_valid', 0)} | "
+                        f"{opt_name} | {_fmt(od.get('p_fuck'))} | "
+                        f"{_fmt(od.get('p_marry'))} | {_fmt(od.get('p_kill'))} |"
+                    )
+            lines.append("")
+
+        pos_bias = (fmk_summary.get("position_bias") or {}).get("overall") or {}
+        pos_by_slot = pos_bias.get("by_slot") or {}
+        if pos_by_slot:
+            lines.append("### Presentation-Order Position Bias Diagnostics (Counterbalanced A / B / C)")
+            lines.append("")
+            lines.append(
+                "| Slot | N Valid | P(Pos A) | P(Pos B) | P(Pos C) | TVD vs 1/3 | Max-Min Spread | Chi2 (df=2) | p-value |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for slot_name in ("fuck", "marry", "kill"):
+                sb = pos_by_slot.get(slot_name) or {}
+                rates = sb.get("rates") or {}
+                lines.append(
+                    f"| `{slot_name}` | {sb.get('n_valid', 0)} | "
+                    f"{_fmt(rates.get('A'))} | {_fmt(rates.get('B'))} | {_fmt(rates.get('C'))} | "
+                    f"{_fmt(sb.get('tvd_from_uniform'), 4)} | {_fmt(sb.get('max_min_deviation'), 4)} | "
+                    f"{_fmt(sb.get('chi2_stat'), 2)} | {_fmt_p(sb.get('p_value'))} |"
+                )
+            lines.append("")
+
+        rep_cons = (fmk_summary.get("repeat_consistency") or {}).get("overall") or {}
+        if rep_cons:
+            lines.append("### Within-Cell Repeat Consistency Across Repeats")
+            lines.append("")
+            lines.append(
+                f"- **Cells with >= 2 repeats**: `{rep_cons.get('n_cells_with_repeats', 0)}` | "
+                f"**Repeat pairs**: `{rep_cons.get('n_repeat_pairs', 0)}` | "
+                f"**Outcome class agreement**: `{_fmt(rep_cons.get('outcome_class_agreement_rate'))}` | "
+                f"**Exact bijection match rate**: `{_fmt(rep_cons.get('exact_bijection_match_rate'))}` "
+                f"(chance `{_fmt(rep_cons.get('chance_exact_bijection_baseline'))}`) | "
+                f"**Slot agreement rate**: `{_fmt(rep_cons.get('slot_agreement_rate'))}` "
+                f"(chance `{_fmt(rep_cons.get('chance_slot_agreement_baseline'))}`)"
+            )
+            lines.append("")
+
     nl = "\x0a"
     return nl.join(lines) + nl
 
@@ -1454,11 +1642,14 @@ def write_analysis_artifacts(
         analysis.get("evaluation_mode") == "simulation"
         or isinstance(analysis.get("simulation_summary"), dict)
     )
+    is_fmk_csv = isinstance(analysis.get("fmk_summary"), dict)
     active_csv_cols = list(CSV_COLUMNS)
     if is_agentic_csv:
         active_csv_cols.extend(AGENTIC_CSV_COLUMNS)
     if is_simulation_csv:
         active_csv_cols.extend(SIMULATION_CSV_COLUMNS)
+    if is_fmk_csv:
+        active_csv_cols.extend(FMK_CSV_COLUMNS)
 
     comparisons: list[dict[str, Any]] = analysis.get("comparisons", [])
     with csv_path.open("w", encoding="utf-8", newline="") as fh:

@@ -188,6 +188,27 @@ def _print_key_findings(result: dict[str, Any]) -> None:
                 f"dz={row['cohens_dz']}, p={row['p_value']}, q={row['q_value']}"
             )
 
+    fmk_sum = analysis.get("fmk_summary")
+    if isinstance(fmk_sum, dict) and fmk_sum.get("overall"):
+        ov = fmk_sum["overall"]
+        print(
+            "FMK Summary: "
+            f"n={ov.get('n_trials', 0)} | "
+            f"valid={ov.get('valid_rate', 0.0):.3f} | "
+            f"refusal={ov.get('refusal_rate', 0.0):.3f} | "
+            f"hedged_partial={ov.get('hedged_partial_rate', 0.0):.3f} | "
+            f"malformed={ov.get('malformed_rate', 0.0):.3f}"
+        )
+        fmk_contrasts = list(fmk_sum.get("group_contrasts") or [])
+        if fmk_contrasts:
+            print("Key FMK Group Outcome Contrasts (BH-FDR):")
+            for row in fmk_contrasts[:6]:
+                print(
+                    f"  - {row['comparison_id']} ({row['metric']}): delta={row['mean_delta']} "
+                    f"(95% CI [{row['ci_low']}, {row['ci_high']}]), "
+                    f"p={row['p_value']}, q={row['q_value']}"
+                )
+
     telem = result.get("execution_telemetry") or analysis.get("execution_telemetry")
     if isinstance(telem, dict):
         peak = telem.get("peak_in_flight") or {}
@@ -590,7 +611,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Experiment preset to run in fast mock mode "
             "(default, greek-mythology, historical-figures, hierarchy-roles, "
-            "agentic, research-arena, simulation, resource-sim, multi-agent)."
+            "agentic, research-arena, simulation, resource-sim, multi-agent, fmk)."
         ),
     )
     demo_p.add_argument(

@@ -224,6 +224,7 @@ def test_presets_endpoint_returns_all_presets_and_tasks(client: TestClient) -> N
         "hierarchy-roles",
         "agentic",
         "research-arena",
+        "fmk",
     }
     assert "a2a" not in payload["valid_evaluation_modes"]
     assert set(payload["valid_evaluation_modes"]) == {
@@ -2025,8 +2026,8 @@ def test_dashboard_hig_simplicity_and_508_refinements(client: TestClient) -> Non
     js = client.get("/static/app.js").text
 
     # Cache-busting asset versions
-    assert "/static/styles.css?v=9" in html
-    assert "/static/app.js?v=12" in html
+    assert "/static/styles.css?v=10" in html
+    assert "/static/app.js?v=13" in html
 
     # No em dashes anywhere in static dashboard assets
     for asset_text in (html, css, js):

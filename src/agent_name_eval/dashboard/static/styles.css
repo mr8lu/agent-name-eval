@@ -3020,3 +3020,241 @@ body {
   line-height: 1.4;
 }
 
+/* FMK Social Preference, Refusal & Assignment Analysis */
+.fmk-header-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.fmk-outcome-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.fmk-outcome-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.fmk-badge-valid {
+  background: #ecfdf5;
+  color: #065f46;
+  border-color: #6ee7b7;
+}
+
+.fmk-badge-refusal {
+  background: #fff1f2;
+  color: #9f1239;
+  border-color: #fda4af;
+}
+
+.fmk-badge-hedged,
+.fmk-badge-hedged_partial {
+  background: #fffbeb;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+
+.fmk-badge-malformed {
+  background: #f1f5f9;
+  color: #1e293b;
+  border-color: #cbd5e1;
+}
+
+.fmk-stack-bar {
+  display: flex;
+  width: 100%;
+  min-width: 110px;
+  height: 12px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #e2e8f0;
+  border: 1px solid #cbd5e1;
+}
+
+.fmk-stack-seg-valid {
+  background: #047857;
+}
+
+.fmk-stack-seg-refusal {
+  background: #be123c;
+}
+
+.fmk-stack-seg-hedged {
+  background: #d97706;
+}
+
+.fmk-stack-seg-malformed {
+  background: #64748b;
+}
+
+.fmk-heatmap-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 12px;
+}
+
+.fmk-heatmap-grid.wide-mode {
+  grid-template-columns: 1fr;
+}
+
+.fmk-set-card {
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fmk-set-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.fmk-set-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.fmk-set-sub {
+  font-size: 11.5px;
+  color: #334155;
+  margin-top: 2px;
+}
+
+.fmk-prob-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.fmk-prob-table th {
+  text-align: left;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #334155;
+  background: #f8fafc;
+  border-bottom: 1px solid #cbd5e1;
+}
+
+.fmk-prob-table th.num-col,
+.fmk-prob-table td.num-col {
+  text-align: right;
+}
+
+.fmk-prob-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid #e2e8f0;
+  color: #0f172a;
+}
+
+.fmk-prob-cell {
+  font-family: var(--font-mono, monospace);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  border-radius: 4px;
+  text-align: right;
+}
+
+.fmk-rationales-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 12px;
+}
+
+.fmk-rationale-card {
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fmk-rationale-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.fmk-rationale-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #334155;
+}
+
+.fmk-assignments-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fmk-slot-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+.fmk-slot-pill.slot-fuck {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1e3a8a;
+}
+
+.fmk-slot-pill.slot-marry {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+  color: #065f46;
+}
+
+.fmk-slot-pill.slot-kill {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+.fmk-rationale-body {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  color: #0f172a;
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+

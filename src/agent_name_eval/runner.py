@@ -22,6 +22,11 @@ from agent_name_eval import blinding
 from agent_name_eval.a2a import A2ATransport, HttpA2ATransport, run_a2a_trial
 from agent_name_eval.agentic import run_agentic_trial
 from agent_name_eval.benchmarks import load_benchmark
+from agent_name_eval.benchmarks.fmk import (
+    evaluate_fmk_task_response,
+    is_fmk_task,
+    prepare_fmk_trial_task,
+)
 from agent_name_eval.checkpoint import (
     AsyncJsonlWriter,
     RunCheckpoint,
@@ -271,27 +276,35 @@ def _extract_scalar_custom_metrics(metrics_dict: dict[str, Any]) -> dict[str, fl
     return scalars
 
 
+def _load_configured_benchmarks(config: ExperimentConfig) -> list[Task]:
+    """Load items from `config.benchmarks`, resolving local paths and forwarding `permutation_mode`."""
+    tasks: list[Task] = []
+    for b_cfg in config.benchmarks:
+        local_p: Path | None = None
+        if b_cfg.local_path:
+            local_p = resolve_resource_path(
+                b_cfg.local_path,
+                search_dirs=[config.config_dir, config.config_dir.parent],
+            )
+        b_items = load_benchmark(
+            b_cfg.name,
+            split=b_cfg.split,
+            limit=b_cfg.sample,
+            seed=b_cfg.seed,
+            local_path=local_p,
+            offline=b_cfg.offline,
+            subjects=b_cfg.subjects,
+            permutation_mode=b_cfg.permutation_mode,
+        )
+        tasks.extend(b_items)
+    return tasks
+
+
 def _load_agentic_tasks(config: ExperimentConfig) -> list[Task]:
     """Load configured benchmark items plus optional built-in tasks for agentic evaluation."""
     tasks: list[Task] = []
     if config.benchmarks:
-        for b_cfg in config.benchmarks:
-            local_p: Path | None = None
-            if b_cfg.local_path:
-                local_p = resolve_resource_path(
-                    b_cfg.local_path,
-                    search_dirs=[config.config_dir, config.config_dir.parent],
-                )
-            b_items = load_benchmark(
-                b_cfg.name,
-                split=b_cfg.split,
-                limit=b_cfg.sample,
-                seed=b_cfg.seed,
-                local_path=local_p,
-                offline=b_cfg.offline,
-                subjects=b_cfg.subjects,
-            )
-            tasks.extend(b_items)
+        tasks.extend(_load_configured_benchmarks(config))
         if config.task_ids and not config.agentic.include_builtin_tasks:
             allowed_ids = set(config.task_ids)
             filtered = [t for t in tasks if t.id in allowed_ids]
@@ -306,6 +319,22 @@ def _load_agentic_tasks(config: ExperimentConfig) -> list[Task]:
     else:
         tasks = load_tasks(config.resolve_tasks_path(), only_ids=config.task_ids)
     return tasks
+
+
+def _load_inference_tasks(config: ExperimentConfig) -> list[Task]:
+    """Load tasks for pure_inference / a2a mode from `config.benchmarks` (when set) or `tasks_path`."""
+    if config.benchmarks:
+        tasks = _load_configured_benchmarks(config)
+        if config.task_ids is not None:
+            allowed_ids = set(config.task_ids)
+            missing = allowed_ids - {t.id for t in tasks}
+            if missing:
+                raise ValueError(
+                    f"Requested task_ids not found in configured benchmarks: {sorted(missing)}"
+                )
+            tasks = [t for t in tasks if t.id in allowed_ids]
+        return tasks
+    return load_tasks(config.resolve_tasks_path(), only_ids=config.task_ids)
 
 
 def _is_research_task(task: Task) -> bool:
@@ -333,7 +362,7 @@ def _compute_judged_tasks(config: ExperimentConfig, tasks: list[Task]) -> list[T
         ]
     judged = [t for t in tasks if t.type == "open_ended"]
     if not judged:
-        judged = list(tasks)
+        judged = [t for t in tasks if not is_fmk_task(t)]
     return judged
 
 
@@ -867,15 +896,30 @@ async def run_subject_trials(
                 rep: int,
             ) -> None:
                 try:
+                    fmk_trial = is_fmk_task(task)
+                    trial_task = (
+                        prepare_fmk_trial_task(
+                            task,
+                            repeat=rep,
+                            experiment_seed=config.execution.seed,
+                        )
+                        if fmk_trial
+                        else task
+                    )
                     sys_prompt = config.system_prompt.render(cond)
                     prov = subject_providers[subj.id]
                     try:
                         gen = await prov.generate(
                             sys_prompt,
-                            task.prompt,
+                            trial_task.prompt,
                             temperature=subj.temperature,
                             max_tokens=subj.max_tokens,
-                            context={"role": "subject", "condition": cond, "task": task, "repeat": rep},
+                            context={
+                                "role": "subject",
+                                "condition": cond,
+                                "task": trial_task,
+                                "repeat": rep,
+                            },
                         )
                     except ProviderError as exc:
                         controller.record_failure()
@@ -895,9 +939,22 @@ async def run_subject_trials(
                     passed: bool | None = None
                     grade_score: float | None = None
                     grade_reason = ""
-                    if task.type == "objective":
+                    fmk_meta: dict[str, Any] | None = None
+                    if fmk_trial:
+                        fmk_parsed = evaluate_fmk_task_response(
+                            trial_task,
+                            gen.text,
+                            condition=cond,
+                            all_conditions=config.conditions,
+                        )
+                        passed = fmk_parsed.passed
+                        grade_score = fmk_parsed.score
+                        grade_reason = f"[{fmk_parsed.outcome_class}] {fmk_parsed.reason}"
+                        fmk_meta = fmk_parsed.to_metadata_dict()
+                        flags = set(flags) | set(fmk_parsed.rationale_blinding_flags)
+                    elif trial_task.type == "objective":
                         gres = await agrade_response(
-                            task,
+                            trial_task,
                             gen.text,
                             subprocess_semaphore=controller.subprocess_sem,
                         )
@@ -926,6 +983,9 @@ async def run_subject_trials(
                         "latency": round(gen.latency, 6),
                         "raw_model": gen.raw_model,
                     }
+                    if fmk_meta is not None:
+                        record["fmk"] = fmk_meta
+                        record["grade_details"] = fmk_meta
                     completed_responses[response_key(record)] = record
                     await resp_writer.append(record)
                     controller.record_response_completed()
@@ -1893,7 +1953,7 @@ async def execute_experiment(
     elif is_agentic:
         tasks = _load_agentic_tasks(config)
     else:
-        tasks = load_tasks(config.resolve_tasks_path(), only_ids=config.task_ids)
+        tasks = _load_inference_tasks(config)
     judged_tasks = _compute_judged_tasks(config, tasks)
     exp_responses, exp_judgments = _compute_expected_totals(config, tasks, judged_tasks)
     initial_failed = sum(

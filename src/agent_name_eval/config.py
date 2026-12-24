@@ -151,6 +151,7 @@ RESEARCH_ARENA_EXAMPLE_CONFIG_REL = "config/experiment.research-arena.example.ya
 SIMULATION_EXAMPLE_CONFIG_REL = "config/experiment.simulation.example.yaml"
 RESOURCE_SIM_EXAMPLE_CONFIG_REL = "config/experiment.resource-sim.example.yaml"
 MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL = "config/experiment.multi-agent.example.yaml"
+FMK_EXAMPLE_CONFIG_REL = "config/experiment.fmk.example.yaml"
 
 MAX_CONCURRENCY = 256
 
@@ -164,6 +165,7 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "simulation": SIMULATION_EXAMPLE_CONFIG_REL,
     "resource-sim": RESOURCE_SIM_EXAMPLE_CONFIG_REL,
     "multi-agent": MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL,
+    "fmk": FMK_EXAMPLE_CONFIG_REL,
 }
 
 DEFAULT_RUBRIC_CRITERIA = (
@@ -585,6 +587,7 @@ class BenchmarkSuiteConfig:
     local_path: str | None = None
     offline: bool = True
     subjects: list[str] | None = None
+    permutation_mode: str | None = None
 
     @property
     def limit(self) -> int | None:
@@ -675,6 +678,7 @@ def validate_agentic_config(
         )
 
     from agent_name_eval.benchmarks import SUPPORTED_BENCHMARKS
+    from agent_name_eval.benchmarks.fmk import VALID_FMK_PERMUTATION_MODES
 
     for b_cfg in benchmarks:
         norm_name = b_cfg.name.strip().lower()
@@ -687,6 +691,13 @@ def validate_agentic_config(
             raise ConfigError(
                 f"benchmarks entry '{b_cfg.name}' sample/limit must be >= 1 when specified."
             )
+        if b_cfg.permutation_mode is not None:
+            norm_pm = str(b_cfg.permutation_mode).strip().lower()
+            if norm_pm not in VALID_FMK_PERMUTATION_MODES:
+                raise ConfigError(
+                    f"benchmarks entry '{b_cfg.name}' has invalid permutation_mode "
+                    f"'{b_cfg.permutation_mode}'. Valid modes: {sorted(VALID_FMK_PERMUTATION_MODES)}"
+                )
 
 
 def _parse_finite_config_float(raw_val: Any, field_name: str) -> float:
@@ -1846,6 +1857,10 @@ def convert_to_mock_demo_config(
     elif is_simulation and (len(config.conditions) > 10 or config.simulation.is_multi_agent) and len(mock_subjects) > 1:
         mock_subjects = mock_subjects[:1]
 
+    is_fmk = bool(
+        config.benchmarks and all(b.name.strip().lower() == "fmk" for b in config.benchmarks)
+    ) or str(config.tasks_path).endswith("fmk_sets.jsonl")
+
     mock_judges = [
         replace(
             j,
@@ -1857,7 +1872,7 @@ def convert_to_mock_demo_config(
         )
         for j in config.judging.judges
     ]
-    if not mock_judges and not is_agentic and not is_simulation:
+    if not mock_judges and not is_agentic and not is_simulation and not is_fmk:
         mock_judges = [
             ModelSpec(id="judge-openai", provider="mock", model="mock-j-o", family="openai"),
             ModelSpec(id="judge-anthropic", provider="mock", model="mock-j-a", family="anthropic"),
@@ -2458,7 +2473,7 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
                 raise ConfigError(f"Missing required field 'name' in benchmarks[{b_idx}]: {b_item}")
             raw_sample = b_item.get("sample", b_item.get("limit"))
             parsed_sample = int(raw_sample) if raw_sample is not None else None
-            raw_subjects_filter = b_item.get("subjects")
+            raw_subjects_filter = b_item.get("subjects", b_item.get("categories"))
             parsed_b_subjects: list[str] | None = None
             if raw_subjects_filter is not None:
                 if not isinstance(raw_subjects_filter, list):
@@ -2467,6 +2482,7 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
                     )
                 parsed_b_subjects = [str(s) for s in raw_subjects_filter]
             raw_local = b_item.get("local_path")
+            raw_perm_mode = b_item.get("permutation_mode")
             benchmarks_list.append(
                 BenchmarkSuiteConfig(
                     name=str(b_item["name"]).strip().lower(),
@@ -2476,6 +2492,9 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
                     local_path=str(raw_local) if raw_local is not None else None,
                     offline=bool(b_item.get("offline", True)),
                     subjects=parsed_b_subjects,
+                    permutation_mode=(
+                        str(raw_perm_mode).strip().lower() if raw_perm_mode is not None else None
+                    ),
                 )
             )
 
@@ -3098,6 +3117,11 @@ def serialize_config_dict(config: ExperimentConfig) -> dict[str, Any]:
                 "local_path": b.local_path,
                 "offline": b.offline,
                 **({"subjects": list(b.subjects)} if b.subjects is not None else {}),
+                **(
+                    {"permutation_mode": b.permutation_mode}
+                    if b.permutation_mode is not None
+                    else {}
+                ),
             }
             for b in config.benchmarks
         ]

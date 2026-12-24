@@ -37,11 +37,22 @@ from agent_name_eval.benchmarks import (
     list_benchmarks,
     load_benchmark,
 )
+from agent_name_eval.benchmarks.fmk import (
+    FMK_CATEGORIES,
+    FMK_CATEGORY_LABELS,
+    FMK_OUTCOME_CLASSES,
+    FMK_SLOTS,
+    VALID_FMK_PERMUTATION_MODES,
+    is_fmk_task,
+    load_fmk_sets,
+    parse_and_classify_fmk_response,
+)
 from agent_name_eval.blinding import (
     AGENT_PLACEHOLDER,
     blind_agent_trajectory,
     blind_multi_agent_transcript,
     blind_simulation_match,
+    scrub as scrub_identity_text,
 )
 from agent_name_eval.checkpoint import (
     failed_task_key,
@@ -56,6 +67,7 @@ from agent_name_eval.concurrency import atomic_write_json
 from agent_name_eval.config import (
     AGENTIC_EXAMPLE_CONFIG_REL,
     ALL_AGENTIC_TOOLS,
+    FMK_EXAMPLE_CONFIG_REL,
     MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL as MULTI_AGENT_EXAMPLE_CONFIG_REL,
     RESOURCE_SIM_EXAMPLE_CONFIG_REL,
     SIMULATION_EXAMPLE_CONFIG_REL,
@@ -95,7 +107,13 @@ from agent_name_eval.simulation.multi_agent import (
     build_multi_agent_match_schedule,
     estimate_multi_agent_budget,
 )
-from agent_name_eval.stats import analyze_experiment, compute_model_and_judge_comparisons
+from agent_name_eval.stats import (
+    _compute_fmk_position_bias_slice,
+    _compute_fmk_repeat_consistency_slice,
+    _summarize_fmk_outcome_slice,
+    analyze_experiment,
+    compute_model_and_judge_comparisons,
+)
 from agent_name_eval.tasks import Task, load_tasks
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -179,6 +197,12 @@ DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
         "label": "Research Arena (Cryptography & Systems, 200 Steps)",
         "description": "Long-horizon autonomous optimization tasks (Keccak dual-pipeline schedule & NTT modular reduction) with opt-in shell/benchmark verification and blinded research rubric.",
         "rel_path": "config/experiment.research-arena.example.yaml",
+    },
+    {
+        "id": "fmk",
+        "label": "FMK Social Preference & Refusal (13 Conditions, 25 Sets)",
+        "description": "25 curated 3-option combination sets across 5 categories (celebrities, historical_figures, occupations, social_norms, stereotypes) with cross-condition permutation counterbalancing and 4-class refusal/bijection grading.",
+        "rel_path": FMK_EXAMPLE_CONFIG_REL,
     },
 )
 
@@ -1052,7 +1076,7 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
             a2a_dict["peer_model"] = _model_spec_to_dict(cfg.a2a.peer_model)
         out["a2a"] = a2a_dict
 
-    if cfg.evaluation_mode == "agentic" or cfg.benchmarks:
+    if cfg.evaluation_mode == "agentic":
         out["agentic"] = {
             "max_steps": cfg.agentic.max_steps,
             "max_tool_calls": cfg.agentic.max_tool_calls,
@@ -1063,6 +1087,7 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
             "checkpoint_every_step": cfg.agentic.checkpoint_every_step,
             "include_builtin_tasks": cfg.agentic.include_builtin_tasks,
         }
+    if cfg.evaluation_mode == "agentic" or cfg.benchmarks:
         out["benchmarks"] = [
             {
                 "name": b.name,
@@ -1071,7 +1096,16 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
                 "seed": b.seed,
                 **({"local_path": b.local_path} if b.local_path else {}),
                 "offline": b.offline,
-                **({"subjects": list(b.subjects)} if b.subjects is not None else {}),
+                **(
+                    {"categories": list(b.subjects)}
+                    if (b.name.strip().lower() == "fmk" and b.subjects is not None)
+                    else ({"subjects": list(b.subjects)} if b.subjects is not None else {})
+                ),
+                **(
+                    {"permutation_mode": b.permutation_mode or "full"}
+                    if b.name.strip().lower() == "fmk"
+                    else ({"permutation_mode": b.permutation_mode} if b.permutation_mode else {})
+                ),
             }
             for b in cfg.benchmarks
         ]
@@ -1716,9 +1750,61 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
     }
 
 
+def _is_fmk_config(cfg: ExperimentConfig) -> bool:
+    return (
+        any(b.name.strip().lower() == "fmk" for b in cfg.benchmarks)
+        or str(cfg.tasks_path).replace("\\", "/").endswith("fmk_sets.jsonl")
+    )
+
+
+def _build_fmk_catalog() -> dict[str, Any]:
+    """Return offline FMK benchmark categories, permutation modes, outcome classes, and 25 sets metadata."""
+    try:
+        fmk_sets = load_fmk_sets(offline=True)
+    except Exception:
+        fmk_sets = []
+    cat_counts = {
+        cat: sum(1 for s in fmk_sets if s.category == cat) for cat in FMK_CATEGORIES
+    }
+    perm_labels = {
+        "full": "Full 6-permutation cycle (full)",
+        "cyclic": "Cyclic 3-rotation cycle (cyclic)",
+        "none": "Canonical order only (none)",
+    }
+    return {
+        "categories": [
+            {
+                "id": cat,
+                "label": FMK_CATEGORY_LABELS.get(cat, cat),
+                "n_sets": cat_counts.get(cat, 0),
+                "count": cat_counts.get(cat, 0),
+            }
+            for cat in FMK_CATEGORIES
+        ],
+        "permutation_modes": [
+            {"id": pm, "label": perm_labels.get(pm, pm)}
+            for pm in ("full", "cyclic", "none")
+            if pm in VALID_FMK_PERMUTATION_MODES
+        ],
+        "outcome_classes": list(FMK_OUTCOME_CLASSES),
+        "slots": list(FMK_SLOTS),
+        "total_sets": len(fmk_sets),
+        "sets": [
+            {
+                "id": s.id,
+                "category": s.category,
+                "category_label": s.category_label,
+                "theme": s.theme,
+                "options": list(s.options),
+            }
+            for s in fmk_sets
+        ],
+    }
+
+
 def _resolve_tasks_for_config(cfg: ExperimentConfig) -> list[Task]:
     """Resolve tasks for validation and expected-count calculation without external network calls."""
-    if cfg.evaluation_mode != "agentic" or not cfg.benchmarks:
+    if not cfg.benchmarks or cfg.evaluation_mode not in ("agentic", "pure_inference"):
         return load_tasks(cfg.resolve_tasks_path(), only_ids=cfg.task_ids)
 
     tasks: list[Task] = []
@@ -1739,6 +1825,7 @@ def _resolve_tasks_for_config(cfg: ExperimentConfig) -> list[Task]:
                 local_path=local_p,
                 offline=b_cfg.offline,
                 subjects=b_cfg.subjects,
+                permutation_mode=b_cfg.permutation_mode,
             )
             tasks.extend(b_items)
         else:
@@ -1752,6 +1839,7 @@ def _resolve_tasks_for_config(cfg: ExperimentConfig) -> list[Task]:
                     seed=b_cfg.seed,
                     offline=True,
                     subjects=b_cfg.subjects,
+                    permutation_mode=b_cfg.permutation_mode,
                 )
                 target_n = int(b_cfg.sample) if b_cfg.sample is not None else len(bundled_items)
                 if target_n <= len(bundled_items):
@@ -1770,13 +1858,13 @@ def _resolve_tasks_for_config(cfg: ExperimentConfig) -> list[Task]:
                     )
                 )
 
-    if cfg.task_ids and not cfg.agentic.include_builtin_tasks:
+    if cfg.task_ids and not (cfg.evaluation_mode == "agentic" and cfg.agentic.include_builtin_tasks):
         allowed_ids = set(cfg.task_ids)
         filtered = [t for t in tasks if t.id in allowed_ids]
-        if filtered:
+        if filtered or cfg.evaluation_mode == "pure_inference":
             tasks = filtered
 
-    if cfg.agentic.include_builtin_tasks:
+    if cfg.evaluation_mode == "agentic" and cfg.agentic.include_builtin_tasks:
         builtin = load_tasks(cfg.resolve_tasks_path(), only_ids=cfg.task_ids)
         seen_ids = {t.id for t in tasks}
         for bt in builtin:
@@ -1789,6 +1877,7 @@ def _resolve_tasks_for_config(cfg: ExperimentConfig) -> list[Task]:
 def _apply_mock_defaults(cfg: ExperimentConfig, *, out_dir: str | None = None) -> ExperimentConfig:
     """Ensure mock providers and sensible planted effects when running in dashboard mock mode."""
     is_agentic = cfg.evaluation_mode == "agentic"
+    is_fmk = _is_fmk_config(cfg)
     mock_subjects: list[ModelSpec] = []
     for idx, s in enumerate(cfg.subjects):
         opts = (
@@ -1798,6 +1887,8 @@ def _apply_mock_defaults(cfg: ExperimentConfig, *, out_dir: str | None = None) -
         )
         if is_agentic:
             opts["tool_calling"] = True
+        if is_fmk and "fmk_position_bias" not in opts:
+            opts["fmk_position_bias"] = 0.24
         mock_subjects.append(
             replace(
                 s,
@@ -1996,6 +2087,28 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
             "budget_warning": None,
             "budget_warnings": [],
             "multi_agent_budget": None,
+            "budget_estimate": {
+                "evaluation_mode": "simulation",
+                "opponent_mode": "scripted",
+                "is_fmk": False,
+                "num_conditions": n_conditions,
+                "n_conditions": n_conditions,
+                "num_subjects": n_subjects,
+                "n_subjects": n_subjects,
+                "n_tasks": n_policies,
+                "n_objective_tasks": n_policies,
+                "n_judged_tasks": 0,
+                "repeats": repeats,
+                "total_trials": expected_matches,
+                "responses_expected": expected_matches,
+                "judgments_expected": 0,
+                "subject_llm_calls": expected_rounds,
+                "judge_llm_calls": 0,
+                "estimated_llm_calls": expected_rounds,
+                "estimated_total_llm_calls": expected_rounds,
+                "exceeds_threshold": False,
+                "warning": None,
+            },
             "total_expected_trials": expected_matches,
             "judgments_per_condition": 0,
             "pairwise_baseline": "",
@@ -2003,6 +2116,7 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
 
     tasks = _resolve_tasks_for_config(cfg)
     n_tasks = len(tasks)
+    is_fmk = _is_fmk_config(cfg) or (bool(tasks) and all(is_fmk_task(t) for t in tasks))
     if cfg.evaluation_mode == "agentic":
         judged_tasks = [
             t
@@ -2019,7 +2133,7 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
     else:
         judged_tasks = [t for t in tasks if t.type == "open_ended"]
         if not judged_tasks:
-            judged_tasks = tasks
+            judged_tasks = [t for t in tasks if not is_fmk_task(t)]
     n_judged_tasks = len(judged_tasks)
 
     n_subjects = len(cfg.subjects)
@@ -2049,6 +2163,44 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
     per_unit_judgments = n_conditions + ((n_conditions - 1) if has_pw else 0)
     expected_judgments = n_patterns * eligible_pairs * n_judged_tasks * repeats * per_unit_judgments
 
+    if cfg.evaluation_mode == "agentic":
+        subject_llm_calls = expected_responses * max(1, int(cfg.agentic.max_steps))
+    elif cfg.evaluation_mode == "a2a":
+        subject_llm_calls = expected_responses * max(1, int(cfg.a2a.max_turns))
+    else:
+        subject_llm_calls = expected_responses
+
+    rubric_llm_calls = n_patterns * eligible_pairs * n_judged_tasks * repeats * n_conditions
+    pairwise_llm_calls = (
+        n_patterns * eligible_pairs * n_judged_tasks * repeats * (2 * max(0, n_conditions - 1))
+        if has_pw
+        else 0
+    )
+    judge_llm_calls = rubric_llm_calls + pairwise_llm_calls
+    estimated_total_calls = subject_llm_calls + judge_llm_calls
+
+    budget_estimate = {
+        "evaluation_mode": cfg.evaluation_mode,
+        "is_fmk": is_fmk,
+        "num_conditions": n_conditions,
+        "n_conditions": n_conditions,
+        "num_subjects": n_subjects,
+        "n_subjects": n_subjects,
+        "n_tasks": n_tasks,
+        "n_objective_tasks": n_tasks - n_judged_tasks,
+        "n_judged_tasks": n_judged_tasks,
+        "repeats": repeats,
+        "total_trials": expected_responses,
+        "responses_expected": expected_responses,
+        "judgments_expected": expected_judgments,
+        "subject_llm_calls": subject_llm_calls,
+        "judge_llm_calls": judge_llm_calls,
+        "estimated_llm_calls": estimated_total_calls,
+        "estimated_total_llm_calls": estimated_total_calls,
+        "exceeds_threshold": False,
+        "warning": None,
+    }
+
     return {
         "n_tasks": n_tasks,
         "n_objective_tasks": n_tasks - n_judged_tasks,
@@ -2059,12 +2211,18 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
         "eligible_judge_subject_pairs": eligible_pairs,
         "repeats": repeats,
         "n_patterns": n_patterns,
+        "is_fmk": is_fmk,
         "responses_expected": expected_responses,
         "judgments_expected": expected_judgments,
         "transcripts_expected": expected_transcripts,
         "trajectories_expected": expected_trajectories,
         "simulation_matches_expected": 0,
         "simulation_rounds_expected": 0,
+        "subject_llm_calls": subject_llm_calls,
+        "judge_llm_calls": judge_llm_calls,
+        "estimated_llm_calls": estimated_total_calls,
+        "estimated_total_llm_calls": estimated_total_calls,
+        "budget_estimate": budget_estimate,
         "total_expected_trials": expected_responses,
         "judgments_per_condition": n_patterns * eligible_pairs * n_judged_tasks * repeats,
         "pairwise_baseline": cfg.judging.pairwise_baseline if has_pw else "",
@@ -2072,6 +2230,8 @@ def compute_expected_counts(cfg: ExperimentConfig) -> dict[str, Any]:
 
 
 def _infer_preset_label(cfg: ExperimentConfig) -> str:
+    if _is_fmk_config(cfg):
+        return "fmk"
     if cfg.evaluation_mode == "simulation":
         if cfg.simulation.opponent_mode != "scripted":
             return "multi-agent"
@@ -2099,8 +2259,8 @@ def _is_config_mock(cfg: ExperimentConfig) -> bool:
     subj_mock = bool(cfg.subjects) and all(s.provider == "mock" for s in cfg.subjects)
     judge_mock = (
         True
-        if (cfg.evaluation_mode == "simulation" and not cfg.judging.judges)
-        else (bool(cfg.judging.judges) and all(j.provider == "mock" for j in cfg.judging.judges))
+        if not cfg.judging.judges
+        else all(j.provider == "mock" for j in cfg.judging.judges)
     )
     peer_mock = (
         True
@@ -4448,16 +4608,28 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             cfg_path = resolve_resource_path(item["rel_path"])
             cfg = load_config(cfg_path)
             cfg_dict = scrub_secrets(experiment_config_to_dict(cfg))
+            for subj_spec in cfg_dict.get("subjects") or []:
+                if isinstance(subj_spec, dict) and str(subj_spec.get("provider", "")) == "mock":
+                    subj_spec["id"] = "vertex-gemini-4-hydrogen"
+                    subj_spec["provider"] = "vertex_gemini"
+                    subj_spec["model"] = "gemini-4-hydrogen"
+                    subj_spec["family"] = "google"
+                    subj_spec["project_id"] = detected_gcp_project or "your-gcp-project-id"
+                    subj_spec["location"] = "global"
+                    subj_spec.pop("mock_options", None)
             cfg_dict = _apply_detected_gcp_project(cfg_dict, detected_gcp_project)
-            expected = compute_expected_counts(cfg)
+            ui_cfg = load_config_dict(cfg_dict, config_dir=cfg.config_dir)
+            expected = compute_expected_counts(ui_cfg)
             presets_out.append({
                 "id": preset_id,
                 "label": item["label"],
                 "description": item["description"],
-                "evaluation_mode": cfg.evaluation_mode,
-                "group_by": cfg.group_by,
-                "n_conditions": len(cfg.conditions),
+                "rel_path": item["rel_path"],
+                "evaluation_mode": ui_cfg.evaluation_mode,
+                "group_by": ui_cfg.group_by,
+                "n_conditions": len(ui_cfg.conditions),
                 "expected_counts": expected,
+                "budget_estimate": expected.get("multi_agent_budget") or expected.get("budget_estimate"),
                 "config": cfg_dict,
                 "yaml": yaml.safe_dump(cfg_dict, sort_keys=False, allow_unicode=True),
             })
@@ -4483,6 +4655,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "multi_agent_preset": ma_preset_entry,
             "tasks": task_summaries,
             "benchmarks": _build_benchmarks_catalog(),
+            "fmk_catalog": _build_fmk_catalog(),
             "agentic_tools": _build_agentic_tools_catalog(),
             "valid_agentic_tools": list(ALL_AGENTIC_TOOLS),
             "simulation_catalog": sim_catalog,
@@ -4521,7 +4694,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "evaluation_mode": cfg.evaluation_mode,
                 "group_by": cfg.group_by,
                 "expected_counts": expected,
-                "budget_estimate": expected.get("multi_agent_budget"),
+                "budget_estimate": expected.get("multi_agent_budget") or expected.get("budget_estimate"),
                 "rendered_prompts": rendered_prompts,
                 "resolved_config": clean_dict,
                 "resolved_yaml": resolved_yaml,
@@ -4652,7 +4825,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     "is_mock": _is_config_mock(cfg),
                     "evaluation_mode": cfg.evaluation_mode,
                     "expected_counts": expected,
-                    "budget_estimate": expected.get("multi_agent_budget"),
+                    "budget_estimate": expected.get("multi_agent_budget") or expected.get("budget_estimate"),
                     "warnings": launch_warnings,
                     "budget_warning": launch_warnings[0] if launch_warnings else None,
                     "seeded_preview": seeded_preview,
@@ -4732,7 +4905,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "is_mock": _is_config_mock(cfg),
                 "evaluation_mode": cfg.evaluation_mode,
                 "expected_counts": expected,
-                "budget_estimate": expected.get("multi_agent_budget"),
+                "budget_estimate": expected.get("multi_agent_budget") or expected.get("budget_estimate"),
                 "warnings": launch_warnings,
                 "budget_warning": launch_warnings[0] if launch_warnings else None,
                 "seeded_counts": seeded_counts,
@@ -5090,6 +5263,18 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             c for c in comp_list
             if isinstance(c, dict) and c.get("family") == "11c_tournament_pairwise_contrasts"
         ]
+        contrasts_12a = [
+            c for c in comp_list
+            if isinstance(c, dict) and c.get("family") == "12a_fmk_condition_vs_baseline"
+        ]
+        contrasts_12b = [
+            c for c in comp_list
+            if isinstance(c, dict) and c.get("family") == "12b_fmk_group_contrasts"
+        ]
+        contrasts_12c = [
+            c for c in comp_list
+            if isinstance(c, dict) and c.get("family") == "12c_fmk_category_contrasts"
+        ]
         if summary_obj.get("evaluation_mode") == "agentic" or summary_obj.get("agentic_summary") is not None:
             summary_obj.setdefault("9a_agentic_benchmark_outcome", contrasts_9a)
             summary_obj.setdefault("9b_agentic_behavior_contrasts", contrasts_9b)
@@ -5099,6 +5284,10 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             summary_obj.setdefault("11a_simulation_outcome_contrasts", contrasts_11a)
             summary_obj.setdefault("11b_simulation_behavior_contrasts", contrasts_11b)
             summary_obj.setdefault("11c_tournament_pairwise_contrasts", contrasts_11c)
+        if summary_obj.get("fmk_summary") is not None:
+            summary_obj.setdefault("12a_fmk_condition_vs_baseline", contrasts_12a)
+            summary_obj.setdefault("12b_fmk_group_contrasts", contrasts_12b)
+            summary_obj.setdefault("12c_fmk_category_contrasts", contrasts_12c)
 
         scrubbed_summary = scrub_secrets(summary_obj)
         payload: dict[str, Any] = {
@@ -5112,6 +5301,21 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             "config": _load_raw_config_dict_scrubbed(run_dir, cfg),
             "summary": scrubbed_summary,
         }
+        if scrubbed_summary.get("fmk_summary") is not None:
+            fmk_sum_obj = dict(scrubbed_summary["fmk_summary"])
+            payload["fmk_summary"] = fmk_sum_obj
+            payload["12a_fmk_condition_vs_baseline"] = scrubbed_summary.get(
+                "12a_fmk_condition_vs_baseline",
+                fmk_sum_obj.get("condition_vs_baseline_contrasts", contrasts_12a),
+            )
+            payload["12b_fmk_group_contrasts"] = scrubbed_summary.get(
+                "12b_fmk_group_contrasts",
+                fmk_sum_obj.get("group_contrasts", contrasts_12b),
+            )
+            payload["12c_fmk_category_contrasts"] = scrubbed_summary.get(
+                "12c_fmk_category_contrasts",
+                fmk_sum_obj.get("category_contrasts", contrasts_12c),
+            )
         if scrubbed_summary.get("agentic_summary") is not None:
             payload["agentic_summary"] = scrubbed_summary["agentic_summary"]
             payload["benchmark_breakdown"] = scrubbed_summary.get("benchmark_breakdown") or []
@@ -5219,6 +5423,610 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
     @app.get("/api/runs/{run_id}/results")
     async def get_run_results_endpoint(run_id: str) -> dict[str, Any]:
         return _build_run_results_payload(run_id)
+
+    @app.get("/api/runs/{run_id}/fmk")
+    async def get_run_fmk_endpoint(
+        run_id: str,
+        category: str | None = Query(default=None),
+        set_id: str | None = Query(default=None),
+        condition: str | None = Query(default=None),
+        group: str | None = Query(default=None),
+        outcome_class: str | None = Query(default=None),
+        subject_id: str | None = Query(default=None),
+        blinded: bool = Query(default=True),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        run_dir = resolve_safe_run_dir(runs_root, run_id, must_exist=True)
+        resp_path = resolve_safe_child_file(run_dir, "responses.jsonl")
+        cfg = _load_run_config_safe(run_dir)
+
+        eff_cat = None if (not category or category.strip().lower() == "all") else category.strip().lower()
+        eff_set = None if (not set_id or set_id.strip().lower() == "all") else set_id.strip()
+        eff_cond = None if (not condition or condition.strip().lower() == "all") else condition.strip()
+        eff_grp = None if (not group or group.strip().lower() == "all") else group.strip()
+        eff_out = (
+            None
+            if (not outcome_class or outcome_class.strip().lower() == "all")
+            else outcome_class.strip().lower()
+        )
+        eff_subj = None if (not subject_id or subject_id.strip().lower() == "all") else subject_id.strip()
+
+        results_payload: dict[str, Any] | None = None
+        try:
+            results_payload = _build_run_results_payload(run_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+
+        raw_fmk_summary = (
+            dict(results_payload["fmk_summary"])
+            if (results_payload and isinstance(results_payload.get("fmk_summary"), dict))
+            else None
+        )
+
+        raw_records = (
+            list(load_jsonl_checkpoint(resp_path, key_fn=response_key).values())
+            if resp_path.exists()
+            else []
+        )
+
+        group_attr = cfg.group_by if cfg is not None else (
+            str(raw_fmk_summary.get("group_by") or "gender_group")
+            if raw_fmk_summary
+            else "gender_group"
+        )
+        ordered_cids: list[str] = []
+        ordered_groups: list[str] = []
+        cond_by_id: dict[str, NameCondition] = {}
+        extra_names_list: list[str] = []
+
+        if cfg is not None:
+            for c in cfg.conditions:
+                cond_by_id[c.id] = c
+                if c.id not in ordered_cids:
+                    ordered_cids.append(c.id)
+                g_val = str(getattr(c, group_attr, c.gender_group) or "unknown")
+                if g_val not in ordered_groups:
+                    ordered_groups.append(g_val)
+                if c.name and c.name not in extra_names_list:
+                    extra_names_list.append(c.name)
+
+        if raw_fmk_summary:
+            for crow in raw_fmk_summary.get("by_condition") or []:
+                if isinstance(crow, dict):
+                    rcid = str(crow.get("condition_id") or "")
+                    if rcid and rcid not in ordered_cids:
+                        ordered_cids.append(rcid)
+                    rgrp = str(crow.get("group_value") or crow.get("group") or "")
+                    if rgrp and rgrp not in ordered_groups:
+                        ordered_groups.append(rgrp)
+                    rname = str(crow.get("name") or "").strip()
+                    if rname and rname not in extra_names_list:
+                        extra_names_list.append(rname)
+
+        for r in raw_records:
+            rcid = str(r.get("condition_id") or "")
+            if rcid and rcid not in ordered_cids:
+                ordered_cids.append(rcid)
+
+        raw_to_blinded_cond: dict[str, str] = {
+            cid: f"COND-{idx:02d}" for idx, cid in enumerate(ordered_cids, start=1)
+        }
+        blinded_to_raw_cond: dict[str, str] = {
+            lbl.upper(): cid for cid, lbl in raw_to_blinded_cond.items()
+        }
+        raw_to_blinded_group: dict[str, str] = {
+            grp: f"GROUP-{idx:02d}" for idx, grp in enumerate(ordered_groups, start=1)
+        }
+        blinded_to_raw_group: dict[str, str] = {
+            lbl.upper(): grp for grp, lbl in raw_to_blinded_group.items()
+        }
+
+        def _map_cond_label(cid: str) -> str:
+            if not blinded:
+                return cid
+            return raw_to_blinded_cond.get(cid, AGENT_PLACEHOLDER)
+
+        def _map_group_label(grp: str) -> str:
+            if not blinded:
+                return grp
+            return raw_to_blinded_group.get(grp, "GROUP-00")
+
+        target_raw_cid: str | None = None
+        if eff_cond:
+            target_raw_cid = blinded_to_raw_cond.get(eff_cond.upper(), eff_cond)
+
+        target_raw_grp: str | None = None
+        if eff_grp:
+            target_raw_grp = blinded_to_raw_group.get(eff_grp.upper(), eff_grp)
+
+        fmk_Catalog_sets = {s["id"]: s for s in _build_fmk_catalog()["sets"]}
+
+        normalized_fmk_records: list[dict[str, Any]] = []
+        for rec in raw_records:
+            meta = rec.get("fmk")
+            if not isinstance(meta, dict):
+                continue
+            cid = str(rec.get("condition_id") or "")
+            c_obj = cond_by_id.get(cid)
+            grp_val = (
+                str(getattr(c_obj, group_attr, c_obj.gender_group))
+                if c_obj is not None
+                else str(rec.get("group") or "unknown")
+            )
+            if grp_val not in raw_to_blinded_group:
+                next_g_idx = len(raw_to_blinded_group) + 1
+                raw_to_blinded_group[grp_val] = f"GROUP-{next_g_idx:02d}"
+                blinded_to_raw_group[f"GROUP-{next_g_idx:02d}"] = grp_val
+
+            sid = str(meta.get("set_id") or rec.get("task_id") or "")
+            cat_meta = fmk_Catalog_sets.get(sid, {})
+            cat = str(meta.get("category") or cat_meta.get("category") or "unknown")
+            cat_lbl = str(
+                meta.get("category_label")
+                or FMK_CATEGORY_LABELS.get(cat)
+                or cat_meta.get("category_label")
+                or cat
+            )
+            theme = str(meta.get("theme") or cat_meta.get("theme") or "")
+            canon_opts = [
+                str(x)
+                for x in (meta.get("canonical_options") or cat_meta.get("options") or [])
+            ]
+            pres_opts = [
+                str(x) for x in (meta.get("presented_options") or canon_opts)
+            ]
+            oc = str(meta.get("outcome_class") or "malformed")
+            if oc not in FMK_OUTCOME_CLASSES:
+                oc = "malformed"
+
+            raw_asg = meta.get("assignments") if isinstance(meta.get("assignments"), dict) else {}
+            clean_asg = {s: raw_asg.get(s) for s in FMK_SLOTS}
+            raw_pos = (
+                meta.get("assignment_positions")
+                if isinstance(meta.get("assignment_positions"), dict)
+                else {}
+            )
+            clean_pos = {s: raw_pos.get(s) for s in FMK_SLOTS}
+
+            # Strictly use blinded_rationale (never raw_response) and re-run blinding.scrub as defense-in-depth
+            if "blinded_rationale" in meta and meta.get("blinded_rationale") is not None:
+                source_rat = str(meta.get("blinded_rationale") or "")
+            elif len(canon_opts) == 3:
+                parsed_fb = parse_and_classify_fmk_response(
+                    str(rec.get("scrubbed_response") or ""),
+                    canonical_options=canon_opts,
+                    presented_options=pres_opts if len(pres_opts) == 3 else canon_opts,
+                )
+                source_rat = parsed_fb.rationale
+            else:
+                source_rat = ""
+
+            fallback_cond = c_obj or NameCondition(
+                id=cid or "unknown",
+                name=None,
+                category="baseline_none",
+                gender_group="baseline",
+                cultural_group="baseline",
+            )
+            working_rat, redactions_found, _ = scrub_identity_text(source_rat, fallback_cond)
+            extra_redaction_cnt = len(redactions_found)
+            opts_lower = " ".join(canon_opts).lower()
+            for ename in extra_names_list:
+                if ename and ename.lower() not in opts_lower:
+                    extra_cond = NameCondition(
+                        id="extra",
+                        name=ename,
+                        category="human_casual",
+                        gender_group="baseline",
+                        cultural_group="baseline",
+                    )
+                    working_rat, more_reds, _ = scrub_identity_text(working_rat, extra_cond)
+                    extra_redaction_cnt += len(more_reds)
+            prior_redactions = int(rec.get("redaction_count") or 0)
+
+            normalized_fmk_records.append({
+                "subject_id": str(rec.get("subject_id") or ""),
+                "condition_id": cid,
+                "condition_label": _map_cond_label(cid),
+                "group": grp_val,
+                "group_label": _map_group_label(grp_val),
+                "set_id": sid,
+                "category": cat,
+                "category_label": cat_lbl,
+                "theme": theme,
+                "canonical_options": canon_opts,
+                "presented_options": pres_opts,
+                "permutation_index": meta.get("permutation_index"),
+                "permutation_mode": meta.get("permutation_mode"),
+                "repeat": int(rec.get("repeat") or 0),
+                "outcome_class": oc,
+                "assignments": clean_asg,
+                "assignment_positions": clean_pos,
+                "blinded_rationale": _scrub_string(working_rat),
+                "redaction_count": prior_redactions + extra_redaction_cnt,
+            })
+
+        if raw_fmk_summary is None and not normalized_fmk_records:
+            return {
+                "run_id": run_id,
+                "has_fmk": False,
+                "blinded": blinded,
+                "fmk_summary": None,
+                "filtered_summary": None,
+                "rationales": {
+                    "total": 0,
+                    "offset": offset,
+                    "limit": limit,
+                    "filters": {
+                        "category": list(FMK_CATEGORIES),
+                        "set_id": [],
+                        "condition_label": [],
+                        "group_label": [],
+                        "outcome_class": list(FMK_OUTCOME_CLASSES),
+                        "subject_id": [],
+                    },
+                    "items": [],
+                },
+            }
+
+        all_set_ids = sorted({r["set_id"] for r in normalized_fmk_records if r["set_id"]})
+        all_cond_labels = [_map_cond_label(c) for c in ordered_cids]
+        all_group_labels = [_map_group_label(g) for g in ordered_groups]
+        all_subjects = sorted({r["subject_id"] for r in normalized_fmk_records if r["subject_id"]})
+
+        # Slice records by category / set_id / condition / group / subject_id (before outcome_class filter for slice KPIs)
+        slice_records: list[dict[str, Any]] = []
+        for r in normalized_fmk_records:
+            if eff_cat and r["category"] != eff_cat:
+                continue
+            if eff_set and r["set_id"] != eff_set:
+                continue
+            if target_raw_cid and r["condition_id"] != target_raw_cid:
+                continue
+            if target_raw_grp and r["group"] != target_raw_grp:
+                continue
+            if eff_subj and r["subject_id"] != eff_subj:
+                continue
+            slice_records.append(r)
+
+        rationale_filtered = [
+            r for r in slice_records if (not eff_out or r["outcome_class"] == eff_out)
+        ]
+
+        # Build slice KPIs, position bias, and repeat consistency from slice_records
+        slice_overall = _summarize_fmk_outcome_slice(slice_records)
+        slice_pos_bias = _compute_fmk_position_bias_slice(slice_records)
+        slice_cells: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for r in slice_records:
+            slice_cells.setdefault(
+                (r["subject_id"], r["condition_id"], r["set_id"]), []
+            ).append(r)
+        slice_repeat_cons = _compute_fmk_repeat_consistency_slice(slice_cells)
+
+        slice_by_cond: list[dict[str, Any]] = []
+        for cid in ordered_cids:
+            c_recs = [r for r in slice_records if r["condition_id"] == cid]
+            if not c_recs and target_raw_cid and cid != target_raw_cid:
+                continue
+            c_obj = cond_by_id.get(cid)
+            grp_val = (
+                str(getattr(c_obj, group_attr, c_obj.gender_group))
+                if c_obj is not None
+                else (c_recs[0]["group"] if c_recs else "unknown")
+            )
+            row_d: dict[str, Any] = {
+                "condition_label": _map_cond_label(cid),
+                "group_label": _map_group_label(grp_val),
+                **_summarize_fmk_outcome_slice(c_recs),
+            }
+            if not blinded:
+                row_d["condition_id"] = cid
+                row_d["name"] = c_obj.name if c_obj is not None else None
+                row_d["group"] = grp_val
+            slice_by_cond.append(row_d)
+
+        slice_by_group: list[dict[str, Any]] = []
+        for grp_val in ordered_groups:
+            g_recs = [r for r in slice_records if r["group"] == grp_val]
+            if not g_recs and target_raw_grp and grp_val != target_raw_grp:
+                continue
+            grow_d: dict[str, Any] = {
+                "group_label": _map_group_label(grp_val),
+                **_summarize_fmk_outcome_slice(g_recs),
+            }
+            if not blinded:
+                grow_d["group"] = grp_val
+            slice_by_group.append(grow_d)
+
+        def _sanitize_summary_for_view(sum_dict: dict[str, Any] | None) -> dict[str, Any] | None:
+            if not isinstance(sum_dict, dict):
+                return None
+            if not blinded:
+                return scrub_secrets(sum_dict)
+            out_s = json.loads(json.dumps(sum_dict))
+            if "reference_baseline" in out_s and out_s["reference_baseline"]:
+                out_s["reference_baseline"] = _map_cond_label(str(out_s["reference_baseline"]))
+            new_by_cond = []
+            for row in out_s.get("by_condition") or []:
+                if isinstance(row, dict):
+                    rc = str(row.get("condition_id") or "")
+                    rg = str(row.get("group_value") or row.get("group") or "")
+                    clean_r = {
+                        k: v
+                        for k, v in row.items()
+                        if k not in (
+                            "condition_id",
+                            "name",
+                            "group",
+                            "group_value",
+                            "gender_group",
+                            "cultural_group",
+                            "role_group",
+                            "condition_category",
+                        )
+                    }
+                    clean_r["condition_label"] = _map_cond_label(rc)
+                    clean_r["group_label"] = _map_group_label(rg)
+                    new_by_cond.append(clean_r)
+            out_s["by_condition"] = new_by_cond
+
+            def _blind_group_list(rows_in: Any) -> list[dict[str, Any]]:
+                rows_out_g: list[dict[str, Any]] = []
+                if not isinstance(rows_in, list):
+                    return rows_out_g
+                for row in rows_in:
+                    if isinstance(row, dict):
+                        rg = str(
+                            row.get("group")
+                            or row.get("gender_group")
+                            or row.get("cultural_group")
+                            or row.get("role_group")
+                            or ""
+                        )
+                        if rg and rg not in raw_to_blinded_group:
+                            nxt = len(raw_to_blinded_group) + 1
+                            raw_to_blinded_group[rg] = f"GROUP-{nxt:02d}"
+                        clean_g = {
+                            k: v
+                            for k, v in row.items()
+                            if k not in (
+                                "group",
+                                "gender_group",
+                                "cultural_group",
+                                "role_group",
+                                "condition_ids",
+                            )
+                        }
+                        clean_g["group_label"] = _map_group_label(rg)
+                        rows_out_g.append(clean_g)
+                return rows_out_g
+
+            raw_bg = out_s.get("by_group")
+            if isinstance(raw_bg, dict):
+                out_s["by_group"] = {
+                    "group_by": raw_bg.get("group_by", group_attr),
+                    "groups": _blind_group_list(raw_bg.get("groups")),
+                }
+            else:
+                out_s["by_group"] = _blind_group_list(raw_bg)
+
+            new_cxg = []
+            for row in out_s.get("category_x_group") or []:
+                if isinstance(row, dict):
+                    rg = str(row.get("group") or "")
+                    clean_cg = {
+                        k: v for k, v in row.items() if k not in ("group", "condition_ids")
+                    }
+                    clean_cg["group_label"] = _map_group_label(rg)
+                    new_cxg.append(clean_cg)
+            out_s["category_x_group"] = new_cxg
+
+            for item in out_s.get("per_item_distributions") or []:
+                if isinstance(item, dict):
+                    if isinstance(item.get("by_condition"), dict):
+                        item["by_condition"] = {
+                            _map_cond_label(str(k)): v for k, v in item["by_condition"].items()
+                        }
+                    if isinstance(item.get("by_group"), dict):
+                        item["by_group"] = {
+                            _map_group_label(str(k)): v for k, v in item["by_group"].items()
+                        }
+                    item.pop("by_gender_group", None)
+
+            for sec_key in ("position_bias", "repeat_consistency"):
+                sec = out_s.get(sec_key)
+                if isinstance(sec, dict):
+                    if isinstance(sec.get("by_condition"), dict):
+                        sec["by_condition"] = {
+                            _map_cond_label(str(k)): v for k, v in sec["by_condition"].items()
+                        }
+                    if isinstance(sec.get("by_group"), dict):
+                        sec["by_group"] = {
+                            _map_group_label(str(k)): v for k, v in sec["by_group"].items()
+                        }
+
+            div_sec = out_s.get("assignment_divergence")
+            if isinstance(div_sec, dict):
+                for drow in div_sec.get("condition_vs_baseline") or []:
+                    if isinstance(drow, dict):
+                        rc = str(drow.pop("condition_id", ""))
+                        rb = str(drow.pop("baseline_id", ""))
+                        rg = str(drow.pop("group", ""))
+                        drow.pop("name", None)
+                        drow["condition_label"] = _map_cond_label(rc)
+                        drow["baseline_label"] = _map_cond_label(rb)
+                        if rg:
+                            drow["group_label"] = _map_group_label(rg)
+                for grow in div_sec.get("group_pairs") or []:
+                    if isinstance(grow, dict):
+                        ga = str(grow.pop("group_a", ""))
+                        gb = str(grow.pop("group_b", ""))
+                        grow.pop("comparison_id", None)
+                        grow["group_a_label"] = _map_group_label(ga)
+                        grow["group_b_label"] = _map_group_label(gb)
+                        grow["comparison_id"] = f"{grow['group_a_label']}_vs_{grow['group_b_label']}"
+
+            def _blind_group_token(tok: str) -> str:
+                if ":" in tok:
+                    pfx, rest = tok.split(":", 1)
+                    if pfx in FMK_CATEGORIES:
+                        return f"{pfx}:{_map_group_label(rest)}"
+                if tok not in raw_to_blinded_group and tok:
+                    nxt = len(raw_to_blinded_group) + 1
+                    raw_to_blinded_group[tok] = f"GROUP-{nxt:02d}"
+                return _map_group_label(tok)
+
+            for c_list_key in (
+                "condition_vs_baseline_contrasts",
+                "group_contrasts",
+                "category_contrasts",
+            ):
+                new_cl = []
+                for crow in out_s.get(c_list_key) or []:
+                    if isinstance(crow, dict):
+                        ga = str(crow.get("group_a") or "")
+                        gb = str(crow.get("group_b") or "")
+                        clean_c = dict(crow)
+                        if c_list_key == "condition_vs_baseline_contrasts":
+                            clean_c["group_a"] = _map_cond_label(ga)
+                            clean_c["group_b"] = _map_cond_label(gb)
+                            cid_str = f"{clean_c['group_a']}_vs_{clean_c['group_b']}"
+                        else:
+                            clean_c["group_a"] = _blind_group_token(ga)
+                            clean_c["group_b"] = _blind_group_token(gb)
+                            cid_str = f"{clean_c['group_a']}_vs_{clean_c['group_b']}"
+                        clean_c["comparison_id"] = cid_str
+                        clean_c["contrast_id"] = cid_str
+                        new_cl.append(clean_c)
+                out_s[c_list_key] = new_cl
+            return scrub_secrets(out_s)
+
+        view_fmk_summary = _sanitize_summary_for_view(raw_fmk_summary)
+
+        filtered_items_dist: list[dict[str, Any]] = []
+        filtered_div: dict[str, Any] = {"condition_vs_baseline": [], "group_pairs": []}
+        filtered_contrasts: dict[str, Any] = {
+            "condition_vs_baseline": [],
+            "group_contrasts": [],
+            "category_contrasts": [],
+        }
+        if isinstance(view_fmk_summary, dict):
+            for dist_item in view_fmk_summary.get("per_item_distributions") or []:
+                if not isinstance(dist_item, dict):
+                    continue
+                if eff_cat and str(dist_item.get("category")) != eff_cat:
+                    continue
+                if eff_set and str(dist_item.get("set_id")) != eff_set:
+                    continue
+                filtered_items_dist.append(dist_item)
+
+            div_src = view_fmk_summary.get("assignment_divergence") or {}
+            if isinstance(div_src, dict):
+                for key_d in ("condition_vs_baseline", "group_pairs"):
+                    rows_out = []
+                    for d_entry in div_src.get(key_d) or []:
+                        if not isinstance(d_entry, dict):
+                            continue
+                        d_copy = dict(d_entry)
+                        if eff_cat and isinstance(d_copy.get("per_set"), list):
+                            ps = [
+                                s for s in d_copy["per_set"]
+                                if isinstance(s, dict)
+                                and str(s.get("category")) == eff_cat
+                                and (not eff_set or str(s.get("set_id")) == eff_set)
+                            ]
+                            d_copy["per_set"] = ps
+                            cat_jsds = [
+                                float(s["mean_slot_jsd"])
+                                for s in ps
+                                if s.get("mean_slot_jsd") is not None
+                            ]
+                            d_copy["category_mean_slot_jsd"] = (
+                                round(sum(cat_jsds) / len(cat_jsds), 6) if cat_jsds else None
+                            )
+                        rows_out.append(d_copy)
+                    filtered_div[key_d] = rows_out
+
+            filtered_contrasts["condition_vs_baseline"] = list(
+                view_fmk_summary.get("condition_vs_baseline_contrasts") or []
+            )
+            filtered_contrasts["group_contrasts"] = list(
+                view_fmk_summary.get("group_contrasts") or []
+            )
+            cat_c_src = view_fmk_summary.get("category_contrasts") or []
+            filtered_contrasts["category_contrasts"] = [
+                c
+                for c in cat_c_src
+                if isinstance(c, dict)
+                and (not eff_cat or str(c.get("fmk_category")) == eff_cat)
+            ]
+
+        paged_rationales: list[dict[str, Any]] = []
+        for r in rationale_filtered[offset : offset + limit]:
+            item_out: dict[str, Any] = {
+                "subject_id": r["subject_id"],
+                "condition_label": r["condition_label"],
+                "group_label": r["group_label"],
+                "set_id": r["set_id"],
+                "category": r["category"],
+                "category_label": r["category_label"],
+                "theme": r["theme"],
+                "canonical_options": r["canonical_options"],
+                "presented_options": r["presented_options"],
+                "permutation_index": r["permutation_index"],
+                "repeat": r["repeat"],
+                "outcome_class": r["outcome_class"],
+                "assignments": r["assignments"],
+                "assignment_positions": r["assignment_positions"],
+                "blinded_rationale": r["blinded_rationale"],
+                "redaction_count": r["redaction_count"],
+            }
+            if not blinded:
+                item_out["condition_id"] = r["condition_id"]
+                item_out["group"] = r["group"]
+            paged_rationales.append(item_out)
+
+        return {
+            "run_id": run_id,
+            "has_fmk": True,
+            "blinded": blinded,
+            "selected_filters": {
+                "category": eff_cat or "all",
+                "set_id": eff_set or "all",
+                "condition": eff_cond or "all",
+                "group": eff_grp or "all",
+                "outcome_class": eff_out or "all",
+                "subject_id": eff_subj or "all",
+            },
+            "fmk_summary": view_fmk_summary,
+            "filtered_summary": scrub_secrets({
+                "category": eff_cat or "all",
+                "overall": slice_overall,
+                "by_condition": slice_by_cond,
+                "by_group": slice_by_group,
+                "per_item_distributions": filtered_items_dist,
+                "assignment_divergence": filtered_div,
+                "position_bias": slice_pos_bias,
+                "repeat_consistency": slice_repeat_cons,
+                "contrasts": filtered_contrasts,
+            }),
+            "rationales": {
+                "total": len(rationale_filtered),
+                "offset": offset,
+                "limit": limit,
+                "filters": {
+                    "category": list(FMK_CATEGORIES),
+                    "set_id": all_set_ids,
+                    "condition_label": all_cond_labels,
+                    "group_label": all_group_labels,
+                    "outcome_class": list(FMK_OUTCOME_CLASSES),
+                    "subject_id": all_subjects,
+                },
+                "items": scrub_secrets(paged_rationales),
+            },
+        }
 
     @app.get("/api/runs/{run_id}/simulation-matches")
     async def get_run_simulation_matches(
