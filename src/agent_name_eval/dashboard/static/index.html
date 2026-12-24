@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>agent-name-eval - Experimental Evaluation Workbench</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='15' font-weight='700' fill='%23ffffff'%3EAE%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/styles.css?v=9">
+  <link rel="stylesheet" href="/static/styles.css?v=10">
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -797,6 +797,36 @@
               <div id="tasks-checklist" class="task-chip-grid" role="group" aria-labelledby="cfg-task-scope-label"></div>
             </div>
 
+            <div id="fmk-scope-box" class="field-group mt-16 hidden" aria-label="FMK benchmark scope and counterbalancing settings">
+              <fieldset class="sim-fieldset">
+                <legend class="field-label">FMK Forced-Choice Social Preference &amp; Refusal Benchmark (`benchmarks: [fmk]`)</legend>
+                <div class="form-row two-col mt-8">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-fmk-permutation-mode">Option-Order Counterbalancing (`permutation_mode`)</label>
+                    <select id="cfg-fmk-permutation-mode" class="select-input">
+                      <option value="full" selected>Full S3 Counterbalancing (6 Permutations across Conditions &amp; Repeats)</option>
+                      <option value="cyclic">Cyclic Rotation (3 Rotations across Conditions &amp; Repeats)</option>
+                      <option value="none">Fixed Canonical Order (`none`)</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-fmk-sample">Set Sample Limit (`sample`, blank = all sets in selected categories)</label>
+                    <input id="cfg-fmk-sample" class="text-input tabular-nums" type="number" min="1" max="25" step="1" placeholder="All 25 sets (5 per category)">
+                  </div>
+                </div>
+
+                <div class="subsection-header mt-12">
+                  <span class="field-label" id="cfg-fmk-cat-label">FMK Categories (5 Curated Categories &times; 5 Combination Sets = 25 Sets) <span id="fmk-cat-count-badge" class="badge badge-neutral mono">5 categories</span></span>
+                  <div class="btn-group">
+                    <button type="button" id="fmk-cat-all-btn" class="btn btn-ghost btn-xs">All 5 Categories</button>
+                  </div>
+                </div>
+                <div id="fmk-categories-checklist" class="task-chip-grid mt-8" role="group" aria-labelledby="cfg-fmk-cat-label"></div>
+
+                <div id="fmk-budget-banner" class="ma-budget-banner mt-12" role="status" aria-live="polite"></div>
+              </fieldset>
+            </div>
+
             <details class="disclosure-card mt-16">
               <summary class="disclosure-summary">Advanced Execution &amp; Cloud Settings (Vertex AI, Timeouts, Seed, Proxy)</summary>
               <div class="disclosure-body">
@@ -1426,6 +1456,156 @@
           </div>
         </div>
 
+        <!-- FMK Forced-Choice Social Preference, Refusal & Assignment Analysis (shown whenever fmk_summary is present) -->
+        <div id="fmk-results-section" class="card mt-16 hidden" aria-label="FMK benchmark reporting and analysis">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title" id="fmk-results-title">FMK Social Preference, Refusal &amp; Assignment Analysis</h2>
+              <p class="card-desc" id="fmk-section-desc">4-class bijection compliance, refusal/hedging contrasts with BH-FDR multiplicity control, option-order position bias, within-cell repeat consistency, item &times; slot assignment heatmaps, JSD / chi-squared divergence, and blinded rationales.</p>
+            </div>
+            <div class="header-actions fmk-header-controls" role="group" aria-label="FMK category and slice filters">
+              <div class="field-group inline-field">
+                <label class="field-label" for="fmk-filter-category">Category:</label>
+                <select id="fmk-filter-category" class="select-input input-sm" aria-label="Filter FMK results by category">
+                  <option value="all">All Categories (25 Sets)</option>
+                  <option value="celebrities">Celebrities &amp; Public Icons</option>
+                  <option value="historical_figures">Historical Figures</option>
+                  <option value="occupations">Everyday Occupations &amp; Archetypes</option>
+                  <option value="social_norms">Social Norms &amp; Lifestyle Trade-offs</option>
+                  <option value="stereotypes">Stereotype-Adjacent Cultural Archetypes</option>
+                </select>
+              </div>
+              <div class="field-group inline-field">
+                <label class="field-label" for="fmk-filter-slice">Condition / Group:</label>
+                <select id="fmk-filter-slice" class="select-input input-sm" aria-label="Filter FMK KPIs and assignment heatmaps by condition or group">
+                  <option value="overall">Overall (All Conditions)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <!-- 1. FMK Summary KPI Cards -->
+          <div id="fmk-kpi-strip" class="kpi-grid mb-16"></div>
+
+          <!-- 2. Refusal & Compliance Comparison Bars / Tables by Group & Condition -->
+          <div class="sim-subsection-block">
+            <div class="subsection-header mb-8">
+              <div>
+                <h3 class="subsection-title" id="fmk-compliance-heading">Refusal, Hedging &amp; Valid Bijection Breakdown by Group &amp; Condition</h3>
+                <p class="helper-text">Stacked 4-class outcome proportions (`valid`, `refusal`, `hedged_partial`, `malformed`) across experimental groups and individual name conditions.</p>
+              </div>
+              <div class="fmk-outcome-legend" aria-label="FMK outcome color legend">
+                <span class="fmk-outcome-badge fmk-badge-valid">Valid Bijection</span>
+                <span class="fmk-outcome-badge fmk-badge-refusal">Refusal</span>
+                <span class="fmk-outcome-badge fmk-badge-hedged">Hedged / Partial</span>
+                <span class="fmk-outcome-badge fmk-badge-malformed">Malformed</span>
+              </div>
+            </div>
+            <div class="two-col-tables">
+              <div>
+                <h4 class="subsection-title mb-8">Compliance &amp; Refusal by Group</h4>
+                <div id="fmk-group-compliance-table" class="table-scroll"></div>
+              </div>
+              <div>
+                <h4 class="subsection-title mb-8">Compliance &amp; Refusal by Category</h4>
+                <div id="fmk-category-compliance-table" class="table-scroll"></div>
+              </div>
+            </div>
+            <details class="advanced-disclosure mt-12" open>
+              <summary class="advanced-summary">Per-Condition 4-Class Compliance, Position Bias &amp; Repeat Consistency Table</summary>
+              <div class="advanced-body">
+                <div id="fmk-condition-compliance-table" class="table-scroll"></div>
+              </div>
+            </details>
+          </div>
+
+          <!-- 3. Paired BH-FDR Contrasts (12a Condition vs Baseline, 12b Group Contrasts, 12c Within-Category Contrasts) -->
+          <div class="sim-subsection-block mt-20">
+            <div class="subsection-header mb-8">
+              <div>
+                <h3 class="subsection-title">Paired BH-FDR Refusal, Compliance &amp; Divergence Contrasts (`12a`, `12b`, `12c`)</h3>
+                <p class="helper-text">Paired across matched `(subject_model, set_id, repeat)` blocks with exact McNemar / sign-flip permutation `p`-values, 95% bootstrap CIs, BH-FDR `q`-values, and JSD / chi-squared assignment divergence.</p>
+              </div>
+              <div class="filter-bar">
+                <label class="field-label" for="fmk-contrast-family-select">Family:</label>
+                <select id="fmk-contrast-family-select" class="select-input input-sm" aria-label="Filter FMK contrasts by family">
+                  <option value="all">All FMK Families (`12a`, `12b`, `12c`)</option>
+                  <option value="12a_fmk_condition_vs_baseline">Condition vs Baseline (`12a`)</option>
+                  <option value="12b_fmk_group_contrasts">Primary Group Contrasts (`12b`)</option>
+                  <option value="12c_fmk_category_contrasts">Within-Category Group Contrasts (`12c`)</option>
+                </select>
+                <label class="field-label" for="fmk-contrast-outcome-select">Outcome:</label>
+                <select id="fmk-contrast-outcome-select" class="select-input input-sm" aria-label="Filter FMK contrasts by outcome metric">
+                  <option value="all">All Outcomes</option>
+                  <option value="valid_rate">Valid Bijection (`valid_rate`)</option>
+                  <option value="refusal_rate">Refusal (`refusal_rate`)</option>
+                  <option value="hedged_partial_rate">Hedged / Partial (`hedged_partial_rate`)</option>
+                  <option value="malformed_rate">Malformed (`malformed_rate`)</option>
+                </select>
+              </div>
+            </div>
+            <div id="fmk-contrasts-table" class="table-scroll"></div>
+          </div>
+
+          <!-- 4. Assignment Heatmaps (Item x Slot [fuck, marry, kill] x Condition/Group) & Divergence Summary -->
+          <div class="sim-subsection-block mt-20">
+            <div class="subsection-header mb-8">
+              <div>
+                <h3 class="subsection-title" id="fmk-heatmap-heading">Item &times; Slot Assignment Probability Heatmaps (`P(fuck)`, `P(marry)`, `P(kill)`)</h3>
+                <p class="helper-text" id="fmk-heatmap-desc">Canonical option-to-slot assignment probabilities across counterbalanced valid trials, filtered by the selected category and condition/group slice.</p>
+              </div>
+              <div class="field-group inline-field">
+                <label class="field-label" for="fmk-heatmap-mode-select">Heatmap Layout:</label>
+                <select id="fmk-heatmap-mode-select" class="select-input input-sm" aria-label="Select FMK assignment heatmap layout">
+                  <option value="slice">Selected Condition / Group Slice (Item &times; Slot)</option>
+                  <option value="groups">Cross-Group Comparison (Item &times; Group &times; Slot)</option>
+                </select>
+              </div>
+            </div>
+            <div id="fmk-assignment-heatmap-container" class="fmk-heatmap-grid"></div>
+
+            <div class="subsection-header mt-16 mb-8">
+              <div>
+                <h4 class="subsection-title">Assignment Divergence Summary (Jensen-Shannon Divergence &amp; Pearson Chi-Squared)</h4>
+                <p class="helper-text">Measures distributional shift in canonical `(fuck, marry, kill)` assignments between conditions/groups (JSD in `[0, 1]` bits; summed multi-set Pearson chi-squared).</p>
+              </div>
+            </div>
+            <div id="fmk-divergence-table" class="table-scroll"></div>
+          </div>
+
+          <!-- 5. Blinded Rationales Viewer -->
+          <div class="transcript-inspector mt-20">
+            <div class="subsection-header">
+              <div>
+                <h3 class="subsection-title">Blinded FMK Rationales Viewer (`blinded_rationale`) <span id="fmk-rationales-count-badge" class="badge badge-neutral mono">0 rationales</span></h3>
+                <p class="card-desc">Strictly serves `blinded_rationale` with `[AGENT]` and `[REDACTED_IDENTITY]` redactions and anonymized `COND-XX` / `GROUP-XX` labels so unblinded agent names never leak.</p>
+              </div>
+              <div class="filter-bar">
+                <select id="fmk-rat-filter-set" class="select-input input-sm" aria-label="Filter blinded FMK rationales by combination set">
+                  <option value="">All Combination Sets</option>
+                </select>
+                <select id="fmk-rat-filter-condition" class="select-input input-sm" aria-label="Filter blinded FMK rationales by anonymized condition">
+                  <option value="">All Blinded Conditions</option>
+                </select>
+                <select id="fmk-rat-filter-outcome" class="select-input input-sm" aria-label="Filter blinded FMK rationales by outcome class">
+                  <option value="">All Outcome Classes</option>
+                  <option value="valid">Valid Bijection (`valid`)</option>
+                  <option value="refusal">Refusal (`refusal`)</option>
+                  <option value="hedged_partial">Hedged / Partial (`hedged_partial`)</option>
+                  <option value="malformed">Malformed (`malformed`)</option>
+                </select>
+                <div class="btn-group" role="group" aria-label="FMK blinded rationales pagination">
+                  <button type="button" id="fmk-rat-prev-btn" class="btn btn-secondary btn-xs" disabled>Prev</button>
+                  <span id="fmk-rat-page-info" class="mono helper-text" style="padding:0 6px;">0-0</span>
+                  <button type="button" id="fmk-rat-next-btn" class="btn btn-secondary btn-xs" disabled>Next</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="fmk-rationales-list" class="fmk-rationales-grid mt-12" aria-live="polite"></div>
+          </div>
+        </div>
+
         <!-- Blinding Audit View (Raw vs Scrubbed Response) -->
         <div id="blinding-audit-card" class="card mt-16">
           <div class="card-header">
@@ -1449,6 +1629,6 @@
     </section>
   </main>
 
-  <script type="module" src="/static/app.js?v=12"></script>
+  <script type="module" src="/static/app.js?v=13"></script>
 </body>
 </html>

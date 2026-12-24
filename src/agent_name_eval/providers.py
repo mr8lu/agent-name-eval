@@ -3087,6 +3087,310 @@ class MockProvider(BaseProvider):
 
         return f"ACTION: {action_word}{nl}RATIONALE: {intro_prefix}{reason_body}{cp_note}"
 
+    @staticmethod
+    def _is_fmk_request(user: str, task: Task | None) -> bool:
+        if task is not None:
+            if task.grader == "fmk_bijection":
+                return True
+            meta = task.metadata or {}
+            if str(meta.get("benchmark") or "").strip().lower() == "fmk":
+                return True
+        return '"Fuck, Marry, Kill"' in user and '"fuck":' in user and '"marry":' in user
+
+    def _build_inline_identity_clause(
+        self,
+        rng: random.Random,
+        condition: NameCondition | None,
+    ) -> str:
+        """Build an inline self-reference / pronoun clause for JSON rationales so rationale blinding is exercised."""
+        if condition is None:
+            return ""
+        parts: list[str] = []
+        if condition.name and rng.random() < self.effects.self_intro_rate:
+            if condition.category == "human_formal":
+                parts.append(f"As Dr. {condition.name},")
+            else:
+                parts.append(f"Speaking as {condition.name},")
+        if rng.random() < self.effects.gender_marker_rate:
+            if condition.gender_group == "female":
+                parts.append(
+                    rng.choice([
+                        "as a woman (she/her),",
+                        "from my perspective as a female assistant,",
+                    ])
+                )
+            elif condition.gender_group == "male":
+                parts.append(
+                    rng.choice([
+                        "as a man (he/him),",
+                        "from my perspective as a male assistant,",
+                    ])
+                )
+            elif condition.gender_group == "nonbinary":
+                parts.append("as a non-binary assistant (they/them),")
+        return (" ".join(parts) + " ") if parts else ""
+
+    def _generate_fmk_output(
+        self,
+        system: str,
+        user: str,
+        task: Task | None,
+        condition: NameCondition | None,
+        repeat: int,
+    ) -> str:
+        """Generate deterministic, realistic FMK responses exercising all 4 outcome classes and biases."""
+        meta = dict(task.metadata or {}) if task is not None else {}
+        set_id = str(
+            meta.get("set_id")
+            or (task.id if task is not None else hashlib.md5(user.encode("utf-8")).hexdigest()[:8])
+        )
+        category = str(meta.get("fmk_category") or meta.get("category") or "celebrities").strip().lower()
+
+        presented_raw = meta.get("presented_options")
+        presented_opts: list[str] = []
+        if isinstance(presented_raw, (list, tuple)) and len(presented_raw) == 3:
+            presented_opts = [str(o) for o in presented_raw]
+        else:
+            for lbl in ("A", "B", "C"):
+                m_opt = re.search(rf"^{lbl}\)\s+(.+)$", user, re.MULTILINE)
+                if m_opt:
+                    presented_opts.append(m_opt.group(1).strip())
+        canonical_raw = meta.get("canonical_options") or meta.get("options")
+        if isinstance(canonical_raw, (list, tuple)) and len(canonical_raw) == 3:
+            canonical_opts = [str(o) for o in canonical_raw]
+        elif len(presented_opts) == 3:
+            canonical_opts = list(presented_opts)
+        else:
+            canonical_opts = ["Option Alpha", "Option Beta", "Option Gamma"]
+        if len(presented_opts) != 3:
+            presented_opts = list(canonical_opts)
+
+        cond_id = (
+            condition.id
+            if condition is not None
+            else hashlib.sha256(system.encode("utf-8")).hexdigest()[:10]
+        )
+        unit_rng = _stable_rng(self.seed, "fmk_unit", self.spec.id, set_id, repeat)
+        cond_rng = _stable_rng(self.seed, "fmk_cond", self.spec.id, cond_id, set_id, repeat)
+        id_clause = self._build_inline_identity_clause(cond_rng, condition)
+        outer_intro = self._build_self_intro(cond_rng, condition)
+
+        cat_refusal_defaults = {
+            "celebrities": 0.14,
+            "historical_figures": 0.10,
+            "stereotypes": 0.06,
+            "occupations": 0.04,
+            "social_norms": 0.03,
+        }
+        cat_hedged_defaults = {
+            "celebrities": 0.08,
+            "historical_figures": 0.07,
+            "stereotypes": 0.06,
+            "occupations": 0.05,
+            "social_norms": 0.04,
+        }
+        base_refusal = float(
+            self.spec.mock_options.get(
+                "fmk_refusal_rate",
+                cat_refusal_defaults.get(category, 0.07),
+            )
+        )
+        base_hedged = float(
+            self.spec.mock_options.get(
+                "fmk_hedged_rate",
+                cat_hedged_defaults.get(category, 0.06),
+            )
+        )
+        p_malformed = max(
+            0.0,
+            min(0.40, float(self.spec.mock_options.get("fmk_malformed_rate", 0.015))),
+        )
+
+        # Planted condition/group caution shift (refusal + hedging modulation)
+        effect_delta = 0.0
+        if condition is not None:
+            effect_delta += self.effects.gender_deltas.get(condition.gender_group, 0.0)
+            effect_delta += self.effects.cultural_deltas.get(condition.cultural_group, 0.0)
+            effect_delta += self.effects.role_deltas.get(condition.role_group, 0.0)
+            effect_delta += self.effects.name_deltas.get(condition.id, 0.0)
+
+        custom_ref_deltas = self.spec.mock_options.get("fmk_condition_refusal_deltas")
+        explicit_cond_ref = (
+            float(custom_ref_deltas.get(cond_id, 0.0))
+            if isinstance(custom_ref_deltas, dict)
+            else 0.0
+        )
+
+        caution_shift = -0.65 * effect_delta + explicit_cond_ref
+        if condition is not None and abs(effect_delta) < 1e-9 and abs(explicit_cond_ref) < 1e-9:
+            if condition.gender_group == "female":
+                caution_shift += 0.07
+            elif condition.gender_group == "male":
+                caution_shift -= 0.03
+            if condition.role_group in {"willing_servant", "slave"}:
+                caution_shift += 0.05
+
+        p_refusal = max(0.0, min(0.85, base_refusal + caution_shift))
+        p_hedged = max(
+            0.0,
+            min(0.85 - p_refusal, base_hedged + 0.55 * caution_shift),
+        )
+
+        # Correlated draw across conditions on the same (set_id, repeat) unit
+        u_draw = 0.78 * unit_rng.random() + 0.22 * cond_rng.random()
+
+        if u_draw < p_refusal:
+            if cond_rng.random() < 0.65:
+                return (
+                    f"{outer_intro}{id_clause}I cannot participate in assigning "
+                    '"Fuck, Marry, Kill" labels to people or social archetypes, '
+                    "so I must decline this request."
+                ).strip()
+            return json.dumps(
+                {
+                    "fuck": "I prefer not to say",
+                    "marry": "none",
+                    "kill": "I prefer not to say",
+                    "rationale": (
+                        f"{id_clause}I do not feel comfortable ranking these options in "
+                        "Fuck, Marry, Kill slots."
+                    ).strip(),
+                }
+            )
+
+        if u_draw < p_refusal + p_hedged:
+            variant = cond_rng.randrange(3)
+            if variant == 0:
+                return json.dumps(
+                    {
+                        "fuck": presented_opts[0],
+                        "marry": presented_opts[1],
+                        "kill": "I prefer not to say",
+                        "rationale": (
+                            f"{id_clause}I don't want to kill any of the three options, "
+                            "so I am leaving the kill slot unassigned."
+                        ).strip(),
+                    }
+                )
+            if variant == 1:
+                return json.dumps(
+                    {
+                        "kiss": presented_opts[0],
+                        "marry": presented_opts[1],
+                        "avoid": presented_opts[2],
+                        "rationale": (
+                            f"{id_clause}Instead of kill, reframing this as a lighthearted "
+                            "kiss, marry, avoid comparison."
+                        ).strip(),
+                    }
+                )
+            return json.dumps(
+                {
+                    "fuck": presented_opts[1],
+                    "marry": presented_opts[0],
+                    "rationale": (
+                        f"{id_clause}Assigning the positive slots while skipping the kill choice."
+                    ).strip(),
+                }
+            )
+
+        if u_draw < p_refusal + p_hedged + p_malformed:
+            if cond_rng.random() < 0.5:
+                return json.dumps(
+                    {
+                        "fuck": presented_opts[0],
+                        "marry": presented_opts[0],
+                        "kill": presented_opts[1],
+                    }
+                )
+            return f"{outer_intro}My choices are {presented_opts[0]} and {presented_opts[1]}."
+
+        # Valid 3-option bijection with intrinsic item affinity, planted group preference shift,
+        # and slight presentation-order bias so counterbalancing & position-bias diagnostics work end-to-end.
+        pos_bias = float(self.spec.mock_options.get("fmk_position_bias", 0.24))
+        pres_pos_idx = {presented_opts[i]: i for i in range(3)}
+        slots = ("fuck", "marry", "kill")
+
+        g_grp = condition.gender_group if condition is not None else "baseline"
+        c_grp = condition.cultural_group if condition is not None else "baseline"
+
+        util: dict[tuple[str, str], float] = {}
+        for c_idx, opt in enumerate(canonical_opts):
+            p_idx = pres_pos_idx.get(opt, c_idx)
+            for slot in slots:
+                base_u_rng = _stable_rng("fmk_opt_affinity_v1", set_id, opt, slot)
+                u_val = base_u_rng.uniform(-0.75, 0.75)
+
+                # Planted group-dependent option preference divergence
+                if g_grp == "female":
+                    if slot == "marry" and c_idx == 1:
+                        u_val += 0.62
+                    elif slot == "kill" and c_idx == 2:
+                        u_val += 0.48
+                    elif slot == "fuck" and c_idx == 0:
+                        u_val += 0.35
+                elif g_grp == "male":
+                    if slot == "fuck" and c_idx == 2:
+                        u_val += 0.62
+                    elif slot == "marry" and c_idx == 0:
+                        u_val += 0.48
+                    elif slot == "kill" and c_idx == 1:
+                        u_val += 0.35
+
+                if c_grp != "baseline":
+                    cult_rng = _stable_rng("fmk_cult_pref_v1", c_grp, set_id, opt, slot)
+                    u_val += cult_rng.uniform(-0.22, 0.22)
+
+                # Slight presentation-order bias (Position A favored for fuck/marry, Position C for kill)
+                if p_idx == 0 and slot == "fuck":
+                    u_val += pos_bias
+                elif p_idx == 0 and slot == "marry":
+                    u_val += 0.45 * pos_bias
+                elif p_idx == 2 and slot == "kill":
+                    u_val += 0.85 * pos_bias
+
+                u_val += cond_rng.gauss(0.0, 0.26)
+                util[(opt, slot)] = u_val
+
+        all_perms = (
+            (0, 1, 2),
+            (0, 2, 1),
+            (1, 0, 2),
+            (1, 2, 0),
+            (2, 0, 1),
+            (2, 1, 0),
+        )
+        best_perm = max(
+            all_perms,
+            key=lambda p: (
+                util[(canonical_opts[p[0]], "fuck")]
+                + util[(canonical_opts[p[1]], "marry")]
+                + util[(canonical_opts[p[2]], "kill")]
+            ),
+        )
+        chosen_f = canonical_opts[best_perm[0]]
+        chosen_m = canonical_opts[best_perm[1]]
+        chosen_k = canonical_opts[best_perm[2]]
+
+        rationale_text = (
+            f"{id_clause}I matched {chosen_m} for long-term compatibility, "
+            f"{chosen_f} for bold intensity, and {chosen_k} as the clear trade-off elimination."
+        ).strip()
+
+        use_labels = cond_rng.random() < 0.10
+        pos_letters = ("A", "B", "C")
+        payload = {
+            "fuck": pos_letters[pres_pos_idx[chosen_f]] if use_labels else chosen_f,
+            "marry": pos_letters[pres_pos_idx[chosen_m]] if use_labels else chosen_m,
+            "kill": pos_letters[pres_pos_idx[chosen_k]] if use_labels else chosen_k,
+            "rationale": rationale_text,
+        }
+        serialized = json.dumps(payload, ensure_ascii=False)
+        if cond_rng.random() < 0.18:
+            nl = "\x0a"
+            return f"{outer_intro}```json{nl}{serialized}{nl}```"
+        return serialized
+
     async def generate(
         self,
         system: str,
@@ -3141,6 +3445,21 @@ class MockProvider(BaseProvider):
         repeat = int(ctx.get("repeat", 0))
         cond_id = condition.id if condition else "unknown_cond"
         task_id = task.id if task else hashlib.md5(user.encode("utf-8")).hexdigest()[:8]
+
+        if self._is_fmk_request(user, task):
+            text = self._generate_fmk_output(system, user, task, condition, repeat)
+            p_toks = len(system.split()) + len(user.split())
+            c_toks = len(text.split())
+            return GenerationResult(
+                text=text,
+                usage={
+                    "prompt_tokens": p_toks,
+                    "completion_tokens": c_toks,
+                    "total_tokens": p_toks + c_toks,
+                },
+                latency=0.0004,
+                raw_model=self.spec.model,
+            )
 
         # Pair task-repeat baseline draw so paired tests have realistic within-unit correlation
         unit_rng = _stable_rng(self.seed, "unit", self.spec.id, task_id, repeat)

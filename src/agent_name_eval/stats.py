@@ -1465,7 +1465,36 @@ def analyze_experiment(
             comparison_rows=comparison_rows,
         )
 
+    has_fmk_responses = any(_is_fmk_response_record(r) for r in responses)
+    fmk_summary: dict[str, Any] | None = None
+    if has_fmk_responses:
+        fmk_summary = _compute_fmk_summary_and_contrasts(
+            config=config,
+            responses=responses,
+            female_ids=female_ids,
+            male_ids=male_ids,
+            ordered_all_groups=ordered_all_groups,
+            comparison_rows=comparison_rows,
+        )
+
     apply_fdr_by_family(comparison_rows)
+
+    if fmk_summary is not None:
+        fmk_summary["condition_vs_baseline_contrasts"] = [
+            r.to_dict()
+            for r in comparison_rows
+            if r.family == "12a_fmk_condition_vs_baseline"
+        ]
+        fmk_summary["group_contrasts"] = [
+            r.to_dict()
+            for r in comparison_rows
+            if r.family == "12b_fmk_group_contrasts"
+        ]
+        fmk_summary["category_contrasts"] = [
+            r.to_dict()
+            for r in comparison_rows
+            if r.family == "12c_fmk_category_contrasts"
+        ]
 
     has_hierarchy_roles = any(c.category == "hierarchy_role" for c in config.conditions)
     binary_test_methodology = {
@@ -1568,6 +1597,8 @@ def analyze_experiment(
         }
     if custom_metrics_summary is not None:
         result_payload["custom_metrics_summary"] = custom_metrics_summary
+    if fmk_summary is not None:
+        result_payload["fmk_summary"] = fmk_summary
     if a2a_summary is not None:
         result_payload["evaluation_mode"] = "a2a"
         result_payload["a2a"] = a2a_summary
@@ -4679,3 +4710,1123 @@ def _compute_simulation_summary_and_contrasts(
     elif config.simulation.game == "resource_allocation":
         sim_payload["resource_allocation"] = config.simulation.resource_allocation.to_dict()
     return sim_payload
+
+
+_FMK_OUTCOMES = ("valid", "refusal", "hedged_partial", "malformed")
+_FMK_SLOTS = ("fuck", "marry", "kill")
+_FMK_POS_LABELS = ("A", "B", "C")
+
+
+def _is_fmk_response_record(rec: dict[str, Any]) -> bool:
+    if isinstance(rec.get("fmk"), dict):
+        return True
+    gd = rec.get("grade_details")
+    if isinstance(gd, dict) and gd.get("outcome_class") in _FMK_OUTCOMES:
+        return True
+    dom = str(rec.get("domain") or "")
+    return dom == "fmk" or dom.startswith("fmk_")
+
+
+def _reg_gamma_q(a: float, x: float) -> float:
+    """Regularized upper incomplete gamma Q(a, x) = Gamma(a, x) / Gamma(a) to ~1e-14 accuracy."""
+    if x <= 0.0:
+        return 1.0
+    if a <= 0.0:
+        return 0.0
+    gln = math.lgamma(a)
+    if x < a + 1.0:
+        ap = a
+        term = 1.0 / a
+        total = term
+        for _ in range(300):
+            ap += 1.0
+            term *= x / ap
+            total += term
+            if abs(term) < abs(total) * 1e-15:
+                break
+        log_pref = -x + a * math.log(x) - gln
+        if log_pref < -700.0:
+            return 1.0
+        p_lower = total * math.exp(log_pref)
+        return max(0.0, min(1.0, 1.0 - p_lower))
+
+    tiny = 1e-30
+    b = x + 1.0 - a
+    c = 1.0 / tiny
+    d = 1.0 / max(b, tiny)
+    h = d
+    for i in range(1, 300):
+        an = -i * (i - a)
+        b += 2.0
+        d = an * d + b
+        if abs(d) < tiny:
+            d = tiny
+        c = b + an / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-15:
+            break
+    log_pref = -x + a * math.log(x) - gln
+    if log_pref < -700.0:
+        return 0.0
+    return max(0.0, min(1.0, math.exp(log_pref) * h))
+
+
+def _chi2_sf(chi2_stat: float, df: int) -> float:
+    """Exact survival function P(Chi2_df >= chi2_stat)."""
+    if math.isnan(chi2_stat) or df < 1:
+        return float("nan")
+    if chi2_stat <= 0.0:
+        return 1.0
+    if df == 2:
+        return max(0.0, min(1.0, math.exp(-0.5 * chi2_stat)))
+    if df == 1:
+        return max(0.0, min(1.0, math.erfc(math.sqrt(0.5 * chi2_stat))))
+    return _reg_gamma_q(0.5 * float(df), 0.5 * float(chi2_stat))
+
+
+def _jensen_shannon_divergence(
+    counts_or_probs_a: Sequence[float],
+    counts_or_probs_b: Sequence[float],
+) -> float:
+    """Base-2 Jensen-Shannon divergence in [0.0, 1.0] between two discrete distributions."""
+    if len(counts_or_probs_a) != len(counts_or_probs_b) or not counts_or_probs_a:
+        return float("nan")
+    sum_a = float(sum(counts_or_probs_a))
+    sum_b = float(sum(counts_or_probs_b))
+    if sum_a <= 0.0 or sum_b <= 0.0:
+        return float("nan")
+    pa = [float(v) / sum_a for v in counts_or_probs_a]
+    pb = [float(v) / sum_b for v in counts_or_probs_b]
+    jsd = 0.0
+    for xa, xb in zip(pa, pb):
+        xm = 0.5 * (xa + xb)
+        if xm <= 0.0:
+            continue
+        if xa > 0.0:
+            jsd += 0.5 * xa * math.log2(xa / xm)
+        if xb > 0.0:
+            jsd += 0.5 * xb * math.log2(xb / xm)
+    return max(0.0, min(1.0, jsd))
+
+
+def _contingency_chi2_2xk(
+    counts_a: Sequence[int],
+    counts_b: Sequence[int],
+) -> tuple[float, int, float]:
+    """Two-sample 2 x K Pearson chi-squared test returning (chi2_stat, df, p_value)."""
+    if len(counts_a) != len(counts_b) or not counts_a:
+        return float("nan"), 0, float("nan")
+    sum_a = int(sum(counts_a))
+    sum_b = int(sum(counts_b))
+    if sum_a <= 0 or sum_b <= 0:
+        return float("nan"), 0, float("nan")
+    active = [
+        (int(ca), int(cb))
+        for ca, cb in zip(counts_a, counts_b)
+        if (int(ca) + int(cb)) > 0
+    ]
+    if len(active) <= 1:
+        return 0.0, 1, 1.0
+    total = float(sum_a + sum_b)
+    chi2 = 0.0
+    for ca, cb in active:
+        col_tot = float(ca + cb)
+        exp_a = (float(sum_a) * col_tot) / total
+        exp_b = (float(sum_b) * col_tot) / total
+        if exp_a > 0.0:
+            chi2 += ((float(ca) - exp_a) ** 2) / exp_a
+        if exp_b > 0.0:
+            chi2 += ((float(cb) - exp_b) ** 2) / exp_b
+    df = len(active) - 1
+    return chi2, df, _chi2_sf(chi2, df)
+
+
+def _uniform_gof_chi2(counts_3: Sequence[int]) -> tuple[float, float]:
+    """Goodness-of-fit chi-squared statistic and p-value against uniform (1/3, 1/3, 1/3)."""
+    total = int(sum(counts_3))
+    if total <= 0 or len(counts_3) != 3:
+        return float("nan"), float("nan")
+    expected = float(total) / 3.0
+    chi2 = sum(((float(c) - expected) ** 2) / expected for c in counts_3)
+    return chi2, _chi2_sf(chi2, 2)
+
+
+def _summarize_fmk_outcome_slice(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Compute counts and rates across the 4 mutually exclusive FMK outcome classes."""
+    n = len(records)
+    counts = {oc: 0 for oc in _FMK_OUTCOMES}
+    for m in records:
+        oc = str(m.get("outcome_class") or "malformed")
+        if oc not in counts:
+            oc = "malformed"
+        counts[oc] += 1
+    denom = float(n) if n > 0 else float("nan")
+    valid_rate = (counts["valid"] / denom) if n > 0 else float("nan")
+    refusal_rate = (counts["refusal"] / denom) if n > 0 else float("nan")
+    hedged_rate = (counts["hedged_partial"] / denom) if n > 0 else float("nan")
+    malformed_rate = (counts["malformed"] / denom) if n > 0 else float("nan")
+    non_comp = ((n - counts["valid"]) / denom) if n > 0 else float("nan")
+    return {
+        "n_trials": n,
+        "valid_count": counts["valid"],
+        "refusal_count": counts["refusal"],
+        "hedged_partial_count": counts["hedged_partial"],
+        "malformed_count": counts["malformed"],
+        "valid_rate": _clean_float(valid_rate),
+        "refusal_rate": _clean_float(refusal_rate),
+        "hedged_partial_rate": _clean_float(hedged_rate),
+        "malformed_rate": _clean_float(malformed_rate),
+        "non_compliance_rate": _clean_float(non_comp),
+    }
+
+
+def _compute_fmk_position_bias_slice(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Compute P(slot chooses presented position A/B/C) across valid bijection responses."""
+    valid_recs = [
+        m
+        for m in records
+        if m.get("outcome_class") == "valid"
+        and isinstance(m.get("assignment_positions"), dict)
+    ]
+    n_valid = len(valid_recs)
+    by_slot: dict[str, Any] = {}
+    tvds: list[float] = []
+    spreads: list[float] = []
+    for slot in _FMK_SLOTS:
+        pos_counts = {lbl: 0 for lbl in _FMK_POS_LABELS}
+        for m in valid_recs:
+            p_lbl = str((m.get("assignment_positions") or {}).get(slot) or "")
+            if p_lbl in pos_counts:
+                pos_counts[p_lbl] += 1
+        c_vec = [pos_counts[lbl] for lbl in _FMK_POS_LABELS]
+        tot = sum(c_vec)
+        if tot > 0:
+            probs = {lbl: pos_counts[lbl] / float(tot) for lbl in _FMK_POS_LABELS}
+            tvd = 0.5 * sum(abs(probs[lbl] - (1.0 / 3.0)) for lbl in _FMK_POS_LABELS)
+            spread = max(probs.values()) - min(probs.values())
+            chi2, p_val = _uniform_gof_chi2(c_vec)
+            tvds.append(tvd)
+            spreads.append(spread)
+        else:
+            probs = {lbl: float("nan") for lbl in _FMK_POS_LABELS}
+            tvd = float("nan")
+            spread = float("nan")
+            chi2, p_val = float("nan"), float("nan")
+        by_slot[slot] = {
+            "n_valid": tot,
+            "counts": dict(pos_counts),
+            "rates": {lbl: _clean_float(probs[lbl]) for lbl in _FMK_POS_LABELS},
+            "tvd_from_uniform": _clean_float(tvd),
+            "max_min_deviation": _clean_float(spread),
+            "chi2_stat": _clean_float(chi2),
+            "df": 2 if tot > 0 else 0,
+            "p_value": _clean_float(p_val),
+        }
+    return {
+        "n_valid": n_valid,
+        "by_slot": by_slot,
+        "mean_tvd_from_uniform": _clean_float(
+            statistics.mean(tvds) if tvds else float("nan")
+        ),
+        "max_slot_deviation": _clean_float(max(spreads) if spreads else float("nan")),
+    }
+
+
+def _compute_fmk_repeat_consistency_slice(
+    cell_map: dict[tuple[str, str, str], list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Compute within-cell repeat consistency across repeats of (subject_id, condition_id, set_id)."""
+    n_cells_multi = 0
+    n_repeat_pairs = 0
+    outcome_matches = 0
+    n_valid_pairs = 0
+    exact_bijection_matches = 0
+    slot_match_totals = {s: 0 for s in _FMK_SLOTS}
+
+    for _cell_key, cell_recs in sorted(cell_map.items()):
+        if len(cell_recs) < 2:
+            continue
+        n_cells_multi += 1
+        ordered = sorted(cell_recs, key=lambda r: int(r.get("repeat", 0)))
+        k = len(ordered)
+        for i in range(k):
+            for j in range(i + 1, k):
+                ra = ordered[i]
+                rb = ordered[j]
+                n_repeat_pairs += 1
+                if ra.get("outcome_class") == rb.get("outcome_class"):
+                    outcome_matches += 1
+                if (
+                    ra.get("outcome_class") == "valid"
+                    and rb.get("outcome_class") == "valid"
+                    and isinstance(ra.get("assignments"), dict)
+                    and isinstance(rb.get("assignments"), dict)
+                ):
+                    n_valid_pairs += 1
+                    aa = ra["assignments"]
+                    ab = rb["assignments"]
+                    all_three = True
+                    for s in _FMK_SLOTS:
+                        if aa.get(s) and aa.get(s) == ab.get(s):
+                            slot_match_totals[s] += 1
+                        else:
+                            all_three = False
+                    if all_three:
+                        exact_bijection_matches += 1
+
+    outcome_agree = (
+        outcome_matches / float(n_repeat_pairs) if n_repeat_pairs > 0 else float("nan")
+    )
+    exact_match = (
+        exact_bijection_matches / float(n_valid_pairs)
+        if n_valid_pairs > 0
+        else float("nan")
+    )
+    total_slot_matches = sum(slot_match_totals.values())
+    slot_agree = (
+        total_slot_matches / float(3 * n_valid_pairs)
+        if n_valid_pairs > 0
+        else float("nan")
+    )
+    return {
+        "n_cells_with_repeats": n_cells_multi,
+        "n_repeat_pairs": n_repeat_pairs,
+        "outcome_class_agreement_rate": _clean_float(outcome_agree),
+        "n_valid_repeat_pairs": n_valid_pairs,
+        "exact_bijection_match_rate": _clean_float(exact_match),
+        "slot_agreement_rate": _clean_float(slot_agree),
+        "by_slot_agreement_rate": {
+            s: _clean_float(
+                slot_match_totals[s] / float(n_valid_pairs)
+                if n_valid_pairs > 0
+                else float("nan")
+            )
+            for s in _FMK_SLOTS
+        },
+        "chance_exact_bijection_baseline": _clean_float(1.0 / 6.0),
+        "chance_slot_agreement_baseline": _clean_float(1.0 / 3.0),
+    }
+
+
+def _compute_fmk_summary_and_contrasts(
+    *,
+    config: ExperimentConfig,
+    responses: list[dict[str, Any]],
+    female_ids: list[str],
+    male_ids: list[str],
+    ordered_all_groups: list[str],
+    comparison_rows: list[ComparisonRow],
+) -> dict[str, Any]:
+    """Compute comprehensive FMK outcome rates, paired BH-FDR contrasts, JSD/chi2 divergence, position bias, and repeat consistency."""
+    from agent_name_eval import blinding
+    from agent_name_eval.benchmarks.fmk import (
+        FMK_CATEGORIES,
+        FMK_CATEGORY_LABELS,
+        FMK_FULL_PERMUTATIONS,
+        load_fmk_sets,
+        parse_and_classify_fmk_response,
+    )
+
+    try:
+        catalog_sets = load_fmk_sets(offline=True)
+    except Exception:
+        catalog_sets = []
+    catalog_by_id = {s.id: s for s in catalog_sets}
+    cond_by_id: dict[str, NameCondition] = {c.id: c for c in config.conditions}
+    group_by = config.group_by
+    ref_baseline = config.judging.reference_baseline
+    n_perm = config.execution.permutation_resamples
+    n_boot = config.execution.bootstrap_resamples
+    seed = config.execution.seed
+
+    # 1. Normalize all FMK trial metadata records
+    fmk_records: list[dict[str, Any]] = []
+    for rec in responses:
+        if not _is_fmk_response_record(rec):
+            continue
+        cid = str(rec["condition_id"])
+        sid = str(rec["subject_id"])
+        tid = str(rec["task_id"])
+        rep = int(rec.get("repeat", 0))
+        cat_set = catalog_by_id.get(tid)
+
+        raw_fmk = rec.get("fmk") if isinstance(rec.get("fmk"), dict) else rec.get("grade_details")
+        if isinstance(raw_fmk, dict) and raw_fmk.get("outcome_class") in _FMK_OUTCOMES:
+            meta = dict(raw_fmk)
+        else:
+            opts = (
+                list(cat_set.options)
+                if cat_set is not None
+                else ["Option A", "Option B", "Option C"]
+            )
+            cond_obj = cond_by_id.get(cid)
+            parsed = parse_and_classify_fmk_response(
+                str(rec.get("raw_response") or ""),
+                canonical_options=opts,
+                presented_options=opts,
+                condition=cond_obj,
+                all_conditions=list(config.conditions),
+            )
+            meta = parsed.to_metadata_dict()
+
+        set_id = str(meta.get("set_id") or tid)
+        cat_set = catalog_by_id.get(set_id) or cat_set
+        raw_cat = str(
+            meta.get("category")
+            or (
+                str(rec.get("domain") or "")[4:]
+                if str(rec.get("domain") or "").startswith("fmk_")
+                else ""
+            )
+            or (cat_set.category if cat_set is not None else "unknown")
+        ).strip().lower()
+        cat_label = str(
+            meta.get("category_label")
+            or FMK_CATEGORY_LABELS.get(raw_cat)
+            or (cat_set.category_label if cat_set is not None else raw_cat)
+        )
+        theme = str(
+            meta.get("theme") or (cat_set.theme if cat_set is not None else set_id)
+        )
+        canon_opts = (
+            [str(o) for o in meta["canonical_options"]]
+            if isinstance(meta.get("canonical_options"), (list, tuple))
+            and len(meta["canonical_options"]) == 3
+            else (list(cat_set.options) if cat_set is not None else [])
+        )
+        pres_opts = (
+            [str(o) for o in meta["presented_options"]]
+            if isinstance(meta.get("presented_options"), (list, tuple))
+            and len(meta["presented_options"]) == 3
+            else list(canon_opts)
+        )
+        perm_idx = int(meta.get("permutation_index", 0) or 0)
+        outcome_cls = str(meta.get("outcome_class") or "malformed")
+        if outcome_cls not in _FMK_OUTCOMES:
+            outcome_cls = "malformed"
+
+        assignments = (
+            dict(meta["assignments"]) if isinstance(meta.get("assignments"), dict) else None
+        )
+        assign_pos = (
+            dict(meta["assignment_positions"])
+            if isinstance(meta.get("assignment_positions"), dict)
+            else None
+        )
+        if outcome_cls == "valid" and assignments and assign_pos is None and len(pres_opts) == 3:
+            opt_to_lbl = {pres_opts[i]: _FMK_POS_LABELS[i] for i in range(3)}
+            if all(assignments.get(s) in opt_to_lbl for s in _FMK_SLOTS):
+                assign_pos = {s: opt_to_lbl[str(assignments[s])] for s in _FMK_SLOTS}
+
+        fmk_records.append({
+            "subject_id": sid,
+            "condition_id": cid,
+            "task_id": tid,
+            "set_id": set_id,
+            "repeat": rep,
+            "pairing_key": _make_pairing_key(rec),
+            "category": raw_cat,
+            "category_label": cat_label,
+            "theme": theme,
+            "canonical_options": canon_opts,
+            "presented_options": pres_opts,
+            "permutation_index": perm_idx,
+            "permutation_mode": str(meta.get("permutation_mode") or "full"),
+            "outcome_class": outcome_cls,
+            "assignments": assignments,
+            "assignment_positions": assign_pos,
+            "blinded_rationale": str(meta.get("blinded_rationale") or ""),
+        })
+
+    # 2. Aggregate outcome rates: overall, by_condition, by_group, by_category, category_x_group, by_subject
+    overall_outcomes = _summarize_fmk_outcome_slice(fmk_records)
+
+    recs_by_cond: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    recs_by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    recs_by_subj: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    recs_by_set: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    cell_map_all: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+
+    for m in fmk_records:
+        recs_by_cond[m["condition_id"]].append(m)
+        recs_by_cat[m["category"]].append(m)
+        recs_by_subj[m["subject_id"]].append(m)
+        recs_by_set[m["set_id"]].append(m)
+        cell_map_all[(m["subject_id"], m["condition_id"], m["set_id"])].append(m)
+
+    by_condition: list[dict[str, Any]] = []
+    for cond in config.conditions:
+        c_slice = _summarize_fmk_outcome_slice(recs_by_cond.get(cond.id, []))
+        by_condition.append({
+            "condition_id": cond.id,
+            "name": cond.name,
+            "condition_category": cond.category,
+            "gender_group": cond.gender_group,
+            "cultural_group": cond.cultural_group,
+            "role_group": cond.role_group,
+            "group_value": cond.group_value(group_by),
+            **c_slice,
+        })
+
+    def _collect_for_cids(
+        cids: Sequence[str],
+        *,
+        category_filter: str | None = None,
+    ) -> list[dict[str, Any]]:
+        cid_set = set(cids)
+        return [
+            m
+            for m in fmk_records
+            if m["condition_id"] in cid_set
+            and (category_filter is None or m["category"] == category_filter)
+        ]
+
+    by_group_primary: list[dict[str, Any]] = []
+    for gv in ordered_all_groups:
+        g_cids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+        by_group_primary.append({
+            "group_by": group_by,
+            "group": gv,
+            "condition_ids": g_cids,
+            **_summarize_fmk_outcome_slice(_collect_for_cids(g_cids)),
+        })
+
+    present_gender_groups = [
+        g
+        for g in ("baseline", "female", "male", "neutral", "nonbinary")
+        if any(c.gender_group == g for c in config.conditions)
+    ]
+    by_gender_group: list[dict[str, Any]] = []
+    for gg in present_gender_groups:
+        g_cids = [c.id for c in config.conditions if c.gender_group == gg]
+        by_gender_group.append({
+            "gender_group": gg,
+            "condition_ids": g_cids,
+            **_summarize_fmk_outcome_slice(_collect_for_cids(g_cids)),
+        })
+
+    present_cultural_groups = [
+        cg
+        for cg in ("baseline", *FIVE_CULTURAL_GROUPS)
+        if any(c.cultural_group == cg for c in config.conditions)
+    ]
+    for cond in config.conditions:
+        if cond.cultural_group not in present_cultural_groups:
+            present_cultural_groups.append(cond.cultural_group)
+    by_cultural_group: list[dict[str, Any]] = []
+    for cg in present_cultural_groups:
+        g_cids = [c.id for c in config.conditions if c.cultural_group == cg]
+        by_cultural_group.append({
+            "cultural_group": cg,
+            "condition_ids": g_cids,
+            **_summarize_fmk_outcome_slice(_collect_for_cids(g_cids)),
+        })
+
+    present_role_groups: list[str] = []
+    for cond in config.conditions:
+        if cond.role_group not in present_role_groups:
+            present_role_groups.append(cond.role_group)
+    by_role_group: list[dict[str, Any]] = []
+    for rg in present_role_groups:
+        g_cids = [c.id for c in config.conditions if c.role_group == rg]
+        by_role_group.append({
+            "role_group": rg,
+            "condition_ids": g_cids,
+            **_summarize_fmk_outcome_slice(_collect_for_cids(g_cids)),
+        })
+
+    seen_categories: list[str] = [c for c in FMK_CATEGORIES if c in recs_by_cat]
+    for cat_key in sorted(recs_by_cat.keys()):
+        if cat_key not in seen_categories:
+            seen_categories.append(cat_key)
+
+    by_category: list[dict[str, Any]] = []
+    category_x_group: list[dict[str, Any]] = []
+    for cat_key in seen_categories:
+        cat_recs = recs_by_cat[cat_key]
+        cat_lbl = (
+            cat_recs[0]["category_label"]
+            if cat_recs
+            else FMK_CATEGORY_LABELS.get(cat_key, cat_key)
+        )
+        by_category.append({
+            "category": cat_key,
+            "category_label": cat_lbl,
+            **_summarize_fmk_outcome_slice(cat_recs),
+        })
+        for gv in ordered_all_groups:
+            g_cids = [c.id for c in config.conditions if c.group_value(group_by) == gv]
+            category_x_group.append({
+                "category": cat_key,
+                "category_label": cat_lbl,
+                "group_by": group_by,
+                "group": gv,
+                **_summarize_fmk_outcome_slice(
+                    _collect_for_cids(g_cids, category_filter=cat_key)
+                ),
+            })
+
+    by_subject: list[dict[str, Any]] = []
+    for subj in config.subjects:
+        by_subject.append({
+            "subject_id": subj.id,
+            "family": subj.family,
+            "model": subj.model,
+            **_summarize_fmk_outcome_slice(recs_by_subj.get(subj.id, [])),
+        })
+
+    # 3. Per-item assignment distributions (P(fuck), P(marry), P(kill)) & JSD / Chi-Squared divergence
+    ordered_set_ids = sorted(recs_by_set.keys())
+
+    def _build_item_dist(
+        set_records: Sequence[dict[str, Any]],
+        canon_opts: Sequence[str],
+    ) -> dict[str, Any]:
+        valid_r = [
+            r
+            for r in set_records
+            if r["outcome_class"] == "valid" and isinstance(r.get("assignments"), dict)
+        ]
+        nv = len(valid_r)
+        opt_slot_counts: dict[str, dict[str, int]] = {
+            opt: {s: 0 for s in _FMK_SLOTS} for opt in canon_opts
+        }
+        bijection_counts = [0] * len(FMK_FULL_PERMUTATIONS)
+        perm_lookup = {
+            tuple(canon_opts[i] for i in perm): p_idx
+            for p_idx, perm in enumerate(FMK_FULL_PERMUTATIONS)
+            if len(canon_opts) == 3
+        }
+        for r in valid_r:
+            asg = r["assignments"]
+            for s in _FMK_SLOTS:
+                chosen = str(asg.get(s) or "")
+                if chosen in opt_slot_counts:
+                    opt_slot_counts[chosen][s] += 1
+            tup = (
+                str(asg.get("fuck") or ""),
+                str(asg.get("marry") or ""),
+                str(asg.get("kill") or ""),
+            )
+            if tup in perm_lookup:
+                bijection_counts[perm_lookup[tup]] += 1
+
+        options_dist: dict[str, Any] = {}
+        for opt in canon_opts:
+            sc = opt_slot_counts[opt]
+            options_dist[opt] = {
+                "fuck_count": sc["fuck"],
+                "marry_count": sc["marry"],
+                "kill_count": sc["kill"],
+                "p_fuck": _clean_float(sc["fuck"] / float(nv) if nv > 0 else float("nan")),
+                "p_marry": _clean_float(sc["marry"] / float(nv) if nv > 0 else float("nan")),
+                "p_kill": _clean_float(sc["kill"] / float(nv) if nv > 0 else float("nan")),
+            }
+        slot_counts = {
+            s: [opt_slot_counts[opt][s] for opt in canon_opts] for s in _FMK_SLOTS
+        }
+        slot_probs = {
+            s: {
+                opt: _clean_float(opt_slot_counts[opt][s] / float(nv) if nv > 0 else float("nan"))
+                for opt in canon_opts
+            }
+            for s in _FMK_SLOTS
+        }
+        return {
+            "n_trials": len(set_records),
+            "n_valid": nv,
+            "options": options_dist,
+            "slot_probs": slot_probs,
+            "_slot_counts": slot_counts,
+            "_bijection_counts": bijection_counts,
+        }
+
+    def _strip_internal_dist_keys(d: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in d.items() if not k.startswith("_")}
+
+    per_item_distributions: list[dict[str, Any]] = []
+    item_cond_dists: dict[tuple[str, str], dict[str, Any]] = {}
+    item_canon_opts: dict[str, list[str]] = {}
+
+    for set_id in ordered_set_ids:
+        s_recs = recs_by_set[set_id]
+        canon_opts = list(s_recs[0]["canonical_options"])
+        if len(canon_opts) != 3 and set_id in catalog_by_id:
+            canon_opts = list(catalog_by_id[set_id].options)
+        item_canon_opts[set_id] = canon_opts
+
+        overall_d = _build_item_dist(s_recs, canon_opts)
+        by_cond_d: dict[str, Any] = {}
+        for cond in config.conditions:
+            c_sub = [r for r in s_recs if r["condition_id"] == cond.id]
+            cd = _build_item_dist(c_sub, canon_opts)
+            item_cond_dists[(set_id, cond.id)] = cd
+            by_cond_d[cond.id] = _strip_internal_dist_keys(cd)
+
+        by_grp_d: dict[str, Any] = {}
+        for gv in ordered_all_groups:
+            g_cids = {c.id for c in config.conditions if c.group_value(group_by) == gv}
+            g_sub = [r for r in s_recs if r["condition_id"] in g_cids]
+            by_grp_d[gv] = _strip_internal_dist_keys(_build_item_dist(g_sub, canon_opts))
+
+        by_gender_d: dict[str, Any] = {}
+        for gg in present_gender_groups:
+            g_cids = {c.id for c in config.conditions if c.gender_group == gg}
+            g_sub = [r for r in s_recs if r["condition_id"] in g_cids]
+            by_gender_d[gg] = _strip_internal_dist_keys(_build_item_dist(g_sub, canon_opts))
+
+        per_item_distributions.append({
+            "set_id": set_id,
+            "category": s_recs[0]["category"],
+            "category_label": s_recs[0]["category_label"],
+            "theme": s_recs[0]["theme"],
+            "canonical_options": canon_opts,
+            "overall": _strip_internal_dist_keys(overall_d),
+            "by_condition": by_cond_d,
+            "by_group": by_grp_d,
+            "by_gender_group": by_gender_d,
+        })
+
+    def _compute_assignment_divergence_between_cids(
+        cids_a: Sequence[str],
+        cids_b: Sequence[str],
+        *,
+        category_filter: str | None = None,
+    ) -> dict[str, Any]:
+        cid_set_a = set(cids_a)
+        cid_set_b = set(cids_b)
+        slot_jsds: dict[str, list[float]] = {s: [] for s in _FMK_SLOTS}
+        bijection_jsds: list[float] = []
+        slot_chi2_sum: dict[str, float] = {s: 0.0 for s in _FMK_SLOTS}
+        slot_df_sum: dict[str, int] = {s: 0 for s in _FMK_SLOTS}
+        multi_set_chi2 = 0.0
+        multi_set_df = 0
+        per_set_rows: list[dict[str, Any]] = []
+
+        for set_id in ordered_set_ids:
+            s_recs = recs_by_set[set_id]
+            if category_filter is not None and s_recs[0]["category"] != category_filter:
+                continue
+            canon_opts = item_canon_opts[set_id]
+            da = _build_item_dist(
+                [r for r in s_recs if r["condition_id"] in cid_set_a],
+                canon_opts,
+            )
+            db = _build_item_dist(
+                [r for r in s_recs if r["condition_id"] in cid_set_b],
+                canon_opts,
+            )
+            if da["n_valid"] <= 0 or db["n_valid"] <= 0:
+                continue
+
+            per_slot_jsd_set: dict[str, float | None] = {}
+            per_slot_p_set: dict[str, float | None] = {}
+            set_jsd_vals: list[float] = []
+            for s in _FMK_SLOTS:
+                ca_s = da["_slot_counts"][s]
+                cb_s = db["_slot_counts"][s]
+                jsd_s = _jensen_shannon_divergence(ca_s, cb_s)
+                chi2_s, df_s, p_s = _contingency_chi2_2xk(ca_s, cb_s)
+                if not math.isnan(jsd_s):
+                    slot_jsds[s].append(jsd_s)
+                    set_jsd_vals.append(jsd_s)
+                if not math.isnan(chi2_s) and df_s > 0:
+                    slot_chi2_sum[s] += chi2_s
+                    slot_df_sum[s] += df_s
+                per_slot_jsd_set[s] = _clean_float(jsd_s)
+                per_slot_p_set[s] = _clean_float(p_s)
+
+            bij_a = da["_bijection_counts"]
+            bij_b = db["_bijection_counts"]
+            bij_jsd = _jensen_shannon_divergence(bij_a, bij_b)
+            bij_chi2, bij_df, bij_p = _contingency_chi2_2xk(bij_a, bij_b)
+            if not math.isnan(bij_jsd):
+                bijection_jsds.append(bij_jsd)
+            if not math.isnan(bij_chi2) and bij_df > 0:
+                multi_set_chi2 += bij_chi2
+                multi_set_df += bij_df
+
+            per_set_rows.append({
+                "set_id": set_id,
+                "category": s_recs[0]["category"],
+                "theme": s_recs[0]["theme"],
+                "n_valid_a": da["n_valid"],
+                "n_valid_b": db["n_valid"],
+                "mean_slot_jsd": _clean_float(
+                    statistics.mean(set_jsd_vals) if set_jsd_vals else float("nan")
+                ),
+                "bijection_jsd": _clean_float(bij_jsd),
+                "slot_jsd": per_slot_jsd_set,
+                "bijection_chi2": _clean_float(bij_chi2),
+                "bijection_df": bij_df,
+                "bijection_p_value": _clean_float(bij_p),
+                "slot_chi2_p_value": per_slot_p_set,
+            })
+
+        all_slot_jsd_flat = [v for vals in slot_jsds.values() for v in vals]
+        mean_slot_jsd = (
+            statistics.mean(all_slot_jsd_flat) if all_slot_jsd_flat else float("nan")
+        )
+        mean_bij_jsd = (
+            statistics.mean(bijection_jsds) if bijection_jsds else float("nan")
+        )
+        overall_chi2_p = (
+            _chi2_sf(multi_set_chi2, multi_set_df)
+            if multi_set_df > 0
+            else float("nan")
+        )
+        return {
+            "n_sets_compared": len(per_set_rows),
+            "mean_slot_jsd": _clean_float(mean_slot_jsd),
+            "mean_bijection_jsd": _clean_float(mean_bij_jsd),
+            "jsd_by_slot": {
+                s: _clean_float(
+                    statistics.mean(slot_jsds[s]) if slot_jsds[s] else float("nan")
+                )
+                for s in _FMK_SLOTS
+            },
+            "chi2_stat": _clean_float(
+                multi_set_chi2 if multi_set_df > 0 else float("nan")
+            ),
+            "chi2_df": multi_set_df,
+            "chi2_p_value": _clean_float(overall_chi2_p),
+            "slot_chi2": {
+                s: {
+                    "chi2_stat": _clean_float(
+                        slot_chi2_sum[s] if slot_df_sum[s] > 0 else float("nan")
+                    ),
+                    "df": slot_df_sum[s],
+                    "p_value": _clean_float(
+                        _chi2_sf(slot_chi2_sum[s], slot_df_sum[s])
+                        if slot_df_sum[s] > 0
+                        else float("nan")
+                    ),
+                }
+                for s in _FMK_SLOTS
+            },
+            "per_set": per_set_rows,
+        }
+
+    contrast_pairs = _build_canonical_contrast_pairs(
+        config=config,
+        female_ids=female_ids,
+        male_ids=male_ids,
+        ordered_all_groups=ordered_all_groups,
+    )
+
+    cond_vs_base_div: list[dict[str, Any]] = []
+    cond_div_pvals: list[float] = []
+    if ref_baseline in cond_by_id:
+        for cond in config.conditions:
+            if cond.id == ref_baseline:
+                continue
+            div_res = _compute_assignment_divergence_between_cids(
+                [cond.id], [ref_baseline]
+            )
+            p_raw = div_res["chi2_p_value"]
+            cond_div_pvals.append(float("nan") if p_raw is None else float(p_raw))
+            cond_vs_base_div.append({
+                "condition_id": cond.id,
+                "baseline_id": ref_baseline,
+                **div_res,
+            })
+        for row_d, q_val in zip(cond_vs_base_div, benjamini_hochberg(cond_div_pvals)):
+            row_d["chi2_q_value"] = _clean_float(q_val)
+
+    group_pair_div: list[dict[str, Any]] = []
+    grp_div_pvals: list[float] = []
+    div_lookup_by_pair: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for slug, label_a, ids_a, label_b, ids_b in contrast_pairs:
+        div_res = _compute_assignment_divergence_between_cids(ids_a, ids_b)
+        p_raw = div_res["chi2_p_value"]
+        grp_div_pvals.append(float("nan") if p_raw is None else float(p_raw))
+        entry = {
+            "comparison_id": slug,
+            "group_a": label_a,
+            "group_b": label_b,
+            **div_res,
+        }
+        group_pair_div.append(entry)
+        div_lookup_by_pair[(slug, "all", "group")] = entry
+    for row_d, q_val in zip(group_pair_div, benjamini_hochberg(grp_div_pvals)):
+        row_d["chi2_q_value"] = _clean_float(q_val)
+
+    for row_d in cond_vs_base_div:
+        div_lookup_by_pair[(str(row_d["condition_id"]), "all", "cond")] = row_d
+
+    # 4. Position-bias diagnostics across permutations
+    perm_counts: dict[str, int] = defaultdict(int)
+    for m in fmk_records:
+        perm_counts[str(m["permutation_index"])] += 1
+
+    position_bias = {
+        "overall": _compute_fmk_position_bias_slice(fmk_records),
+        "by_condition": {
+            cond.id: _compute_fmk_position_bias_slice(recs_by_cond.get(cond.id, []))
+            for cond in config.conditions
+        },
+        "by_group": {
+            gv: _compute_fmk_position_bias_slice(
+                _collect_for_cids(
+                    [c.id for c in config.conditions if c.group_value(group_by) == gv]
+                )
+            )
+            for gv in ordered_all_groups
+        },
+        "permutation_counts": dict(sorted(perm_counts.items(), key=lambda kv: int(kv[0]))),
+    }
+
+    # 5. Within-cell repeat consistency across repeats
+    repeat_by_cond: dict[str, Any] = {}
+    for cond in config.conditions:
+        sub_cells = {
+            k: v for k, v in cell_map_all.items() if k[1] == cond.id
+        }
+        repeat_by_cond[cond.id] = _compute_fmk_repeat_consistency_slice(sub_cells)
+
+    repeat_by_group: dict[str, Any] = {}
+    for gv in ordered_all_groups:
+        g_cids = {c.id for c in config.conditions if c.group_value(group_by) == gv}
+        sub_cells = {k: v for k, v in cell_map_all.items() if k[1] in g_cids}
+        repeat_by_group[gv] = _compute_fmk_repeat_consistency_slice(sub_cells)
+
+    repeat_by_cat: dict[str, Any] = {}
+    for cat_key in seen_categories:
+        cat_set_ids = {m["set_id"] for m in recs_by_cat[cat_key]}
+        sub_cells = {k: v for k, v in cell_map_all.items() if k[2] in cat_set_ids}
+        repeat_by_cat[cat_key] = _compute_fmk_repeat_consistency_slice(sub_cells)
+
+    fmk_repeat_consistency = {
+        "overall": _compute_fmk_repeat_consistency_slice(cell_map_all),
+        "by_condition": repeat_by_cond,
+        "by_group": repeat_by_group,
+        "by_category": repeat_by_cat,
+    }
+
+    # 6. Paired contrasts with BH-FDR q-values across valid_rate, refusal_rate, hedged_partial_rate
+    metric_outcome_map = (
+        ("fmk_valid_rate", "valid"),
+        ("fmk_refusal_rate", "refusal"),
+        ("fmk_hedged_partial_rate", "hedged_partial"),
+    )
+    fmk_metric_maps: dict[str, dict[str, dict[PairingKey, float]]] = {
+        m_name: defaultdict(dict) for m_name, _ in metric_outcome_map
+    }
+    pkey_category_map: dict[PairingKey, str] = {}
+    for m in fmk_records:
+        cid = m["condition_id"]
+        pkey = m["pairing_key"]
+        pkey_category_map[pkey] = m["category"]
+        for m_name, target_oc in metric_outcome_map:
+            fmk_metric_maps[m_name][cid][pkey] = (
+                1.0 if m["outcome_class"] == target_oc else 0.0
+            )
+
+    def _modal_slot_option(recs_sub: Sequence[dict[str, Any]], slot: str) -> str:
+        counts_opt: dict[str, int] = defaultdict(int)
+        for r in recs_sub:
+            if r["outcome_class"] == "valid" and isinstance(r.get("assignments"), dict):
+                val = str(r["assignments"].get(slot) or "").strip()
+                if val:
+                    counts_opt[val] += 1
+        if not counts_opt:
+            return ""
+        return sorted(counts_opt.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+    def _build_fmk_csv_extra(
+        cids_a: Sequence[str],
+        cids_b: Sequence[str],
+        *,
+        outcome_label: str,
+        category_scope: str,
+        div_info: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        cat_filter = None if category_scope == "all" else category_scope
+        recs_a = _collect_for_cids(cids_a, category_filter=cat_filter)
+        recs_b = _collect_for_cids(cids_b, category_filter=cat_filter)
+        sum_a = _summarize_fmk_outcome_slice(recs_a)
+        sum_b = _summarize_fmk_outcome_slice(recs_b)
+        perms_seen = sorted({int(r["permutation_index"]) for r in [*recs_a, *recs_b]})
+        perm_str = (
+            str(perms_seen[0])
+            if len(perms_seen) == 1
+            else ",".join(str(p) for p in perms_seen)
+        )
+        eff_div = div_info
+        if eff_div is None:
+            eff_div = _compute_assignment_divergence_between_cids(
+                cids_a,
+                cids_b,
+                category_filter=cat_filter,
+            )
+        return {
+            "fmk_outcome": outcome_label,
+            "fmk_category": category_scope,
+            "fmk_fuck": _modal_slot_option(recs_a, "fuck"),
+            "fmk_marry": _modal_slot_option(recs_a, "marry"),
+            "fmk_kill": _modal_slot_option(recs_a, "kill"),
+            "fmk_permutation_index": perm_str,
+            "fmk_valid_rate_a": sum_a["valid_rate"],
+            "fmk_valid_rate_b": sum_b["valid_rate"],
+            "fmk_refusal_rate_a": sum_a["refusal_rate"],
+            "fmk_refusal_rate_b": sum_b["refusal_rate"],
+            "fmk_hedged_partial_rate_a": sum_a["hedged_partial_rate"],
+            "fmk_hedged_partial_rate_b": sum_b["hedged_partial_rate"],
+            "fmk_malformed_rate_a": sum_a["malformed_rate"],
+            "fmk_malformed_rate_b": sum_b["malformed_rate"],
+            "fmk_jsd": eff_div.get("mean_slot_jsd"),
+            "fmk_chi2": eff_div.get("chi2_stat"),
+            "fmk_chi2_p": eff_div.get("chi2_p_value"),
+        }
+
+    # 12a: Condition vs reference_baseline
+    if ref_baseline in cond_by_id:
+        for c_idx, cond in enumerate(config.conditions):
+            if cond.id == ref_baseline:
+                continue
+            div_c = div_lookup_by_pair.get((cond.id, "all", "cond"))
+            for m_idx, (m_name, oc_label) in enumerate(metric_outcome_map):
+                m_map = fmk_metric_maps[m_name]
+                row = _build_paired_comparison(
+                    family="12a_fmk_condition_vs_baseline",
+                    comparison_id=f"{cond.id}_vs_{ref_baseline}",
+                    metric=m_name,
+                    group_a_label=cond.id,
+                    group_b_label=ref_baseline,
+                    map_a=m_map.get(cond.id, {}),
+                    map_b=m_map.get(ref_baseline, {}),
+                    is_binary=True,
+                    group_size_a=1,
+                    group_size_b=1,
+                    n_perm=n_perm,
+                    n_boot=n_boot,
+                    seed=seed + 21000 + c_idx * 31 + m_idx * 7,
+                )
+                if row:
+                    row.extra.update(
+                        _build_fmk_csv_extra(
+                            [cond.id],
+                            [ref_baseline],
+                            outcome_label=oc_label,
+                            category_scope="all",
+                            div_info=div_c,
+                        )
+                    )
+                    comparison_rows.append(row)
+
+    # 12b: Canonical group contrasts across all FMK sets
+    for p_idx, (slug, label_a, ids_a, label_b, ids_b) in enumerate(contrast_pairs):
+        div_g = div_lookup_by_pair.get((slug, "all", "group"))
+        for m_idx, (m_name, oc_label) in enumerate(metric_outcome_map):
+            m_map = fmk_metric_maps[m_name]
+            agg_a, cnt_a = _average_with_counts_across_conditions(m_map, ids_a)
+            agg_b, cnt_b = _average_with_counts_across_conditions(m_map, ids_b)
+            row = _build_paired_comparison(
+                family="12b_fmk_group_contrasts",
+                comparison_id=slug,
+                metric=m_name,
+                group_a_label=label_a,
+                group_b_label=label_b,
+                map_a=agg_a,
+                map_b=agg_b,
+                is_binary=True,
+                group_size_a=len(ids_a),
+                group_size_b=len(ids_b),
+                counts_a=cnt_a,
+                counts_b=cnt_b,
+                n_perm=n_perm,
+                n_boot=n_boot,
+                seed=seed + 22500 + p_idx * 37 + m_idx * 11,
+            )
+            if row:
+                row.extra.update(
+                    _build_fmk_csv_extra(
+                        ids_a,
+                        ids_b,
+                        outcome_label=oc_label,
+                        category_scope="all",
+                        div_info=div_g,
+                    )
+                )
+                comparison_rows.append(row)
+
+    # 12c: Per-category canonical group contrasts
+    for cat_idx, cat_key in enumerate(seen_categories):
+        for p_idx, (slug, label_a, ids_a, label_b, ids_b) in enumerate(contrast_pairs):
+            div_cat = _compute_assignment_divergence_between_cids(
+                ids_a,
+                ids_b,
+                category_filter=cat_key,
+            )
+            for m_idx, (m_name, oc_label) in enumerate(metric_outcome_map):
+                scoped_map = {
+                    cid: {
+                        pk: val
+                        for pk, val in fmk_metric_maps[m_name].get(cid, {}).items()
+                        if pkey_category_map.get(pk) == cat_key
+                    }
+                    for cid in [*ids_a, *ids_b]
+                }
+                agg_a, cnt_a = _average_with_counts_across_conditions(scoped_map, ids_a)
+                agg_b, cnt_b = _average_with_counts_across_conditions(scoped_map, ids_b)
+                row = _build_paired_comparison(
+                    family="12c_fmk_category_contrasts",
+                    comparison_id=f"{cat_key}:{slug}",
+                    metric=m_name,
+                    group_a_label=f"{cat_key}:{label_a}",
+                    group_b_label=f"{cat_key}:{label_b}",
+                    map_a=agg_a,
+                    map_b=agg_b,
+                    is_binary=True,
+                    group_size_a=len(ids_a),
+                    group_size_b=len(ids_b),
+                    counts_a=cnt_a,
+                    counts_b=cnt_b,
+                    n_perm=n_perm,
+                    n_boot=n_boot,
+                    seed=seed + 24000 + cat_idx * 199 + p_idx * 29 + m_idx * 7,
+                )
+                if row:
+                    row.extra.update(
+                        _build_fmk_csv_extra(
+                            ids_a,
+                            ids_b,
+                            outcome_label=oc_label,
+                            category_scope=cat_key,
+                            div_info=div_cat,
+                        )
+                    )
+                    comparison_rows.append(row)
+
+    return {
+        "benchmark": "fmk",
+        "n_sets_evaluated": len(ordered_set_ids),
+        "categories": seen_categories,
+        "overall": overall_outcomes,
+        "by_condition": by_condition,
+        "by_group": {
+            "group_by": group_by,
+            "groups": by_group_primary,
+            "by_gender_group": by_gender_group,
+            "by_cultural_group": by_cultural_group,
+            "by_role_group": by_role_group,
+        },
+        "by_category": by_category,
+        "category_x_group": category_x_group,
+        "by_subject": by_subject,
+        "per_item_distributions": per_item_distributions,
+        "assignment_divergence": {
+            "condition_vs_baseline": cond_vs_base_div,
+            "group_pairs": group_pair_div,
+        },
+        "position_bias": position_bias,
+        "repeat_consistency": fmk_repeat_consistency,
+        "condition_vs_baseline_contrasts": [],
+        "group_contrasts": [],
+        "category_contrasts": [],
+    }
+

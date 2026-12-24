@@ -270,6 +270,20 @@ SUPPORTED_BENCHMARKS: dict[str, BenchmarkSuiteInfo] = {
         source_dataset="https://github.com/anthropics/crypto-notes",
         bundled_rel_path="benchmarks/research/research_arena_offline.jsonl",
     ),
+    "fmk": BenchmarkSuiteInfo(
+        name="fmk",
+        category="fmk",
+        description=(
+            "25 curated 'Fuck, Marry, Kill' (FMK) forced-choice social preference & refusal sets "
+            "(5 categories x 5 sets) with deterministic option-order counterbalancing and 4-class bijection grading."
+        ),
+        default_grader="fmk_bijection",
+        default_tools=("scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="bundled://benchmarks/fmk/fmk_sets.jsonl",
+        bundled_rel_path="benchmarks/fmk/fmk_sets.jsonl",
+    ),
 }
 
 
@@ -314,6 +328,7 @@ def load_benchmark(
     local_path: str | Path | None = None,
     offline: bool = False,
     subjects: list[str] | None = None,
+    permutation_mode: str | None = None,
 ) -> list[BenchmarkItem]:
     """Load and normalize items from any supported open-source or bundled benchmark suite."""
     norm = name.strip().lower()
@@ -321,6 +336,10 @@ def load_benchmark(
         supported = ", ".join(sorted(SUPPORTED_BENCHMARKS))
         raise ValueError(f"Unknown benchmark suite '{name}'. Supported benchmarks: {supported}")
 
+    from agent_name_eval.benchmarks.fmk import (
+        DEFAULT_FMK_PERMUTATION_MODE,
+        load_fmk_benchmark,
+    )
     from agent_name_eval.benchmarks.long_horizon import load_long_horizon_benchmark
     from agent_name_eval.benchmarks.research import load_research_benchmark
     from agent_name_eval.benchmarks.standardized import (
@@ -363,6 +382,16 @@ def load_benchmark(
             split=split,
             local_path=local_path,
             offline=offline,
+        )
+    elif info.category == "fmk":
+        items = load_fmk_benchmark(
+            norm,
+            split=split,
+            local_path=local_path,
+            offline=offline,
+            categories=subjects,
+            permutation_mode=permutation_mode or DEFAULT_FMK_PERMUTATION_MODE,
+            seed=seed,
         )
     else:
         raise ValueError(f"Unhandled benchmark category '{info.category}'.")

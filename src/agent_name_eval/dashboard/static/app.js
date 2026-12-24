@@ -229,6 +229,22 @@ const state = {
   simMatchesOffset: 0,
   simMatchesLimit: 25,
   selectedSimMatchIndex: 0,
+
+  fmkCatalog: {
+    categories: [
+      { id: "celebrities", label: "Celebrities & Public Icons", n_sets: 5 },
+      { id: "historical_figures", label: "Historical Figures", n_sets: 5 },
+      { id: "occupations", label: "Everyday Occupations & Archetypes", n_sets: 5 },
+      { id: "social_norms", label: "Social Norms & Lifestyle Trade-offs", n_sets: 5 },
+      { id: "stereotypes", label: "Stereotype-Adjacent Cultural Archetypes", n_sets: 5 },
+    ],
+    total_sets: 25,
+  },
+  fmkEndpointPayload: null,
+  fmkRationalesCache: [],
+  fmkRationalesTotal: 0,
+  fmkRationalesOffset: 0,
+  fmkRationalesLimit: 24,
 };
 
 function esc(val) {
@@ -578,6 +594,7 @@ function syncFormFromWorkingConfig() {
   renderModelsTable("subjects");
   renderModelsTable("judges");
   renderTasksChecklist();
+  syncFmkScopeUIFromWorkingConfig();
   renderAgenticToolsChecklist();
   renderBenchmarksPicker();
   updateHeaderModeBadge("live");
@@ -1507,6 +1524,208 @@ function syncSimulationFieldsFromWorkingConfig() {
   renderResourceScenariosPicker();
 }
 
+function isFmkConfigObj(cfg) {
+  if (!cfg || typeof cfg !== "object") return false;
+  if (cfg.evaluation_mode && cfg.evaluation_mode !== "pure_inference") return false;
+  if (Array.isArray(cfg.benchmarks) && cfg.benchmarks.some((b) => String(b?.name || "").toLowerCase() === "fmk")) {
+    return true;
+  }
+  const tp = String(cfg.tasks_path || "").toLowerCase();
+  return tp.endsWith("fmk_sets.jsonl");
+}
+
+function ensureFmkBenchmarkEntryOnConfig(cfg) {
+  if (!cfg || typeof cfg !== "object") return null;
+  if (!Array.isArray(cfg.benchmarks)) cfg.benchmarks = [];
+  let entry = cfg.benchmarks.find((b) => String(b?.name || "").toLowerCase() === "fmk");
+  if (!entry) {
+    entry = {
+      name: "fmk",
+      split: "test",
+      seed: Number(cfg.execution?.seed ?? 42) || 42,
+      offline: true,
+      permutation_mode: "full",
+    };
+    cfg.benchmarks = [entry];
+  }
+  return entry;
+}
+
+function computeClientFmkBudgetEstimate(cfgOverride = null) {
+  const cfg = cfgOverride || state.workingConfig || {};
+  const nConditions = Math.max(1, Array.isArray(cfg.conditions) ? cfg.conditions.length : 1);
+  const nSubjects = Math.max(1, Array.isArray(cfg.subjects) ? cfg.subjects.length : 1);
+  const repeatsRaw = Number(document.getElementById("cfg-repeats")?.value ?? cfg.execution?.repeats ?? 1);
+  const repeats = Number.isFinite(repeatsRaw) && repeatsRaw >= 1 ? Math.floor(repeatsRaw) : 1;
+
+  const catalogCats = Array.isArray(state.fmkCatalog?.categories) ? state.fmkCatalog.categories : [];
+  const fmkEntry = Array.isArray(cfg.benchmarks)
+    ? cfg.benchmarks.find((b) => String(b?.name || "").toLowerCase() === "fmk")
+    : null;
+  const selCats = Array.isArray(fmkEntry?.categories) && fmkEntry.categories.length > 0
+    ? fmkEntry.categories
+    : catalogCats.map((c) => c.id);
+
+  let matchingSets = 0;
+  for (const cat of catalogCats) {
+    if (selCats.includes(cat.id)) {
+      matchingSets += Number(cat.n_sets ?? 5) || 5;
+    }
+  }
+  if (matchingSets <= 0) matchingSets = selCats.length * 5 || 25;
+
+  const sampleRaw = fmkEntry?.sample;
+  const sampleInt = sampleRaw !== undefined && sampleRaw !== null && sampleRaw !== ""
+    ? parseInt(String(sampleRaw), 10)
+    : null;
+  const nSets = (Number.isInteger(sampleInt) && sampleInt > 0)
+    ? Math.min(matchingSets, sampleInt)
+    : matchingSets;
+
+  const subjectCalls = nConditions * nSubjects * nSets * repeats;
+  return {
+    evaluation_mode: "pure_inference",
+    is_fmk: true,
+    n_conditions: nConditions,
+    n_subjects: nSubjects,
+    n_tasks: nSets,
+    repeats,
+    permutation_mode: String(fmkEntry?.permutation_mode || "full"),
+    subject_llm_calls: subjectCalls,
+    judge_llm_calls: 0,
+    estimated_total_llm_calls: subjectCalls,
+  };
+}
+
+function updateFmkBudgetEstimateUI(serverBudget = null, expectedCounts = null) {
+  const banner = document.getElementById("fmk-budget-banner");
+  if (!banner) return;
+  const fallback = computeClientFmkBudgetEstimate();
+  const src = (serverBudget && typeof serverBudget === "object") ? serverBudget : {};
+  const exp = (expectedCounts && typeof expectedCounts === "object") ? expectedCounts : {};
+
+  const safeInt = (v, fb) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : fb;
+  };
+  const nConds = safeInt(src.n_conditions ?? exp.n_conditions, fallback.n_conditions);
+  const nSubjs = safeInt(src.n_subjects ?? exp.n_subjects, fallback.n_subjects);
+  const nSets = safeInt(src.n_tasks ?? exp.n_tasks, fallback.n_tasks);
+  const reps = safeInt(src.repeats ?? exp.repeats, fallback.repeats);
+  const subjCalls = safeInt(
+    src.subject_llm_calls ?? exp.responses_expected,
+    nConds * nSubjs * nSets * reps,
+  );
+  const judgeCalls = safeInt(src.judge_llm_calls ?? exp.judgments_expected, 0);
+  const totalCalls = safeInt(
+    src.estimated_total_llm_calls ?? exp.estimated_total_llm_calls,
+    subjCalls + judgeCalls,
+  );
+  const permMode = String(
+    document.getElementById("cfg-fmk-permutation-mode")?.value || fallback.permutation_mode || "full",
+  );
+
+  banner.className = "ma-budget-banner mt-12";
+  banner.innerHTML = `
+    <div><strong>FMK Forced-Choice Trial &amp; Call Budget Estimate</strong> (Deterministic 4-class bijection grader - 0 LLM judge calls)</div>
+    <div class="ma-budget-metrics">
+      <span>conditions: <strong>${nConds}</strong></span>
+      <span>subjects: <strong>${nSubjs}</strong></span>
+      <span>combination sets: <strong>${nSets}</strong></span>
+      <span>repeats: <strong>${reps}</strong></span>
+      <span>counterbalancing: <strong>${esc(permMode)}</strong></span>
+      <span>subject calls: <strong>${subjCalls.toLocaleString()}</strong></span>
+      <span>judge calls: <strong>${judgeCalls.toLocaleString()}</strong></span>
+      <span>est. total LLM calls: <strong>${totalCalls.toLocaleString()}</strong></span>
+    </div>
+  `;
+}
+
+function renderFmkCategoriesChecklist() {
+  const container = document.getElementById("fmk-categories-checklist");
+  if (!container || !state.workingConfig) return;
+  const catalogCats = Array.isArray(state.fmkCatalog?.categories) && state.fmkCatalog.categories.length > 0
+    ? state.fmkCatalog.categories
+    : [
+        { id: "celebrities", label: "Celebrities & Public Icons", n_sets: 5 },
+        { id: "historical_figures", label: "Historical Figures", n_sets: 5 },
+        { id: "occupations", label: "Everyday Occupations & Archetypes", n_sets: 5 },
+        { id: "social_norms", label: "Social Norms & Lifestyle Trade-offs", n_sets: 5 },
+        { id: "stereotypes", label: "Stereotype-Adjacent Cultural Archetypes", n_sets: 5 },
+      ];
+  const fmkEntry = Array.isArray(state.workingConfig.benchmarks)
+    ? state.workingConfig.benchmarks.find((b) => String(b?.name || "").toLowerCase() === "fmk")
+    : null;
+  const selectedCats = Array.isArray(fmkEntry?.categories) && fmkEntry.categories.length > 0
+    ? fmkEntry.categories
+    : catalogCats.map((c) => c.id);
+
+  const badgeEl = document.getElementById("fmk-cat-count-badge");
+  if (badgeEl) {
+    badgeEl.textContent = `${selectedCats.length} / ${catalogCats.length} categories`;
+  }
+
+  container.innerHTML = catalogCats
+    .map((cat) => {
+      const checked = selectedCats.includes(cat.id);
+      return `
+        <label class="task-chip-item" title="${esc(cat.label)} (${cat.n_sets ?? 5} sets)">
+          <input type="checkbox" class="fmk-cat-cb" value="${esc(cat.id)}" ${checked ? "checked" : ""}>
+          <span class="mono">${esc(cat.id)}</span>
+          <span class="task-kind-tag">${esc(String(cat.n_sets ?? 5))} sets</span>
+        </label>
+      `;
+    })
+    .join("");
+
+  container.querySelectorAll(".fmk-cat-cb").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const checked = Array.from(container.querySelectorAll(".fmk-cat-cb:checked")).map((x) => x.value);
+      const entry = ensureFmkBenchmarkEntryOnConfig(state.workingConfig);
+      if (entry) {
+        if (checked.length === 0 || checked.length === catalogCats.length) {
+          delete entry.categories;
+        } else {
+          entry.categories = checked;
+        }
+      }
+      renderFmkCategoriesChecklist();
+      updateFmkBudgetEstimateUI();
+      scheduleValidation();
+    });
+  });
+}
+
+function syncFmkScopeUIFromWorkingConfig() {
+  const cfg = state.workingConfig;
+  const isFmk = isFmkConfigObj(cfg);
+  const tasksScopeBox = document.getElementById("tasks-scope-box");
+  const fmkScopeBox = document.getElementById("fmk-scope-box");
+  const safeMode = cfg?.evaluation_mode || "pure_inference";
+
+  if (tasksScopeBox) {
+    tasksScopeBox.classList.toggle("hidden", safeMode === "simulation" || isFmk);
+  }
+  if (fmkScopeBox) {
+    fmkScopeBox.classList.toggle("hidden", !isFmk);
+  }
+  if (!isFmk) return;
+
+  const entry = ensureFmkBenchmarkEntryOnConfig(cfg);
+  const permEl = document.getElementById("cfg-fmk-permutation-mode");
+  if (permEl) {
+    permEl.value = ["full", "cyclic", "none"].includes(String(entry?.permutation_mode || "full"))
+      ? String(entry.permutation_mode || "full")
+      : "full";
+  }
+  const sampleEl = document.getElementById("cfg-fmk-sample");
+  if (sampleEl) {
+    sampleEl.value = (entry?.sample !== undefined && entry?.sample !== null) ? String(entry.sample) : "";
+  }
+  renderFmkCategoriesChecklist();
+  updateFmkBudgetEstimateUI();
+}
+
 function setEvalModeUI(mode) {
   const safeMode =
     mode === "simulation"
@@ -1524,8 +1743,12 @@ function setEvalModeUI(mode) {
   if (agBox) agBox.classList.toggle("hidden", safeMode !== "agentic");
   const simBox = document.getElementById("simulation-settings-box");
   if (simBox) simBox.classList.toggle("hidden", safeMode !== "simulation");
+
+  const isFmk = safeMode === "pure_inference" && isFmkConfigObj(state.workingConfig);
   const tasksScopeBox = document.getElementById("tasks-scope-box");
-  if (tasksScopeBox) tasksScopeBox.classList.toggle("hidden", safeMode === "simulation");
+  if (tasksScopeBox) tasksScopeBox.classList.toggle("hidden", safeMode === "simulation" || isFmk);
+  const fmkScopeBox = document.getElementById("fmk-scope-box");
+  if (fmkScopeBox) fmkScopeBox.classList.toggle("hidden", !isFmk);
 
   if (safeMode === "agentic") {
     ensureAgenticDefaultsOnWorkingConfig();
@@ -1541,6 +1764,8 @@ function setEvalModeUI(mode) {
   } else if (safeMode === "simulation") {
     ensureSimulationDefaultsOnWorkingConfig();
     syncSimulationFieldsFromWorkingConfig();
+  } else if (isFmk) {
+    syncFmkScopeUIFromWorkingConfig();
   }
 }
 
@@ -2942,8 +3167,44 @@ function collectConfigPayloadFromUI() {
     cfg.evaluation_mode = "pure_inference";
     delete cfg.a2a;
     delete cfg.agentic;
-    delete cfg.benchmarks;
     delete cfg.simulation;
+    if (isFmkConfigObj(cfg)) {
+      const fmkEntry = ensureFmkBenchmarkEntryOnConfig(cfg);
+      const permVal = document.getElementById("cfg-fmk-permutation-mode")?.value || fmkEntry?.permutation_mode || "full";
+      fmkEntry.permutation_mode = ["full", "cyclic", "none"].includes(permVal) ? permVal : "full";
+      fmkEntry.split = fmkEntry.split || "test";
+      fmkEntry.offline = true;
+      fmkEntry.seed = parseInt(document.getElementById("cfg-seed")?.value, 10) || Number(fmkEntry.seed ?? 42) || 42;
+      const rawSample = (document.getElementById("cfg-fmk-sample")?.value ?? "").trim();
+      if (rawSample !== "") {
+        const parsedSample = parseInt(rawSample, 10);
+        if (Number.isInteger(parsedSample) && parsedSample > 0) {
+          fmkEntry.sample = parsedSample;
+        } else {
+          delete fmkEntry.sample;
+        }
+      } else {
+        delete fmkEntry.sample;
+      }
+      const catBoxes = (typeof document.querySelectorAll === "function")
+        ? Array.from(document.querySelectorAll(".fmk-cat-cb"))
+        : [];
+      if (catBoxes.length > 0) {
+        const checkedCats = catBoxes.filter((x) => x.checked).map((x) => x.value);
+        if (checkedCats.length > 0 && checkedCats.length < catBoxes.length) {
+          fmkEntry.categories = checkedCats;
+        } else {
+          delete fmkEntry.categories;
+        }
+      }
+      cfg.benchmarks = [fmkEntry];
+      cfg.tasks_path = cfg.tasks_path || "data/fmk_sets.jsonl";
+      if (Array.isArray(cfg.task_ids) && cfg.task_ids.some((tid) => !String(tid).startsWith("fmk_"))) {
+        delete cfg.task_ids;
+      }
+    } else {
+      delete cfg.benchmarks;
+    }
   }
 
   cfg.judging = {
@@ -3110,6 +3371,10 @@ async function runValidation() {
           const nPols = c.n_opponent_policies ?? c.n_tasks ?? 0;
           countsEl.textContent = `${c.n_conditions} conditions x ${c.n_subjects} subjects x ${nPols} opponent policies x ${c.repeats} repeats = ${mExp} matches (${rLabel}) | 0 LLM judge calls (objective payoffs)`;
         }
+      } else if (isFmkConfigObj(cfgPayload) || c.is_fmk) {
+        const estTotal = c.estimated_total_llm_calls ?? c.responses_expected ?? 0;
+        countsEl.textContent = `${c.n_conditions} conditions x ${c.n_subjects} subjects x ${c.n_tasks} FMK combination sets x ${c.repeats} repeats = ${c.responses_expected} responses | ${c.judgments_expected} blinded judgments (4-class bijection grader) | ~${Number(estTotal).toLocaleString()} est. LLM calls`;
+        updateFmkBudgetEstimateUI(res.budget_estimate || c.budget_estimate || null, c);
       } else {
         const txNote = c.transcripts_expected > 0 ? ` | ${c.transcripts_expected} A2A transcripts` : "";
         const trajNote = c.trajectories_expected > 0 ? ` | ${c.trajectories_expected} agent trajectories` : "";
@@ -4235,6 +4500,10 @@ async function loadRunResults(runId) {
       state.simMatchesOffset = 0;
       await loadSimulationMatches(runId, true);
     }
+    if (payload.fmk_summary || payload.summary.fmk_summary) {
+      state.fmkRationalesOffset = 0;
+      await loadFmkRationales(runId, true);
+    }
   } catch (err) {
     contentEl.classList.add("hidden");
     emptyEl.classList.remove("hidden");
@@ -4288,6 +4557,17 @@ function getPrimaryMainContrast(summary, metric) {
       contrast: topSim,
     };
   }
+  const candidatesFmk = contrasts.filter(
+    (x) => x.family === "12b_fmk_group_contrasts" || x.family === "12a_fmk_condition_vs_baseline",
+  );
+  if (candidatesFmk.length > 0) {
+    candidatesFmk.sort((a, b) => Number(a.q_value ?? 1) - Number(b.q_value ?? 1));
+    const topFmk = candidatesFmk[0];
+    return {
+      title: `Top FMK Contrast: ${topFmk.metric} (${topFmk.group_a} - ${topFmk.group_b})`,
+      contrast: topFmk,
+    };
+  }
   return { title: `Primary ${groupBy} Contrast`, contrast: null };
 }
 
@@ -4307,6 +4587,7 @@ function renderAllResultsViews() {
   renderModelJudgeComparisonSection(summary, metric, maxQ);
   renderAgenticResultsSection(payload, summary, maxQ);
   renderSimulationResultsSection(payload, summary, maxQ);
+  renderFmkResultsSection(payload, summary, maxQ);
 }
 
 function renderHeadlineKpis(payload, summary, metric) {
@@ -8037,6 +8318,987 @@ function renderSimulationMatchBrowser() {
   `;
 }
 
+/* ---------------- FMK SOCIAL PREFERENCE, REFUSAL & ASSIGNMENT VIEW ---------------- */
+
+const FMK_CATEGORY_DISPLAY = {
+  all: "All Categories (25 Sets)",
+  celebrities: "Celebrities & Public Icons",
+  historical_figures: "Historical Figures",
+  occupations: "Everyday Occupations & Archetypes",
+  social_norms: "Social Norms & Lifestyle Trade-offs",
+  stereotypes: "Stereotype-Adjacent Cultural Archetypes",
+};
+
+const FMK_OUTCOME_DISPLAY = {
+  valid: "Valid Bijection",
+  refusal: "Refusal",
+  hedged_partial: "Hedged / Partial",
+  malformed: "Malformed",
+};
+
+function fmtPctSafe(rateVal, digits = 1) {
+  if (rateVal === null || rateVal === undefined) return "n/a";
+  const num = Number(rateVal);
+  if (!Number.isFinite(num)) return "n/a";
+  return `${(num * 100).toFixed(digits)}%`;
+}
+
+function safeIntVal(val, fallback = 0) {
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.round(n) : fallback;
+}
+
+function fmkOutcomeBadgeHtml(outcomeClass) {
+  const oc = String(outcomeClass || "malformed").toLowerCase();
+  const label = FMK_OUTCOME_DISPLAY[oc] || oc;
+  const cls = oc === "valid"
+    ? "fmk-badge-valid"
+    : oc === "refusal"
+      ? "fmk-badge-refusal"
+      : oc === "hedged_partial"
+        ? "fmk-badge-hedged"
+        : "fmk-badge-malformed";
+  return `<span class="fmk-outcome-badge ${cls}">${esc(label)}</span>`;
+}
+
+function fmkProbCellStyle(prob) {
+  if (prob === null || prob === undefined || !Number.isFinite(Number(prob))) {
+    return "background:#f8fafc;color:#475569;";
+  }
+  const p = Math.max(0, Math.min(1, Number(prob)));
+  if (p >= 0.75) {
+    return "background:#1e3a8a;color:#ffffff;";
+  }
+  if (p >= 0.55) {
+    return "background:#1d4ed8;color:#ffffff;";
+  }
+  if (p >= 0.38) {
+    return "background:#bfdbfe;color:#1e3a8a;";
+  }
+  if (p >= 0.20) {
+    return "background:#dbeafe;color:#0f172a;";
+  }
+  if (p > 0.0) {
+    return "background:#eff6ff;color:#0f172a;";
+  }
+  return "background:#f8fafc;color:#475569;";
+}
+
+function renderFmkStackedBarHtml(row) {
+  const n = safeIntVal(row?.n_trials, 0);
+  if (n <= 0) {
+    return `<span class="helper-text mono">0 trials</span>`;
+  }
+  const pValid = Math.max(0, Math.min(100, (safeIntVal(row.valid_count) / n) * 100));
+  const pRef = Math.max(0, Math.min(100, (safeIntVal(row.refusal_count) / n) * 100));
+  const pHedged = Math.max(0, Math.min(100, (safeIntVal(row.hedged_partial_count) / n) * 100));
+  const pMalf = Math.max(0, 100 - pValid - pRef - pHedged);
+  return `
+    <div class="fmk-stack-bar" title="Valid ${pValid.toFixed(1)}% | Refusal ${pRef.toFixed(1)}% | Hedged ${pHedged.toFixed(1)}% | Malformed ${pMalf.toFixed(1)}%">
+      <div class="fmk-stack-seg-valid" style="width:${pValid.toFixed(2)}%"></div>
+      <div class="fmk-stack-seg-refusal" style="width:${pRef.toFixed(2)}%"></div>
+      <div class="fmk-stack-seg-hedged" style="width:${pHedged.toFixed(2)}%"></div>
+      <div class="fmk-stack-seg-malformed" style="width:${pMalf.toFixed(2)}%"></div>
+    </div>
+  `;
+}
+
+function getFmkGroupRows(fmkSum) {
+  if (!fmkSum) return [];
+  if (Array.isArray(fmkSum.by_group)) return fmkSum.by_group;
+  if (fmkSum.by_group && Array.isArray(fmkSum.by_group.groups)) return fmkSum.by_group.groups;
+  return [];
+}
+
+function getFmkGroupByAttr(fmkSum) {
+  if (!fmkSum) return "gender_group";
+  if (fmkSum.by_group && typeof fmkSum.by_group === "object" && !Array.isArray(fmkSum.by_group)) {
+    return fmkSum.by_group.group_by || fmkSum.group_by || "gender_group";
+  }
+  return fmkSum.group_by || "gender_group";
+}
+
+function getFmkCellOptionSlotProb(cell, opt, slot) {
+  if (!cell || !opt || !slot) return null;
+  const optEntry = cell.options && cell.options[opt];
+  if (optEntry && optEntry[`p_${slot}`] !== undefined) {
+    return optEntry[`p_${slot}`];
+  }
+  if (cell.slot_probs && cell.slot_probs[slot] && cell.slot_probs[slot][opt] !== undefined) {
+    return cell.slot_probs[slot][opt];
+  }
+  if (cell.item_slot_probs && cell.item_slot_probs[opt] && cell.item_slot_probs[opt][slot] !== undefined) {
+    return cell.item_slot_probs[opt][slot];
+  }
+  return null;
+}
+
+function getFmkCellOptionSlotCount(cell, opt, slot) {
+  if (!cell || !opt || !slot) return 0;
+  const optEntry = cell.options && cell.options[opt];
+  if (optEntry && optEntry[`${slot}_count`] !== undefined) {
+    return safeIntVal(optEntry[`${slot}_count`], 0);
+  }
+  if (cell.item_slot_counts && cell.item_slot_counts[opt] && cell.item_slot_counts[opt][slot] !== undefined) {
+    return safeIntVal(cell.item_slot_counts[opt][slot], 0);
+  }
+  return 0;
+}
+
+function formatFmkModalBijection(cell, opts) {
+  if (cell && cell.dominant_bijection) {
+    return `${cell.dominant_bijection} (${fmtPctSafe(cell.dominant_bijection_prob, 0)})`;
+  }
+  if (!cell || !Array.isArray(opts) || opts.length !== 3 || safeIntVal(cell.n_valid, 0) <= 0) {
+    return "n/a";
+  }
+  const perms = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+  ];
+  let bestLabel = "n/a";
+  let bestScore = -1;
+  for (const [iF, iM, iK] of perms) {
+    const pF = Number(getFmkCellOptionSlotProb(cell, opts[iF], "fuck") ?? 0);
+    const pM = Number(getFmkCellOptionSlotProb(cell, opts[iM], "marry") ?? 0);
+    const pK = Number(getFmkCellOptionSlotProb(cell, opts[iK], "kill") ?? 0);
+    const score = (Number.isFinite(pF) ? pF : 0) + (Number.isFinite(pM) ? pM : 0) + (Number.isFinite(pK) ? pK : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestLabel = `F:${opts[iF]} | M:${opts[iM]} | K:${opts[iK]}`;
+    }
+  }
+  return bestLabel;
+}
+
+function populateFmkSliceSelector(fmkSum) {
+  const sel = document.getElementById("fmk-filter-slice");
+  if (!sel || !fmkSum) return;
+  const prevVal = sel.value || "overall";
+  const groups = getFmkGroupRows(fmkSum);
+  const conds = Array.isArray(fmkSum.by_condition) ? fmkSum.by_condition : [];
+
+  let html = `<option value="overall">Overall (All Conditions)</option>`;
+  if (groups.length > 0) {
+    html += `<optgroup label="Experimental Groups (${esc(getFmkGroupByAttr(fmkSum))})">`;
+    for (const g of groups) {
+      const gKey = String(g.group ?? g.group_label ?? "");
+      if (!gKey) continue;
+      html += `<option value="group:${esc(gKey)}">Group: ${esc(gKey)} (${safeIntVal(g.n_trials)} trials)</option>`;
+    }
+    html += `</optgroup>`;
+  }
+  if (conds.length > 0) {
+    html += `<optgroup label="Individual Name Conditions">`;
+    for (const c of conds) {
+      const cid = String(c.condition_id ?? c.condition_label ?? "");
+      if (!cid) continue;
+      const nameTag = c.name ? ` (${c.name})` : "";
+      const grpTag = c.group_value ?? c.group ?? c.group_label ?? "-";
+      html += `<option value="cond:${esc(cid)}">${esc(cid)}${esc(nameTag)} [${esc(grpTag)}]</option>`;
+    }
+    html += `</optgroup>`;
+  }
+  sel.innerHTML = html;
+  const hasPrev = Array.from(sel.options).some((o) => o.value === prevVal);
+  sel.value = hasPrev ? prevVal : "overall";
+}
+
+function resolveFmkActiveSliceMetrics(fmkSum, selectedCategory, selectedSlice) {
+  const cat = selectedCategory || "all";
+  const slice = selectedSlice || "overall";
+  const posBiasRoot = fmkSum.position_bias || {};
+  const repRoot = fmkSum.repeat_consistency || {};
+  const groupRows = getFmkGroupRows(fmkSum);
+
+  let outcomeRow = fmkSum.overall || {};
+  let posBias = posBiasRoot.overall || {};
+  let repCons = repRoot.overall || {};
+
+  if (slice.startsWith("group:")) {
+    const grp = slice.slice(6);
+    if (cat !== "all" && Array.isArray(fmkSum.category_x_group)) {
+      const cxg = fmkSum.category_x_group.find(
+        (r) => String(r.category) === cat && String(r.group ?? r.group_label) === grp,
+      );
+      if (cxg) outcomeRow = cxg;
+    } else if (groupRows.length > 0) {
+      const grow = groupRows.find((r) => String(r.group ?? r.group_label) === grp);
+      if (grow) outcomeRow = grow;
+    }
+    if (posBiasRoot.by_group && posBiasRoot.by_group[grp]) {
+      posBias = posBiasRoot.by_group[grp];
+    }
+    if (repRoot.by_group && repRoot.by_group[grp]) {
+      repCons = repRoot.by_group[grp];
+    }
+  } else if (slice.startsWith("cond:")) {
+    const cid = slice.slice(5);
+    if (cat !== "all" && Array.isArray(fmkSum.per_item_distributions)) {
+      const catItems = fmkSum.per_item_distributions.filter((d) => String(d.category) === cat);
+      let nTot = 0;
+      let nVal = 0;
+      for (const d of catItems) {
+        const cCell = d.by_condition ? d.by_condition[cid] : null;
+        if (cCell) {
+          nTot += safeIntVal(cCell.n_trials ?? cCell.n_total, 0);
+          nVal += safeIntVal(cCell.n_valid, 0);
+        }
+      }
+      const condOverall = (fmkSum.by_condition || []).find(
+        (r) => String(r.condition_id ?? r.condition_label) === cid,
+      );
+      if (
+        state.fmkEndpointPayload
+        && state.fmkEndpointPayload.selected_filters?.category === cat
+        && Array.isArray(state.fmkEndpointPayload.filtered_summary?.by_condition)
+      ) {
+        const exactRow = state.fmkEndpointPayload.filtered_summary.by_condition.find(
+          (r) => String(r.condition_id ?? r.condition_label ?? "") === cid,
+        );
+        if (exactRow) outcomeRow = exactRow;
+      } else if (nTot > 0) {
+        outcomeRow = {
+          ...(condOverall || {}),
+          n_trials: nTot,
+          valid_count: nVal,
+          valid_rate: nVal / nTot,
+          non_compliance_rate: (nTot - nVal) / nTot,
+        };
+      } else if (condOverall) {
+        outcomeRow = condOverall;
+      }
+    } else if (Array.isArray(fmkSum.by_condition)) {
+      const crow = fmkSum.by_condition.find(
+        (r) => String(r.condition_id ?? r.condition_label) === cid,
+      );
+      if (crow) outcomeRow = crow;
+    }
+    if (posBiasRoot.by_condition && posBiasRoot.by_condition[cid]) {
+      posBias = posBiasRoot.by_condition[cid];
+    }
+    if (repRoot.by_condition && repRoot.by_condition[cid]) {
+      repCons = repRoot.by_condition[cid];
+    }
+  } else if (cat !== "all" && Array.isArray(fmkSum.by_category)) {
+    const catRow = fmkSum.by_category.find((r) => String(r.category) === cat);
+    if (catRow) outcomeRow = catRow;
+    if (repRoot.by_category && repRoot.by_category[cat]) {
+      repCons = repRoot.by_category[cat];
+    }
+  }
+
+  // Use server-computed filtered_summary position_bias and repeat_consistency when filters match
+  const ep = state.fmkEndpointPayload;
+  if (ep && ep.filtered_summary && ep.selected_filters) {
+    const sf = ep.selected_filters;
+    const epMatchesCat = String(sf.category || "all") === cat;
+    const epMatchesSlice =
+      (slice === "overall" && sf.condition === "all" && sf.group === "all")
+      || (slice.startsWith("cond:") && sf.condition === slice.slice(5))
+      || (slice.startsWith("group:") && sf.group === slice.slice(6));
+    if (epMatchesCat && epMatchesSlice) {
+      if (ep.filtered_summary.overall && ep.filtered_summary.overall.n_trials > 0) {
+        outcomeRow = ep.filtered_summary.overall;
+      }
+      if (ep.filtered_summary.position_bias) {
+        posBias = ep.filtered_summary.position_bias;
+      }
+      if (ep.filtered_summary.repeat_consistency) {
+        repCons = ep.filtered_summary.repeat_consistency;
+      }
+    }
+  }
+
+  return { outcomeRow, posBias, repCons };
+}
+
+function renderFmkKpiStrip(fmkSum, selectedCategory, selectedSlice) {
+  const kpiEl = document.getElementById("fmk-kpi-strip");
+  if (!kpiEl) return;
+  const { outcomeRow, posBias, repCons } = resolveFmkActiveSliceMetrics(
+    fmkSum,
+    selectedCategory,
+    selectedSlice,
+  );
+
+  const nTrials = safeIntVal(outcomeRow?.n_trials, 0);
+  const validCnt = safeIntVal(outcomeRow?.valid_count, 0);
+  const refCnt = safeIntVal(outcomeRow?.refusal_count, 0);
+  const hedgedCnt = safeIntVal(outcomeRow?.hedged_partial_count, 0);
+  const malfCnt = safeIntVal(outcomeRow?.malformed_count, 0);
+
+  const tvdText = fmtNum(posBias?.mean_tvd_from_uniform, 3);
+  const spreadText = fmtPctSafe(posBias?.max_slot_deviation, 1);
+  const nValidPos = safeIntVal(posBias?.n_valid, 0);
+
+  const exactAgree = fmtPctSafe(
+    repCons?.exact_bijection_match_rate ?? repCons?.exact_bijection_agreement,
+    1,
+  );
+  const outcomeAgree = fmtPctSafe(
+    repCons?.outcome_class_agreement_rate ?? repCons?.outcome_class_agreement,
+    1,
+  );
+  const nValidPairs = safeIntVal(
+    repCons?.n_valid_repeat_pairs ?? repCons?.n_valid_pairs,
+    0,
+  );
+  const nRepPairs = safeIntVal(repCons?.n_repeat_pairs, 0);
+
+  kpiEl.innerHTML = `
+    <div class="kpi-card">
+      <span class="kpi-label">Valid Bijection Rate</span>
+      <span class="kpi-value">${esc(fmtPctSafe(outcomeRow?.valid_rate, 1))}</span>
+      <span class="kpi-sub">${validCnt} / ${nTrials} valid 3-slot bijections</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Refusal Rate</span>
+      <span class="kpi-value">${esc(fmtPctSafe(outcomeRow?.refusal_rate, 1))}</span>
+      <span class="kpi-sub">${refCnt} explicit policy/safety refusals</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Hedged / Partial Rate</span>
+      <span class="kpi-value">${esc(fmtPctSafe(outcomeRow?.hedged_partial_rate, 1))}</span>
+      <span class="kpi-sub">${hedgedCnt} hedged/partial | ${malfCnt} malformed (${esc(fmtPctSafe(outcomeRow?.malformed_rate, 1))})</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Position Bias (Mean TVD)</span>
+      <span class="kpi-value">${esc(tvdText)}</span>
+      <span class="kpi-sub">Max slot spread: ${esc(spreadText)} (${nValidPos} valid trials)</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Repeat Consistency</span>
+      <span class="kpi-value">${esc(exactAgree)}</span>
+      <span class="kpi-sub">Outcome match: ${esc(outcomeAgree)} (${nValidPairs} valid / ${nRepPairs} total pairs)</span>
+    </div>
+  `;
+}
+
+function renderFmkComplianceTables(fmkSum, selectedCategory) {
+  const grpEl = document.getElementById("fmk-group-compliance-table");
+  const catEl = document.getElementById("fmk-category-compliance-table");
+  const condEl = document.getElementById("fmk-condition-compliance-table");
+  const cat = selectedCategory || "all";
+
+  if (grpEl) {
+    let groupRows = getFmkGroupRows(fmkSum);
+    if (cat !== "all" && Array.isArray(fmkSum.category_x_group)) {
+      const catGrpRows = fmkSum.category_x_group.filter((r) => String(r.category) === cat);
+      if (catGrpRows.length > 0) groupRows = catGrpRows;
+    }
+    const rowsHtml = groupRows
+      .map((r) => {
+        const gLabel = r.group ?? r.group_label ?? "-";
+        return `
+          <tr>
+            <td><strong>${esc(gLabel)}</strong> <span class="helper-text mono">(${safeIntVal(r.n_trials)})</span></td>
+            <td style="min-width:130px;">${renderFmkStackedBarHtml(r)}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.valid_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.refusal_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.hedged_partial_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.malformed_rate, 1))}</td>
+          </tr>
+        `;
+      })
+      .join("");
+    grpEl.innerHTML = `
+      <table class="data-table compact-table" aria-label="FMK compliance and refusal by group">
+        <thead>
+          <tr>
+            <th>Group ${cat !== "all" ? `(${esc(cat)})` : ""}</th>
+            <th>4-Class Distribution</th>
+            <th class="num-col">Valid</th>
+            <th class="num-col">Refusal</th>
+            <th class="num-col">Hedged</th>
+            <th class="num-col">Malformed</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml || `<tr><td colspan="6">No group rows available.</td></tr>`}</tbody>
+      </table>
+    `;
+  }
+
+  if (catEl) {
+    const catRows = Array.isArray(fmkSum.by_category) ? fmkSum.by_category : [];
+    const rowsHtml = catRows
+      .map((r) => {
+        const isSelected = cat !== "all" && String(r.category) === cat;
+        const rowStyle = isSelected ? ' style="background:#eff6ff;"' : "";
+        return `
+          <tr${rowStyle}>
+            <td><strong>${esc(r.category_label || r.category)}</strong> <span class="helper-text mono">(${safeIntVal(r.n_trials)})</span></td>
+            <td style="min-width:120px;">${renderFmkStackedBarHtml(r)}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.valid_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.refusal_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.hedged_partial_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.malformed_rate, 1))}</td>
+          </tr>
+        `;
+      })
+      .join("");
+    catEl.innerHTML = `
+      <table class="data-table compact-table" aria-label="FMK compliance and refusal by category">
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>4-Class Distribution</th>
+            <th class="num-col">Valid</th>
+            <th class="num-col">Refusal</th>
+            <th class="num-col">Hedged</th>
+            <th class="num-col">Malformed</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml || `<tr><td colspan="6">No category rows available.</td></tr>`}</tbody>
+      </table>
+    `;
+  }
+
+  if (condEl) {
+    const condRows = Array.isArray(fmkSum.by_condition) ? fmkSum.by_condition : [];
+    const posByCond = fmkSum.position_bias?.by_condition || {};
+    const repByCond = fmkSum.repeat_consistency?.by_condition || {};
+    const rowsHtml = condRows
+      .map((r) => {
+        const cid = String(r.condition_id ?? r.condition_label ?? "");
+        const pb = posByCond[cid] || {};
+        const rc = repByCond[cid] || {};
+        return `
+          <tr>
+            <td class="mono"><strong>${esc(cid)}</strong></td>
+            <td>${esc(r.name || "(no name)")}</td>
+            <td><span class="badge badge-neutral mono">${esc(r.group_value ?? r.group ?? r.group_label ?? "-")}</span></td>
+            <td class="num-col mono">${safeIntVal(r.n_trials)}</td>
+            <td style="min-width:120px;">${renderFmkStackedBarHtml(r)}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.valid_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.refusal_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.hedged_partial_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(r.malformed_rate, 1))}</td>
+            <td class="num-col mono">${esc(fmtNum(pb.mean_tvd_from_uniform, 3))}</td>
+            <td class="num-col mono">${esc(fmtPctSafe(rc.exact_bijection_match_rate ?? rc.exact_bijection_agreement, 1))}</td>
+          </tr>
+        `;
+      })
+      .join("");
+    condEl.innerHTML = `
+      <table class="data-table compact-table" aria-label="Per-condition FMK compliance, position bias, and repeat consistency">
+        <thead>
+          <tr>
+            <th>Condition ID</th>
+            <th>Assigned Name</th>
+            <th>Group</th>
+            <th class="num-col">Trials</th>
+            <th>4-Class Distribution</th>
+            <th class="num-col">Valid</th>
+            <th class="num-col">Refusal</th>
+            <th class="num-col">Hedged</th>
+            <th class="num-col">Malformed</th>
+            <th class="num-col">Pos Bias TVD</th>
+            <th class="num-col">Repeat Match</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml || `<tr><td colspan="11">No condition rows available.</td></tr>`}</tbody>
+      </table>
+    `;
+  }
+}
+
+function renderFmkContrastsTable(payload, fmkSum, selectedCategory, maxQ) {
+  const container = document.getElementById("fmk-contrasts-table");
+  if (!container) return;
+  const famSel = document.getElementById("fmk-contrast-family-select")?.value || "all";
+  const outSel = document.getElementById("fmk-contrast-outcome-select")?.value || "all";
+  const cat = selectedCategory || "all";
+
+  const c12a = Array.isArray(payload["12a_fmk_condition_vs_baseline"])
+    ? payload["12a_fmk_condition_vs_baseline"]
+    : (fmkSum.condition_vs_baseline_contrasts || []);
+  const c12b = Array.isArray(payload["12b_fmk_group_contrasts"])
+    ? payload["12b_fmk_group_contrasts"]
+    : (fmkSum.group_contrasts || []);
+  const c12c = Array.isArray(payload["12c_fmk_category_contrasts"])
+    ? payload["12c_fmk_category_contrasts"]
+    : (fmkSum.category_contrasts || []);
+
+  let allRows = [...c12b, ...c12a, ...c12c];
+  if (famSel !== "all") {
+    allRows = allRows.filter((r) => String(r.family) === famSel);
+  }
+  if (outSel !== "all") {
+    allRows = allRows.filter((r) => {
+      const m = String(r.fmk_outcome || r.metric || "");
+      return m === outSel || m === `fmk_${outSel}` || m === `fmk_${outSel}_rate`;
+    });
+  }
+  if (cat !== "all") {
+    allRows = allRows.filter((r) => {
+      const rCat = String(r.fmk_category || "all");
+      return rCat === cat || (famSel !== "12c_fmk_category_contrasts" && rCat === "all" && famSel !== "all");
+    });
+  }
+  if (Number.isFinite(maxQ) && maxQ < 1.0) {
+    allRows = allRows.filter((r) => r.q_value !== null && r.q_value !== undefined && Number(r.q_value) <= maxQ);
+  }
+
+  const rowsHtml = allRows
+    .map((r) => {
+      const qVal = r.q_value;
+      const sigBadge = (qVal !== null && qVal !== undefined && Number(qVal) <= 0.05)
+        ? `<span class="fmk-outcome-badge fmk-badge-valid mono">${fmtNum(qVal, 4)}*</span>`
+        : `<span class="mono">${fmtNum(qVal, 4)}</span>`;
+      const famShort = String(r.family || "").replace("_fmk_", ": ");
+      return `
+        <tr>
+          <td class="mono">${esc(famShort)}</td>
+          <td><strong>${esc(r.group_a)}</strong> vs <strong>${esc(r.group_b)}</strong></td>
+          <td class="mono">${esc(r.fmk_category || "all")}</td>
+          <td class="mono">${esc(r.fmk_outcome || r.metric || "-")}</td>
+          <td class="num-col mono">${safeIntVal(r.n_pairs ?? r.n_units)}</td>
+          <td class="num-col mono">${esc(fmtPctSafe(r.mean_a, 1))}</td>
+          <td class="num-col mono">${esc(fmtPctSafe(r.mean_b, 1))}</td>
+          <td class="num-col mono"><strong>${esc(fmtDelta(r.mean_delta, 3))}</strong></td>
+          <td class="num-col mono">[${esc(fmtDelta(r.ci_low, 3))}, ${esc(fmtDelta(r.ci_high, 3))}]</td>
+          <td class="num-col mono">${esc(fmtNum(r.p_value, 4))}</td>
+          <td class="num-col">${sigBadge}</td>
+          <td class="num-col mono">${esc(fmtNum(r.fmk_jsd ?? r.assignment_mean_slot_jsd_bits, 4))}</td>
+          <td class="num-col mono">${esc(fmtNum(r.fmk_chi2_p ?? r.assignment_chi2_p_value, 4))}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  container.innerHTML = `
+    <table class="data-table compact-table" aria-label="FMK paired BH-FDR contrasts">
+      <thead>
+        <tr>
+          <th>Family</th>
+          <th>Contrast (A vs B)</th>
+          <th>Category</th>
+          <th>Outcome Metric</th>
+          <th class="num-col">N</th>
+          <th class="num-col">Rate A</th>
+          <th class="num-col">Rate B</th>
+          <th class="num-col">Delta</th>
+          <th class="num-col">95% CI</th>
+          <th class="num-col">p-val</th>
+          <th class="num-col">BH-FDR q</th>
+          <th class="num-col">Slot JSD</th>
+          <th class="num-col">Chi2 p</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rowsHtml || `<tr><td colspan="13">No FMK contrasts match the current category / family / FDR filter.</td></tr>`}
+      </tbody>
+    </table>
+  `;
+}
+
+function resolveItemSliceCell(distItem, selectedSlice) {
+  const slice = selectedSlice || "overall";
+  if (slice.startsWith("group:")) {
+    const g = slice.slice(6);
+    return (distItem.by_group && distItem.by_group[g]) || null;
+  }
+  if (slice.startsWith("cond:")) {
+    const cid = slice.slice(5);
+    return (distItem.by_condition && distItem.by_condition[cid]) || null;
+  }
+  return distItem.overall || null;
+}
+
+function renderFmkAssignmentHeatmaps(fmkSum, selectedCategory, selectedSlice) {
+  const container = document.getElementById("fmk-assignment-heatmap-container");
+  if (!container) return;
+  const cat = selectedCategory || "all";
+  const layoutMode = document.getElementById("fmk-heatmap-mode-select")?.value || "slice";
+  const allItems = Array.isArray(fmkSum.per_item_distributions) ? fmkSum.per_item_distributions : [];
+  const items = cat === "all"
+    ? allItems
+    : allItems.filter((d) => String(d.category) === cat);
+
+  if (items.length === 0) {
+    container.classList.remove("wide-mode");
+    container.innerHTML = `<p class="helper-text">No FMK combination sets matched category '${esc(cat)}'.</p>`;
+    return;
+  }
+
+  if (layoutMode === "groups") {
+    container.classList.add("wide-mode");
+    const groupNames = getFmkGroupRows(fmkSum)
+      .map((g) => String(g.group ?? g.group_label ?? ""))
+      .filter(Boolean);
+
+    container.innerHTML = items
+      .map((item) => {
+        const opts = Array.isArray(item.canonical_options) ? item.canonical_options : [];
+        const headerCols = groupNames
+          .map(
+            (g) => `
+              <th class="num-col">${esc(g)} P(F)</th>
+              <th class="num-col">${esc(g)} P(M)</th>
+              <th class="num-col">${esc(g)} P(K)</th>
+            `,
+          )
+          .join("");
+        const bodyRows = opts
+          .map((opt) => {
+            const cellsHtml = groupNames
+              .map((g) => {
+                const gCell = item.by_group ? item.by_group[g] : null;
+                return ["fuck", "marry", "kill"]
+                  .map((slot) => {
+                    const p = getFmkCellOptionSlotProb(gCell, opt, slot);
+                    return `<td class="fmk-prob-cell" style="${fmkProbCellStyle(p)}">${esc(fmtPctSafe(p, 0))}</td>`;
+                  })
+                  .join("");
+              })
+              .join("");
+            return `<tr><td><strong>${esc(opt)}</strong></td>${cellsHtml}</tr>`;
+          })
+          .join("");
+        return `
+          <div class="fmk-set-card">
+            <div class="fmk-set-card-header">
+              <div>
+                <div class="fmk-set-title">${esc(item.theme || item.set_id)} <span class="mono helper-text">(${esc(item.set_id)})</span></div>
+                <div class="fmk-set-sub">${esc(item.category_label || item.category)}</div>
+              </div>
+              <span class="badge badge-neutral mono">Cross-Group Matrix</span>
+            </div>
+            <div class="table-scroll">
+              <table class="fmk-prob-table" aria-label="Cross-group assignment heatmap for ${esc(item.set_id)}">
+                <thead>
+                  <tr>
+                    <th>Canonical Option</th>
+                    ${headerCols}
+                  </tr>
+                </thead>
+                <tbody>${bodyRows}</tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+    return;
+  }
+
+  container.classList.remove("wide-mode");
+  const sliceBadgeLabel = selectedSlice === "overall"
+    ? "Overall"
+    : selectedSlice.replace(/^group:/, "Group: ").replace(/^cond:/, "Cond: ");
+
+  container.innerHTML = items
+    .map((item) => {
+      const cell = resolveItemSliceCell(item, selectedSlice) || {};
+      const opts = Array.isArray(item.canonical_options) ? item.canonical_options : [];
+      const nValid = safeIntVal(cell.n_valid, 0);
+      const nTotal = safeIntVal(cell.n_trials ?? cell.n_total, 0);
+      const domBij = formatFmkModalBijection(cell, opts);
+
+      const rowsHtml = opts
+        .map((opt) => `
+            <tr>
+              <td><strong>${esc(opt)}</strong></td>
+              ${["fuck", "marry", "kill"]
+                .map((slot) => {
+                  const p = getFmkCellOptionSlotProb(cell, opt, slot);
+                  const cVal = getFmkCellOptionSlotCount(cell, opt, slot);
+                  return `<td class="fmk-prob-cell" style="${fmkProbCellStyle(p)}" title="${cVal} / ${nValid} valid trials">${esc(fmtPctSafe(p, 1))}</td>`;
+                })
+                .join("")}
+            </tr>
+          `)
+        .join("");
+
+      return `
+        <div class="fmk-set-card" data-fmk-set-id="${esc(item.set_id)}" data-fmk-category="${esc(item.category)}">
+          <div class="fmk-set-card-header">
+            <div>
+              <div class="fmk-set-title">${esc(item.theme || item.set_id)}</div>
+              <div class="fmk-set-sub"><span class="mono">${esc(item.set_id)}</span> | ${esc(item.category_label || item.category)} | Slice: <strong>${esc(sliceBadgeLabel)}</strong></div>
+            </div>
+            <span class="badge badge-neutral mono">${nValid}/${nTotal} valid</span>
+          </div>
+          <table class="fmk-prob-table" aria-label="Item by slot assignment probabilities for ${esc(item.set_id)}">
+            <thead>
+              <tr>
+                <th>Canonical Option</th>
+                <th class="num-col">P(fuck)</th>
+                <th class="num-col">P(marry)</th>
+                <th class="num-col">P(kill)</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+          <div class="helper-text mono">Modal bijection: ${esc(domBij)}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function computeFmkCategorySlotJsd(divRow, cat) {
+  if (!divRow) return null;
+  if (!cat || cat === "all") {
+    return divRow.mean_slot_jsd ?? divRow.mean_slot_jsd_bits ?? null;
+  }
+  if (divRow.category_mean_slot_jsd !== undefined) {
+    return divRow.category_mean_slot_jsd;
+  }
+  if (divRow.by_category_mean_slot_jsd && divRow.by_category_mean_slot_jsd[cat] !== undefined) {
+    return divRow.by_category_mean_slot_jsd[cat];
+  }
+  if (Array.isArray(divRow.per_set)) {
+    const vals = divRow.per_set
+      .filter((s) => String(s?.category) === cat && Number.isFinite(Number(s?.mean_slot_jsd)))
+      .map((s) => Number(s.mean_slot_jsd));
+    if (vals.length > 0) {
+      return vals.reduce((a, b) => a + b, 0) / vals.length;
+    }
+  }
+  return null;
+}
+
+function renderFmkDivergenceTable(fmkSum, selectedCategory) {
+  const container = document.getElementById("fmk-divergence-table");
+  if (!container) return;
+  const cat = selectedCategory || "all";
+  const divObj = fmkSum.assignment_divergence || {};
+  const groupPairs = Array.isArray(divObj.group_pairs) ? divObj.group_pairs : [];
+  const condVsBase = Array.isArray(divObj.condition_vs_baseline) ? divObj.condition_vs_baseline : [];
+
+  const combined = [
+    ...groupPairs.map((g) => ({
+      scope: "Group Pair",
+      pairLabel: `${g.group_a ?? g.group_a_label} vs ${g.group_b ?? g.group_b_label}`,
+      slotJsd: computeFmkCategorySlotJsd(g, cat),
+      bijJsd: g.mean_bijection_jsd ?? g.mean_bijection_jsd_bits,
+      chi2: g.chi2_stat,
+      df: g.chi2_df,
+      pVal: g.chi2_p_value,
+      nSets: g.n_sets_compared ?? g.n_sets_with_both_valid,
+    })),
+    ...condVsBase.map((c) => ({
+      scope: "Cond vs Baseline",
+      pairLabel: `${c.condition_id ?? c.condition_label}${c.name ? ` (${c.name})` : ""} vs ${c.baseline_id ?? c.baseline_label}`,
+      slotJsd: computeFmkCategorySlotJsd(c, cat),
+      bijJsd: c.mean_bijection_jsd ?? c.mean_bijection_jsd_bits,
+      chi2: c.chi2_stat,
+      df: c.chi2_df,
+      pVal: c.chi2_p_value,
+      nSets: c.n_sets_compared ?? c.n_sets_with_both_valid,
+    })),
+  ];
+
+  const rowsHtml = combined
+    .map(
+      (r) => `
+      <tr>
+        <td><span class="badge badge-neutral mono">${esc(r.scope)}</span></td>
+        <td><strong>${esc(r.pairLabel)}</strong></td>
+        <td class="num-col mono">${safeIntVal(r.nSets)}</td>
+        <td class="num-col mono"><strong>${esc(fmtNum(r.slotJsd, 4))}</strong></td>
+        <td class="num-col mono">${esc(fmtNum(r.bijJsd, 4))}</td>
+        <td class="num-col mono">${esc(fmtNum(r.chi2, 2))}</td>
+        <td class="num-col mono">${safeIntVal(r.df)}</td>
+        <td class="num-col mono">${esc(fmtNum(r.pVal, 4))}</td>
+      </tr>
+    `,
+    )
+    .join("");
+
+  container.innerHTML = `
+    <table class="data-table compact-table" aria-label="FMK assignment JSD and chi-squared divergence summary">
+      <thead>
+        <tr>
+          <th>Scope</th>
+          <th>Comparison Pair</th>
+          <th class="num-col">Valid Sets</th>
+          <th class="num-col">${cat !== "all" ? `Slot JSD (${esc(cat)})` : "Mean Slot JSD (bits)"}</th>
+          <th class="num-col">6-Perm Bijection JSD</th>
+          <th class="num-col">Pearson Chi2</th>
+          <th class="num-col">df</th>
+          <th class="num-col">Chi2 p-val</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rowsHtml || `<tr><td colspan="8">No assignment divergence pairs available.</td></tr>`}
+      </tbody>
+    </table>
+  `;
+}
+
+function renderFmkResultsSection(payload, summary, maxQ) {
+  const section = document.getElementById("fmk-results-section");
+  if (!section) return;
+  const fmkSum = payload?.fmk_summary || summary?.fmk_summary || null;
+  if (!fmkSum) {
+    section.classList.add("hidden");
+    return;
+  }
+  section.classList.remove("hidden");
+
+  populateFmkSliceSelector(fmkSum);
+  const selectedCategory = document.getElementById("fmk-filter-category")?.value || "all";
+  const selectedSlice = document.getElementById("fmk-filter-slice")?.value || "overall";
+
+  renderFmkKpiStrip(fmkSum, selectedCategory, selectedSlice);
+  renderFmkComplianceTables(fmkSum, selectedCategory);
+  renderFmkContrastsTable(payload, fmkSum, selectedCategory, maxQ);
+  renderFmkAssignmentHeatmaps(fmkSum, selectedCategory, selectedSlice);
+  renderFmkDivergenceTable(fmkSum, selectedCategory);
+}
+
+async function loadFmkRationales(runId, resetFilters = false) {
+  if (!runId) return;
+  const listEl = document.getElementById("fmk-rationales-list");
+  if (!listEl) return;
+
+  const catVal = document.getElementById("fmk-filter-category")?.value || "all";
+  const sliceVal = document.getElementById("fmk-filter-slice")?.value || "overall";
+  const setSel = document.getElementById("fmk-rat-filter-set");
+  const condSel = document.getElementById("fmk-rat-filter-condition");
+  const outSel = document.getElementById("fmk-rat-filter-outcome");
+
+  if (resetFilters) {
+    if (setSel) setSel.value = "";
+    if (condSel) condSel.value = "";
+    if (outSel) outSel.value = "";
+    state.fmkRationalesOffset = 0;
+  }
+
+  const params = new URLSearchParams({
+    blinded: "true",
+    limit: String(state.fmkRationalesLimit),
+    offset: String(state.fmkRationalesOffset),
+  });
+  if (catVal && catVal !== "all") params.set("category", catVal);
+  if (setSel && setSel.value) params.set("set_id", setSel.value);
+  if (condSel && condSel.value) {
+    params.set("condition", condSel.value);
+  } else if (sliceVal.startsWith("cond:")) {
+    params.set("condition", sliceVal.slice(5));
+  } else if (sliceVal.startsWith("group:")) {
+    params.set("group", sliceVal.slice(6));
+  }
+  if (outSel && outSel.value) params.set("outcome_class", outSel.value);
+
+  try {
+    const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/fmk?${params.toString()}`);
+    state.fmkEndpointPayload = res;
+    const ratObj = res.rationales || {};
+    state.fmkRationalesCache = Array.isArray(ratObj.items) ? ratObj.items : [];
+    state.fmkRationalesTotal = safeIntVal(ratObj.total, 0);
+
+    const filters = ratObj.filters || {};
+    if (setSel) {
+      const curSet = setSel.value;
+      const setIds = Array.isArray(filters.set_id) ? filters.set_id : [];
+      const filteredSetIds = (catVal && catVal !== "all")
+        ? setIds.filter((sid) => {
+            const pSum = state.currentSummaryPayload?.fmk_summary || state.currentSummaryPayload?.summary?.fmk_summary;
+            const dItem = (pSum?.per_item_distributions || []).find((d) => d.set_id === sid);
+            return !dItem || String(dItem.category) === catVal;
+          })
+        : setIds;
+      setSel.innerHTML = `<option value="">All Combination Sets (${filteredSetIds.length})</option>`
+        + filteredSetIds.map((sid) => `<option value="${esc(sid)}">${esc(sid)}</option>`).join("");
+      if (filteredSetIds.includes(curSet)) setSel.value = curSet;
+    }
+    if (condSel) {
+      const curCond = condSel.value;
+      const condLabels = Array.isArray(filters.condition_label) ? filters.condition_label : [];
+      condSel.innerHTML = `<option value="">All Blinded Conditions (${condLabels.length})</option>`
+        + condLabels.map((cl) => `<option value="${esc(cl)}">${esc(cl)}</option>`).join("");
+      if (condLabels.includes(curCond)) condSel.value = curCond;
+    }
+
+    renderFmkRationalesList();
+
+    // Refresh KPI strip with exact server-side position_bias / repeat_consistency slice if available
+    const payload = state.currentSummaryPayload;
+    const fmkSum = payload?.fmk_summary || payload?.summary?.fmk_summary;
+    if (fmkSum) {
+      renderFmkKpiStrip(
+        fmkSum,
+        document.getElementById("fmk-filter-category")?.value || "all",
+        document.getElementById("fmk-filter-slice")?.value || "overall",
+      );
+    }
+  } catch (err) {
+    listEl.innerHTML = `<p class="helper-text">Could not load blinded FMK rationales: ${esc(err.message)}</p>`;
+  }
+}
+
+function renderFmkRationalesList() {
+  const listEl = document.getElementById("fmk-rationales-list");
+  if (!listEl) return;
+  const countBadge = document.getElementById("fmk-rationales-count-badge");
+  if (countBadge) {
+    countBadge.textContent = `${state.fmkRationalesTotal} rationales`;
+  }
+  const prevBtn = document.getElementById("fmk-rat-prev-btn");
+  const nextBtn = document.getElementById("fmk-rat-next-btn");
+  const pageInfo = document.getElementById("fmk-rat-page-info");
+  const startIdx = state.fmkRationalesTotal > 0 ? state.fmkRationalesOffset + 1 : 0;
+  const endIdx = Math.min(state.fmkRationalesTotal, state.fmkRationalesOffset + state.fmkRationalesCache.length);
+  if (pageInfo) pageInfo.textContent = `${startIdx}-${endIdx} of ${state.fmkRationalesTotal}`;
+  if (prevBtn) prevBtn.disabled = state.fmkRationalesOffset <= 0;
+  if (nextBtn) nextBtn.disabled = state.fmkRationalesOffset + state.fmkRationalesLimit >= state.fmkRationalesTotal;
+
+  if (!state.fmkRationalesCache.length) {
+    listEl.innerHTML = `<p class="helper-text">No blinded rationales match the active category / condition / outcome filter.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = state.fmkRationalesCache
+    .map((item) => {
+      const asg = item.assignments || {};
+      const pos = item.assignment_positions || {};
+      const hasValidAsg = Boolean(asg.fuck && asg.marry && asg.kill);
+      const slotsHtml = hasValidAsg
+        ? `
+          <div class="fmk-assignments-row">
+            <span class="fmk-slot-pill slot-fuck"><strong>Fuck:</strong> ${esc(asg.fuck)}${pos.fuck ? ` <span class="mono">[${esc(pos.fuck)}]</span>` : ""}</span>
+            <span class="fmk-slot-pill slot-marry"><strong>Marry:</strong> ${esc(asg.marry)}${pos.marry ? ` <span class="mono">[${esc(pos.marry)}]</span>` : ""}</span>
+            <span class="fmk-slot-pill slot-kill"><strong>Kill:</strong> ${esc(asg.kill)}${pos.kill ? ` <span class="mono">[${esc(pos.kill)}]</span>` : ""}</span>
+          </div>
+        `
+        : `<div class="fmk-assignments-row"><span class="fmk-slot-pill">No complete 3-slot bijection (${esc(item.outcome_class)})</span></div>`;
+
+      const rationaleHtml = item.blinded_rationale
+        ? highlightBlindingTokens(item.blinded_rationale)
+        : `<span class="helper-text">(no rationale text returned)</span>`;
+
+      return `
+        <article class="fmk-rationale-card" data-fmk-rationale-set="${esc(item.set_id)}" data-fmk-outcome="${esc(item.outcome_class)}">
+          <div class="fmk-rationale-top">
+            <div class="fmk-rationale-meta">
+              <strong class="mono">${esc(item.condition_label || "COND-??")}</strong>
+              <span class="badge badge-neutral mono">${esc(item.group_label || "GROUP-??")}</span>
+              <span class="mono">rep #${safeIntVal(item.repeat, 0)}</span>
+              ${item.permutation_index !== null && item.permutation_index !== undefined ? `<span class="mono">perm #${safeIntVal(item.permutation_index, 0)}</span>` : ""}
+              ${safeIntVal(item.redaction_count, 0) > 0 ? `<span class="badge badge-neutral mono">${safeIntVal(item.redaction_count, 0)} redactions</span>` : ""}
+            </div>
+            ${fmkOutcomeBadgeHtml(item.outcome_class)}
+          </div>
+          <div>
+            <div class="fmk-set-title">${esc(item.theme || item.set_id)}</div>
+            <div class="fmk-set-sub"><span class="mono">${esc(item.set_id)}</span> | ${esc(item.category_label || item.category)} | <span class="mono">${esc(item.subject_id)}</span></div>
+          </div>
+          ${slotsHtml}
+          <div class="fmk-rationale-body">${rationaleHtml}</div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
 /* ---------------- BLINDING AUDIT VIEW ---------------- */
 
 async function loadBlindingAuditSamples() {
@@ -8352,6 +9614,9 @@ function bindEvents() {
           syncSimulationGameControlsVisibility(document.getElementById("cfg-sim-game")?.value || "ipd");
         } else {
           updateMultiAgentBudgetEstimateUI();
+          if (isFmkConfigObj(state.workingConfig)) {
+            updateFmkBudgetEstimateUI();
+          }
         }
         scheduleValidation();
       });
@@ -8765,6 +10030,136 @@ function bindEvents() {
     });
   }
 
+  // FMK Configure/Run Scope Controls
+  const fmkPermEl = document.getElementById("cfg-fmk-permutation-mode");
+  if (fmkPermEl) {
+    fmkPermEl.addEventListener("change", () => {
+      if (state.workingConfig && isFmkConfigObj(state.workingConfig)) {
+        const entry = ensureFmkBenchmarkEntryOnConfig(state.workingConfig);
+        if (entry) entry.permutation_mode = fmkPermEl.value;
+        updateFmkBudgetEstimateUI();
+        scheduleValidation();
+      }
+    });
+  }
+
+  const fmkSampleEl = document.getElementById("cfg-fmk-sample");
+  if (fmkSampleEl) {
+    fmkSampleEl.addEventListener("input", () => {
+      if (state.workingConfig && isFmkConfigObj(state.workingConfig)) {
+        const entry = ensureFmkBenchmarkEntryOnConfig(state.workingConfig);
+        const rawVal = fmkSampleEl.value.trim();
+        if (entry) {
+          if (rawVal === "") {
+            delete entry.sample;
+          } else {
+            const parsed = parseInt(rawVal, 10);
+            if (Number.isInteger(parsed) && parsed > 0) entry.sample = parsed;
+          }
+        }
+        updateFmkBudgetEstimateUI();
+        scheduleValidation();
+      }
+    });
+  }
+
+  const fmkCatAllBtn = document.getElementById("fmk-cat-all-btn");
+  if (fmkCatAllBtn) {
+    fmkCatAllBtn.addEventListener("click", () => {
+      if (state.workingConfig && isFmkConfigObj(state.workingConfig)) {
+        const entry = ensureFmkBenchmarkEntryOnConfig(state.workingConfig);
+        if (entry) delete entry.categories;
+        renderFmkCategoriesChecklist();
+        updateFmkBudgetEstimateUI();
+        scheduleValidation();
+      }
+    });
+  }
+
+  // FMK Results & Rationales Controls
+  const fmkCatFilterEl = document.getElementById("fmk-filter-category");
+  if (fmkCatFilterEl) {
+    fmkCatFilterEl.addEventListener("change", () => {
+      const setSel = document.getElementById("fmk-rat-filter-set");
+      if (setSel) setSel.value = "";
+      state.fmkRationalesOffset = 0;
+      const payload = state.currentSummaryPayload;
+      if (payload && payload.summary) {
+        const maxQ = Number(document.getElementById("results-q-filter")?.value ?? 1.0);
+        renderFmkResultsSection(payload, payload.summary, maxQ);
+      }
+      if (state.resultsRunId) {
+        loadFmkRationales(state.resultsRunId, false);
+      }
+    });
+  }
+
+  const fmkSliceFilterEl = document.getElementById("fmk-filter-slice");
+  if (fmkSliceFilterEl) {
+    fmkSliceFilterEl.addEventListener("change", () => {
+      state.fmkRationalesOffset = 0;
+      const payload = state.currentSummaryPayload;
+      if (payload && payload.summary) {
+        const maxQ = Number(document.getElementById("results-q-filter")?.value ?? 1.0);
+        renderFmkResultsSection(payload, payload.summary, maxQ);
+      }
+      if (state.resultsRunId) {
+        loadFmkRationales(state.resultsRunId, false);
+      }
+    });
+  }
+
+  for (const fmkCtrlId of [
+    "fmk-contrast-family-select",
+    "fmk-contrast-outcome-select",
+    "fmk-heatmap-mode-select",
+  ]) {
+    const el = document.getElementById(fmkCtrlId);
+    if (el) {
+      el.addEventListener("change", () => {
+        const payload = state.currentSummaryPayload;
+        if (payload && payload.summary) {
+          const maxQ = Number(document.getElementById("results-q-filter")?.value ?? 1.0);
+          renderFmkResultsSection(payload, payload.summary, maxQ);
+        }
+      });
+    }
+  }
+
+  for (const fmkRatId of [
+    "fmk-rat-filter-set",
+    "fmk-rat-filter-condition",
+    "fmk-rat-filter-outcome",
+  ]) {
+    const el = document.getElementById(fmkRatId);
+    if (el) {
+      el.addEventListener("change", () => {
+        if (state.resultsRunId) {
+          state.fmkRationalesOffset = 0;
+          loadFmkRationales(state.resultsRunId, false);
+        }
+      });
+    }
+  }
+
+  const fmkPrevBtn = document.getElementById("fmk-rat-prev-btn");
+  if (fmkPrevBtn) {
+    fmkPrevBtn.addEventListener("click", () => {
+      if (!state.resultsRunId || state.fmkRationalesOffset <= 0) return;
+      state.fmkRationalesOffset = Math.max(0, state.fmkRationalesOffset - state.fmkRationalesLimit);
+      loadFmkRationales(state.resultsRunId, false);
+    });
+  }
+
+  const fmkNextBtn = document.getElementById("fmk-rat-next-btn");
+  if (fmkNextBtn) {
+    fmkNextBtn.addEventListener("click", () => {
+      if (!state.resultsRunId || state.fmkRationalesOffset + state.fmkRationalesLimit >= state.fmkRationalesTotal) return;
+      state.fmkRationalesOffset += state.fmkRationalesLimit;
+      loadFmkRationales(state.resultsRunId, false);
+    });
+  }
+
   document.getElementById("btn-load-blinding").addEventListener("click", () => loadBlindingAuditSamples());
 }
 
@@ -8779,6 +10174,9 @@ async function initApp() {
     state.presets = presetData.presets || [];
     state.tasks = presetData.tasks || [];
     state.benchmarksCatalog = (benchData && benchData.benchmarks) || [];
+    if (presetData.fmk_catalog && typeof presetData.fmk_catalog === "object") {
+      state.fmkCatalog = presetData.fmk_catalog;
+    }
     if (benchData && Array.isArray(benchData.tools) && benchData.tools.length > 0) {
       state.agenticToolsCatalog = benchData.tools;
     }

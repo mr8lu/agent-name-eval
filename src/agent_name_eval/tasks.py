@@ -50,6 +50,15 @@ def load_tasks(path: str | Path, only_ids: list[str] | None = None) -> list[Task
                 raise ValueError(f"Duplicate task id '{tid}' at line {lineno} of {task_path}")
             seen_ids.add(tid)
 
+            if "type" not in raw and "prompt" not in raw and "options" in raw and "category" in raw:
+                from agent_name_eval.benchmarks.fmk import fmk_set_to_benchmark_item
+
+                fmk_item = fmk_set_to_benchmark_item(raw)
+                if allowed is not None and tid not in allowed:
+                    continue
+                tasks.append(fmk_item)
+                continue
+
             ttype = str(raw["type"])
             if ttype not in VALID_TASK_TYPES:
                 raise ValueError(

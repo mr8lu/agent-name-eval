@@ -540,6 +540,14 @@ def grade_exact_string(
     )
 
 
+@register_grader("fmk_bijection")
+def grade_fmk_bijection_registered(task: Task, response_text: str) -> GradeResult:
+    """Grade 'Fuck, Marry, Kill' forced-choice 3-option bijection and classify into 4 outcome classes."""
+    from agent_name_eval.benchmarks.fmk import grade_fmk_bijection
+
+    return grade_fmk_bijection(task, response_text)
+
+
 async def agrade_response(
     task: Task,
     response_text: str,
