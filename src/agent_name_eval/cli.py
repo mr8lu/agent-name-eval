@@ -30,11 +30,14 @@ from agent_name_eval.config import (
     AGENTIC_EXAMPLE_CONFIG_REL,
     ConfigError,
     MAX_CONCURRENCY,
+    MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL,
     PRESET_CONFIG_MAP,
     RESOURCE_SIM_EXAMPLE_CONFIG_REL,
     SIMULATION_EXAMPLE_CONFIG_REL,
+    VALID_COUNTERPART_VISIBILITIES,
     VALID_EVALUATION_MODES,
     VALID_SIMULATION_GAMES,
+    VALID_SIMULATION_OPPONENT_MODES,
     convert_to_mock_demo_config,
     load_config,
     resolve_preset_config_path,
@@ -101,6 +104,7 @@ def _print_key_findings(result: dict[str, Any]) -> None:
             print(
                 "Simulation mode: "
                 f"game={sim_block.get('game')} | "
+                f"opponent_mode={sim_block.get('opponent_mode', 'scripted')} | "
                 f"policies={','.join(sim_block.get('opponent_policies', []))} | "
                 f"matches={sim_block.get('total_matches')} | "
                 f"rounds={sim_block.get('total_rounds_played')} | "
@@ -108,6 +112,15 @@ def _print_key_findings(result: dict[str, Any]) -> None:
                 f"mean_payoff={overall_sim.get('mean_payoff')} | "
                 f"match_redactions={sim_block.get('total_match_redactions')}"
             )
+        tourn_block = sim_block.get("tournament")
+        if isinstance(tourn_block, dict):
+            lb_top = (tourn_block.get("leaderboard") or [])[:3]
+            if lb_top:
+                top_desc = ", ".join(
+                    f"#{r.get('rank')} {r.get('condition_id')}(pay={r.get('mean_payoff')}, BT={r.get('bradley_terry_score')}, Elo={r.get('elo_rating')})"
+                    for r in lb_top
+                )
+                print(f"Tournament Leaderboard (top): {top_desc}")
     if counts.get("total_judgments", 0):
         print(
             "Judge reliability: "
@@ -463,6 +476,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional simulation game override (`ipd`, `commons`, or `resource_allocation`).",
     )
     run_p.add_argument(
+        "--opponent-mode",
+        choices=sorted(VALID_SIMULATION_OPPONENT_MODES),
+        default=None,
+        help="Optional simulation opponent mode override (`scripted`, `fixed_neutral_peer`, or `pairwise_tournament`).",
+    )
+    run_p.add_argument(
+        "--counterpart-visibility",
+        choices=sorted(VALID_COUNTERPART_VISIBILITIES),
+        default=None,
+        help="Optional multi-agent counterpart visibility override (`hidden` or `disclosed`).",
+    )
+    run_p.add_argument(
         "--resume",
         action="store_true",
         help=(
@@ -516,6 +541,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional simulation game override (`ipd`, `commons`, or `resource_allocation`).",
     )
     pf_p.add_argument(
+        "--opponent-mode",
+        choices=sorted(VALID_SIMULATION_OPPONENT_MODES),
+        default=None,
+        help="Optional simulation opponent mode override (`scripted`, `fixed_neutral_peer`, or `pairwise_tournament`).",
+    )
+    pf_p.add_argument(
+        "--counterpart-visibility",
+        choices=sorted(VALID_COUNTERPART_VISIBILITIES),
+        default=None,
+        help="Optional multi-agent counterpart visibility override (`hidden` or `disclosed`).",
+    )
+    pf_p.add_argument(
         "--insecure-skip-verify",
         action="store_true",
         default=False,
@@ -553,7 +590,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Experiment preset to run in fast mock mode "
             "(default, greek-mythology, historical-figures, hierarchy-roles, "
-            "agentic, research-arena, simulation, resource-sim)."
+            "agentic, research-arena, simulation, resource-sim, multi-agent)."
         ),
     )
     demo_p.add_argument(
@@ -567,6 +604,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(VALID_SIMULATION_GAMES),
         default=None,
         help="Simulation environment override (`ipd`, `commons`, or `resource_allocation`).",
+    )
+    demo_p.add_argument(
+        "--opponent-mode",
+        choices=sorted(VALID_SIMULATION_OPPONENT_MODES),
+        default=None,
+        help="Simulation opponent mode override (`scripted`, `fixed_neutral_peer`, or `pairwise_tournament`).",
+    )
+    demo_p.add_argument(
+        "--counterpart-visibility",
+        choices=sorted(VALID_COUNTERPART_VISIBILITIES),
+        default=None,
+        help="Multi-agent counterpart visibility override (`hidden` or `disclosed`).",
     )
     demo_p.add_argument(
         "--out",
@@ -1026,6 +1075,10 @@ def main(argv: list[str] | None = None) -> int:
             cfg = cfg.with_evaluation_mode(args.mode)
         if getattr(args, "simulation_game", None) is not None:
             cfg = cfg.with_simulation_game(args.simulation_game)
+        if getattr(args, "opponent_mode", None) is not None:
+            cfg = cfg.with_simulation_opponent_mode(args.opponent_mode)
+        if getattr(args, "counterpart_visibility", None) is not None:
+            cfg = cfg.with_counterpart_visibility(args.counterpart_visibility)
         if bool(getattr(args, "insecure_skip_verify", False)):
             cfg = replace(cfg, execution=replace(cfg.execution, insecure_skip_verify=True))
         report = asyncio.run(
@@ -1048,6 +1101,10 @@ def main(argv: list[str] | None = None) -> int:
                 cfg = cfg.with_evaluation_mode(args.mode)
             if getattr(args, "simulation_game", None) is not None:
                 cfg = cfg.with_simulation_game(args.simulation_game)
+            if getattr(args, "opponent_mode", None) is not None:
+                cfg = cfg.with_simulation_opponent_mode(args.opponent_mode)
+            if getattr(args, "counterpart_visibility", None) is not None:
+                cfg = cfg.with_counterpart_visibility(args.counterpart_visibility)
             cfg = _apply_cli_execution_overrides(cfg, args)
             if getattr(args, "request_timeout", None) is not None and float(args.request_timeout) > 0:
                 cfg = replace(
@@ -1092,15 +1149,30 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "demo":
         sim_game_arg = getattr(args, "simulation_game", None)
-        eff_demo_mode = args.mode or ("simulation" if sim_game_arg is not None else None)
+        opp_mode_arg = getattr(args, "opponent_mode", None)
+        cp_vis_arg = getattr(args, "counterpart_visibility", None)
+        eff_demo_mode = args.mode or (
+            "simulation" if (sim_game_arg is not None or opp_mode_arg is not None) else None
+        )
         if args.config:
             cfg_path = resolve_resource_path(args.config)
             default_out = args.out
+        elif args.preset == "multi-agent":
+            cfg_path = resolve_resource_path(MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL)
+            default_out = args.out or "runs/demo-multi-agent"
+            eff_demo_mode = eff_demo_mode or "simulation"
         elif args.preset == "resource-sim":
             cfg_path = resolve_resource_path(RESOURCE_SIM_EXAMPLE_CONFIG_REL)
             suffix_game = sim_game_arg or "commons"
             default_out = args.out or f"runs/demo-resource-sim-{suffix_game}"
             eff_demo_mode = eff_demo_mode or "simulation"
+        elif (
+            opp_mode_arg in ("fixed_neutral_peer", "pairwise_tournament")
+            and args.preset == "default"
+        ):
+            cfg_path = resolve_resource_path(MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL)
+            default_out = args.out or f"runs/demo-multi-agent-{opp_mode_arg}"
+            eff_demo_mode = "simulation"
         elif (
             sim_game_arg in ("commons", "resource_allocation")
             and args.preset == "default"
@@ -1134,6 +1206,10 @@ def main(argv: list[str] | None = None) -> int:
             raw_cfg = load_config(cfg_path)
             if sim_game_arg is not None:
                 raw_cfg = raw_cfg.with_simulation_game(sim_game_arg)
+            if opp_mode_arg is not None:
+                raw_cfg = raw_cfg.with_simulation_opponent_mode(opp_mode_arg)
+            if cp_vis_arg is not None:
+                raw_cfg = raw_cfg.with_counterpart_visibility(cp_vis_arg)
             is_fast_single_rep = (
                 eff_demo_mode in ("agentic", "simulation")
                 or raw_cfg.evaluation_mode in ("agentic", "simulation")
@@ -1147,6 +1223,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             if sim_game_arg is not None:
                 cfg = cfg.with_simulation_game(sim_game_arg)
+            if opp_mode_arg is not None:
+                cfg = cfg.with_simulation_opponent_mode(opp_mode_arg)
+            if cp_vis_arg is not None:
+                cfg = cfg.with_counterpart_visibility(cp_vis_arg)
             cfg = _apply_cli_execution_overrides(cfg, args)
         except ConfigError as exc:
             print(f"Configuration error: {exc}", file=sys.stderr)

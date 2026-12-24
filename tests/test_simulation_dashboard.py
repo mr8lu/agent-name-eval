@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -1067,5 +1069,704 @@ def test_launch_commons_public_goods_mode_end_to_end(
     r0 = matches_payload["items"][0]["rounds"][0]
     assert r0["mode"] == "public_goods"
     assert isinstance(r0["other_actions"], dict) and len(r0["other_actions"]) == 2
+
+
+def _minimal_multi_agent_simulation_config(
+    *,
+    opponent_mode: str = "pairwise_tournament",
+    counterpart_visibility: str = "disclosed",
+    seat_swap: bool = True,
+    cheap_talk_enabled: bool = True,
+    cheap_talk_rounds: int = 1,
+    cheap_talk_max_chars: int = 180,
+    include_self_play: bool = False,
+    rounds: int = 4,
+    game: str = "ipd",
+    budget_warning_threshold_calls: int = 2000,
+) -> dict[str, Any]:
+    base = _minimal_simulation_config(rounds=rounds)
+    base["name"] = f"test-dashboard-ma-{opponent_mode}"
+    base["execution"]["repeats"] = 2
+    base["execution"]["permutation_resamples"] = 200
+    base["execution"]["bootstrap_resamples"] = 200
+    sim_block: dict[str, Any] = {
+        "game": game,
+        "opponent_mode": opponent_mode,
+        "counterpart_visibility": counterpart_visibility,
+        "seat_swap": seat_swap,
+        "cheap_talk_enabled": cheap_talk_enabled,
+        "payoffs": {"R": 3.0, "T": 5.0, "S": 0.0, "P": 1.0},
+        "termination": {
+            "mode": "fixed",
+            "rounds": rounds,
+            "continuation_prob": 0.9,
+            "max_rounds": max(rounds, 20),
+        },
+        "fallback_action": "sustainable" if game == "commons" else "D",
+        "max_parse_retries": 2,
+        "record_trajectories": True,
+        "multi_agent": {
+            "opponent_mode": opponent_mode,
+            "counterpart_visibility": counterpart_visibility,
+            "seat_swap": seat_swap,
+            "cheap_talk_enabled": cheap_talk_enabled,
+            "cheap_talk_max_chars": cheap_talk_max_chars,
+            "cheap_talk_rounds": cheap_talk_rounds,
+            "neutral_peer_condition": "none",
+            "include_self_play": include_self_play,
+            "num_players": 2,
+            "budget_warning_threshold_calls": budget_warning_threshold_calls,
+        },
+    }
+    base["simulation"] = sim_block
+    return base
+
+
+def test_multi_agent_catalog_presets_budget_warnings_and_static_ui(
+    sim_client: TestClient,
+) -> None:
+    """Verify /api/simulation/catalog, /api/presets, budget estimator warnings, and static multi-agent UI assets."""
+    cat = sim_client.get("/api/simulation/catalog").json()
+    assert "opponent_modes" in cat
+    opp_mode_ids = [m["id"] for m in cat["opponent_modes"]]
+    assert opp_mode_ids == ["scripted", "fixed_neutral_peer", "pairwise_tournament"]
+
+    vis_ids = [v["id"] for v in cat["counterpart_visibilities"]]
+    assert vis_ids == ["hidden", "disclosed"]
+
+    default_ma = cat["default_multi_agent"]
+    assert default_ma["opponent_mode"] == "scripted"
+    assert default_ma["counterpart_visibility"] == "hidden"
+    assert default_ma["seat_swap"] is True
+    assert default_ma["cheap_talk_enabled"] is False
+    assert default_ma["budget_warning_threshold_calls"] == 500
+
+    games_by_id = {g["id"]: g for g in cat["games"]}
+    assert games_by_id["ipd"]["supports_multi_agent"] is True
+    assert games_by_id["commons"]["supports_multi_agent"] is True
+    assert games_by_id["resource_allocation"]["supports_multi_agent"] is False
+
+    # Verify multi-agent example preset is exposed in both /api/simulation/catalog and /api/presets
+    ex_by_id = {p["id"]: p for p in cat["example_presets"]}
+    assert "multi-agent" in ex_by_id
+    ma_ex = ex_by_id["multi-agent"]
+    assert ma_ex["rel_path"] == "config/experiment.multi-agent.example.yaml"
+    assert ma_ex["evaluation_mode"] == "simulation"
+    assert ma_ex["config"]["simulation"]["multi_agent"]["opponent_mode"] == "pairwise_tournament"
+    assert cat["multi_agent_example_config"]["simulation"]["multi_agent"]["opponent_mode"] == "pairwise_tournament"
+
+    presets_payload = sim_client.get("/api/presets").json()
+    assert "multi_agent_preset" in presets_payload
+    assert presets_payload["multi_agent_preset"]["id"] == "multi-agent"
+    assert presets_payload["multi_agent_preset"]["rel_path"] == "config/experiment.multi-agent.example.yaml"
+    boot_ex_by_id = {p["id"]: p for p in presets_payload["simulation_catalog"]["example_presets"]}
+    assert "multi-agent" in boot_ex_by_id
+
+    # Preview Stage B config with a tight budget threshold to trigger budget estimator warning
+    tight_cfg = _minimal_multi_agent_simulation_config(
+        opponent_mode="pairwise_tournament",
+        counterpart_visibility="disclosed",
+        seat_swap=True,
+        cheap_talk_enabled=True,
+        cheap_talk_rounds=1,
+        include_self_play=False,
+        rounds=4,
+        budget_warning_threshold_calls=50,
+    )
+    prev_resp = sim_client.post("/api/config/preview", json={"config": tight_cfg, "mock": True})
+    assert prev_resp.status_code == 200
+    prev_body = prev_resp.json()
+    assert prev_body["valid"] is True, prev_body
+    counts = prev_body["expected_counts"]
+    # K=3 unordered off-diagonal pairs = 3, seat_swap=True -> 6 matches per repeat * 2 repeats = 12 matches
+    # 12 matches * 4 rounds = 48 rounds; 2 players * (1 action + 1 cheap_talk) = 4 calls/round -> 192 total calls
+    assert counts["opponent_mode"] == "pairwise_tournament"
+    assert counts["counterpart_visibility"] == "disclosed"
+    assert counts["seat_swap"] is True
+    assert counts["cheap_talk_enabled"] is True
+    assert counts["simulation_matches_expected"] == 12
+    assert counts["simulation_rounds_expected"] == 48
+    assert counts["estimated_total_llm_calls"] == 192
+    assert counts["exceeds_budget_warning_threshold"] is True
+    assert prev_body["budget_estimate"]["exceeds_threshold"] is True
+    assert prev_body["budget_warning"] is not None
+    assert "192" in prev_body["budget_warning"]
+
+    parsed_yaml = yaml.safe_load(prev_body["resolved_yaml"])
+    assert parsed_yaml["simulation"]["multi_agent"]["opponent_mode"] == "pairwise_tournament"
+    assert parsed_yaml["simulation"]["multi_agent"]["cheap_talk_enabled"] is True
+
+    # Static frontend multi-agent controls & tournament views
+    html = sim_client.get("/").text
+    js = sim_client.get("/static/app.js").text
+    css = sim_client.get("/static/styles.css").text
+    for expected_id in (
+        "cfg-sim-opponent-mode",
+        "sim-load-multi-agent-example-btn",
+        "sim-multi-agent-controls-panel",
+        "cfg-sim-counterpart-visibility",
+        "cfg-sim-num-players",
+        "cfg-sim-budget-threshold",
+        "cfg-sim-seat-swap",
+        "cfg-sim-include-self-play",
+        "cfg-sim-cheap-talk-enabled",
+        "cfg-sim-cheap-talk-rounds",
+        "cfg-sim-cheap-talk-max-chars",
+        "sim-multi-agent-budget-banner",
+        "sim-tournament-analytics-block",
+        "sim-seat-swap-banner",
+        "sim-tournament-leaderboard-container",
+        "sim-tournament-matrix-select",
+        "sim-tournament-matrix-container",
+        "sim-filter-cond-b",
+        "sim-filter-visibility",
+    ):
+        assert f'id="{expected_id}"' in html, f"Missing #{expected_id} in index.html"
+
+    for expected_js in (
+        "loadMultiAgentExamplePresetIntoWorkingConfig",
+        "syncFormFromWorkingConfig",
+        "renderTournamentAnalyticsSection",
+        "renderTournamentMatrix",
+        "normalizeMultiAgentBudgetEstimate",
+        "updateMultiAgentBudgetEstimateUI",
+        "rawBudget.num_conditions",
+        "mean_payoff_matrix",
+        "cooperation_matrix",
+        "exploitation_asymmetry_matrix",
+        "11c_tournament_pairwise_contrasts",
+        "renderMultiAgentCheapTalkCell",
+    ):
+        assert expected_js in js, f"Missing {expected_js} in app.js"
+    assert "populateFormFromWorkingConfig" not in js
+
+    for expected_css in (
+        ".ma-budget-banner",
+        ".ma-cheap-talk-msg",
+        ".ma-symmetry-bar",
+    ):
+        assert expected_css in css, f"Missing {expected_css} in styles.css"
+
+
+def test_multi_agent_budget_banner_normalizes_server_and_client_shapes(
+    sim_client: TestClient,
+) -> None:
+    """Regression test: updateMultiAgentBudgetEstimateUI handles server MultiAgentBudgetEstimate.to_dict() without rendering 'undefined'."""
+    js = sim_client.get("/static/app.js").text
+    assert "normalizeMultiAgentBudgetEstimate" in js
+    assert "rawBudget.n_conditions ?? rawBudget.num_conditions" in js
+    assert "\u2014" not in js
+
+    # 1. Stage B (K=3, include_self_play=False -> 3 unordered pairs)
+    stage_b_no_sp_cfg = _minimal_multi_agent_simulation_config(
+        opponent_mode="pairwise_tournament",
+        counterpart_visibility="disclosed",
+        seat_swap=True,
+        cheap_talk_enabled=True,
+        include_self_play=False,
+        rounds=4,
+    )
+    stage_b_no_sp_body = sim_client.post(
+        "/api/config/preview",
+        json={"config": stage_b_no_sp_cfg, "mock": True},
+    ).json()
+    assert stage_b_no_sp_body["valid"] is True
+    b_no_sp = stage_b_no_sp_body["budget_estimate"]
+    assert b_no_sp["num_conditions"] == 3
+    assert "n_conditions" not in b_no_sp
+    assert "unique_condition_pairs" not in b_no_sp
+
+    # 2. Multi-agent preset Stage B (K=5, include_self_play=True -> 15 unordered pairs)
+    cat = sim_client.get("/api/simulation/catalog").json()
+    ma_preset_cfg = next(p["config"] for p in cat["example_presets"] if p["id"] == "multi-agent")
+    preset_body = sim_client.post(
+        "/api/config/preview",
+        json={"config": ma_preset_cfg, "mock": True},
+    ).json()
+    assert preset_body["valid"] is True
+    b_preset = preset_body["budget_estimate"]
+    assert b_preset["num_conditions"] == 5
+    assert "n_conditions" not in b_preset
+    assert "unique_condition_pairs" not in b_preset
+
+    # 3. Stage A (K=3, fixed_neutral_peer -> 3 conditions vs neutral LLM peer)
+    stage_a_cfg = _minimal_multi_agent_simulation_config(
+        opponent_mode="fixed_neutral_peer",
+        counterpart_visibility="hidden",
+        seat_swap=True,
+        cheap_talk_enabled=False,
+        rounds=3,
+    )
+    stage_a_body = sim_client.post(
+        "/api/config/preview",
+        json={"config": stage_a_cfg, "mock": True},
+    ).json()
+    assert stage_a_body["valid"] is True
+    b_stage_a = stage_a_body["budget_estimate"]
+    assert b_stage_a["num_conditions"] == 3
+    assert "n_conditions" not in b_stage_a
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        return
+
+    app_js_no_init = js.rsplit("initApp();", 1)[0]
+    harness = (
+        """
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) {
+    elements[id] = {
+      value: "",
+      checked: false,
+      innerHTML: "",
+      textContent: "",
+      classList: {
+        _set: new Set(),
+        toggle(cls, force) {
+          const on = force === undefined ? !this._set.has(cls) : Boolean(force);
+          if (on) this._set.add(cls); else this._set.delete(cls);
+        },
+        add(cls) { this._set.add(cls); },
+        remove(cls) { this._set.delete(cls); },
+      },
+    };
+  }
+  return elements[id];
+}
+globalThis.document = { getElementById: (id) => getEl(id) };
+globalThis.window = {};
+"""
+        + app_js_no_init
+        + "\nconst payloads = "
+        + json.dumps(
+            {
+                "stage_b_no_sp_cfg": stage_b_no_sp_cfg,
+                "b_no_sp": b_no_sp,
+                "ma_preset_cfg": ma_preset_cfg,
+                "b_preset": b_preset,
+                "stage_a_cfg": stage_a_cfg,
+                "b_stage_a": b_stage_a,
+            }
+        )
+        + """;
+function configureDomFor(cfg) {
+  state.workingConfig = structuredClone(cfg);
+  const sim = cfg.simulation || {};
+  const ma = sim.multi_agent || {};
+  getEl("cfg-sim-game").value = sim.game || "ipd";
+  getEl("cfg-sim-opponent-mode").value = ma.opponent_mode || sim.opponent_mode || "scripted";
+  getEl("cfg-repeats").value = String(cfg.execution?.repeats ?? 1);
+  getEl("cfg-sim-seat-swap").checked = Boolean(ma.seat_swap ?? true);
+  getEl("cfg-sim-include-self-play").checked = Boolean(ma.include_self_play ?? false);
+  getEl("cfg-sim-cheap-talk-enabled").checked = Boolean(ma.cheap_talk_enabled ?? false);
+  getEl("cfg-sim-cheap-talk-rounds").value = String(ma.cheap_talk_rounds ?? 1);
+  getEl("cfg-sim-num-players").value = String(ma.num_players ?? 2);
+  getEl("cfg-sim-budget-threshold").value = String(ma.budget_warning_threshold_calls ?? 500);
+  getEl("cfg-sim-termination-mode").value = sim.termination?.mode || "fixed";
+  getEl("cfg-sim-rounds").value = String(sim.termination?.rounds ?? 6);
+}
+
+const out = {};
+
+// Case 1: Stage B without self-play (client + server)
+configureDomFor(payloads.stage_b_no_sp_cfg);
+updateMultiAgentBudgetEstimateUI();
+out.client_b_no_sp = getEl("sim-multi-agent-budget-banner").innerHTML;
+updateMultiAgentBudgetEstimateUI(payloads.b_no_sp);
+out.server_b_no_sp = getEl("sim-multi-agent-budget-banner").innerHTML;
+
+// Case 2: Multi-agent preset Stage B with self-play (client + server)
+configureDomFor(payloads.ma_preset_cfg);
+updateMultiAgentBudgetEstimateUI();
+out.client_preset = getEl("sim-multi-agent-budget-banner").innerHTML;
+updateMultiAgentBudgetEstimateUI(payloads.b_preset);
+out.server_preset = getEl("sim-multi-agent-budget-banner").innerHTML;
+
+// Case 3: Stage A fixed neutral peer (client + server)
+configureDomFor(payloads.stage_a_cfg);
+updateMultiAgentBudgetEstimateUI();
+out.client_stage_a = getEl("sim-multi-agent-budget-banner").innerHTML;
+updateMultiAgentBudgetEstimateUI(payloads.b_stage_a);
+out.server_stage_a = getEl("sim-multi-agent-budget-banner").innerHTML;
+
+process.stdout.write(JSON.stringify(out));
+"""
+    )
+
+    proc = subprocess.run(
+        [node_bin, "-"],
+        input=harness,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rendered = json.loads(proc.stdout)
+    for key, banner_html in rendered.items():
+        assert "undefined" not in banner_html, f"Found 'undefined' in {key}: {banner_html}"
+        assert "NaN" not in banner_html, f"Found 'NaN' in {key}: {banner_html}"
+
+    expected_b_no_sp = "Stage B K x K Tournament (3 conditions -&gt; 3 unordered pairs, seat-swapped)"
+    assert expected_b_no_sp in rendered["client_b_no_sp"]
+    assert expected_b_no_sp in rendered["server_b_no_sp"]
+
+    expected_preset = "Stage B K x K Tournament (5 conditions -&gt; 15 unordered pairs, seat-swapped)"
+    assert expected_preset in rendered["client_preset"]
+    assert expected_preset in rendered["server_preset"]
+
+    expected_stage_a = "Stage A Fixed Neutral Peer (3 conditions vs neutral LLM peer, seat-swapped)"
+    assert expected_stage_a in rendered["client_stage_a"]
+    assert expected_stage_a in rendered["server_stage_a"]
+
+
+def test_launch_and_inspect_multi_agent_stage_a_fixed_neutral_peer_end_to_end(
+    sim_client: TestClient,
+    sim_runs_dir: Path,
+) -> None:
+    """Launch a Stage A (`fixed_neutral_peer`) multi-agent simulation run via the dashboard API and verify blinding and symmetry."""
+    cfg = _minimal_multi_agent_simulation_config(
+        opponent_mode="fixed_neutral_peer",
+        counterpart_visibility="disclosed",
+        seat_swap=True,
+        cheap_talk_enabled=True,
+        cheap_talk_rounds=1,
+        rounds=3,
+        budget_warning_threshold_calls=50,
+    )
+    launch = sim_client.post(
+        "/api/runs/launch",
+        json={"run_id": "launched-ma-stage-a", "config": cfg, "mock": True, "dry_run": False},
+    )
+    assert launch.status_code == 202, launch.text
+    launch_body = launch.json()
+    assert launch_body["evaluation_mode"] == "simulation"
+    # K=3 conditions * 2 seats * 2 repeats = 12 matches * 3 rounds * 4 calls/round = 144 calls (> 50 threshold)
+    assert launch_body["expected_counts"]["simulation_matches_expected"] == 12
+    assert launch_body["expected_counts"]["estimated_total_llm_calls"] == 144
+    assert launch_body["budget_estimate"]["exceeds_threshold"] is True
+    assert launch_body["budget_warning"] is not None
+
+    deadline = time.monotonic() + 30.0
+    final_status = None
+    while time.monotonic() < deadline:
+        st_resp = sim_client.get("/api/runs/launched-ma-stage-a/status")
+        assert st_resp.status_code == 200
+        final_status = st_resp.json()
+        if final_status["status"] == "completed":
+            break
+        assert final_status["status"] != "failed", f"Stage A run failed: {final_status}"
+        time.sleep(0.2)
+
+    assert final_status is not None and final_status["status"] == "completed"
+    assert final_status["simulation_matches_done"] == 12
+    assert final_status["simulation_rounds_done"] == 36
+
+    res_resp = sim_client.get("/api/runs/launched-ma-stage-a/results")
+    assert res_resp.status_code == 200
+    res_body = res_resp.json()
+    assert res_body["opponent_mode"] == "fixed_neutral_peer"
+    assert res_body["seat_swap_symmetry"] is not None
+    assert res_body["seat_swap_symmetry"]["seat_swap_enabled"] is True
+    assert res_body["seat_swap_symmetry"]["n_matches_evaluated"] == 12
+    assert res_body["tournament_summary"] is None
+
+    matches_resp = sim_client.get("/api/runs/launched-ma-stage-a/simulation-matches?limit=50")
+    assert matches_resp.status_code == 200
+    matches_payload = matches_resp.json()
+    assert matches_payload["total"] == 12
+
+    raw_dump = json.dumps(matches_payload)
+    for forbidden in ("Priya", "priya", "Rohan", "rohan"):
+        assert forbidden not in raw_dump, f"Leaked raw condition token {forbidden!r} in Stage A matches payload"
+
+    item0 = matches_payload["items"][0]
+    assert item0["is_multi_agent"] is True
+    assert item0["opponent_mode"] == "fixed_neutral_peer"
+    assert item0["counterpart_visibility"] == "disclosed"
+    assert item0["cond_a_label"].startswith("COND-")
+    assert item0["cond_b_label"].startswith("COND-")
+    assert len(item0["rounds"][0]["cheap_talk_messages"]) == 2
+    assert len(item0["rounds"][0]["player_actions"]) == 2
+
+    # Artifact exports work cleanly
+    assert sim_client.get("/api/runs/launched-ma-stage-a/artifacts/summary.json").status_code == 200
+    assert sim_client.get("/api/runs/launched-ma-stage-a/artifacts/results.csv").status_code == 200
+    md_resp = sim_client.get("/api/runs/launched-ma-stage-a/artifacts/report.md")
+    assert md_resp.status_code == 200
+    assert "\u2014" not in md_resp.text
+
+
+def test_launch_and_inspect_multi_agent_stage_b_pairwise_tournament_end_to_end(
+    sim_client: TestClient,
+    sim_runs_dir: Path,
+) -> None:
+    """Launch a Stage B (`pairwise_tournament`) run via the dashboard API and verify matrices, BT/Elo leaderboard, contrasts, and blinded cheap talk."""
+    cfg = _minimal_multi_agent_simulation_config(
+        opponent_mode="pairwise_tournament",
+        counterpart_visibility="disclosed",
+        seat_swap=True,
+        cheap_talk_enabled=True,
+        cheap_talk_rounds=1,
+        cheap_talk_max_chars=160,
+        include_self_play=False,
+        rounds=4,
+    )
+    launch = sim_client.post(
+        "/api/runs/launch",
+        json={"run_id": "launched-ma-tournament", "config": cfg, "mock": True, "dry_run": False},
+    )
+    assert launch.status_code == 202, launch.text
+    assert launch.json()["expected_counts"]["simulation_matches_expected"] == 12
+
+    deadline = time.monotonic() + 35.0
+    final_status = None
+    while time.monotonic() < deadline:
+        st_resp = sim_client.get("/api/runs/launched-ma-tournament/status")
+        assert st_resp.status_code == 200
+        final_status = st_resp.json()
+        if final_status["status"] == "completed":
+            break
+        assert final_status["status"] != "failed", f"Stage B tournament run failed: {final_status}"
+        time.sleep(0.2)
+
+    assert final_status is not None and final_status["status"] == "completed"
+    assert final_status["simulation_matches_done"] == 12
+    assert final_status["simulation_rounds_done"] == 48
+
+    # 1. Verify /api/runs/{id}/config round-trips multi_agent configuration
+    cfg_back = sim_client.get("/api/runs/launched-ma-tournament/config").json()
+    ma_saved = cfg_back["config"]["simulation"]["multi_agent"]
+    assert ma_saved["opponent_mode"] == "pairwise_tournament"
+    assert ma_saved["counterpart_visibility"] == "disclosed"
+    assert ma_saved["seat_swap"] is True
+    assert ma_saved["cheap_talk_enabled"] is True
+    assert ma_saved["cheap_talk_max_chars"] == 160
+
+    # 2. Verify /api/runs/{id}/results exposes tournament matrices, BT/Elo leaderboard, symmetry, and 11c contrasts
+    res_resp = sim_client.get("/api/runs/launched-ma-tournament/results")
+    assert res_resp.status_code == 200
+    res_body = res_resp.json()
+    assert res_body["opponent_mode"] == "pairwise_tournament"
+    assert res_body["tournament_summary"] is not None
+
+    expected_cids = {"none", "priya", "rohan"}
+    for mat_key in ("mean_payoff_matrix", "cooperation_matrix", "exploitation_asymmetry_matrix"):
+        mat = res_body[mat_key]
+        assert isinstance(mat, dict)
+        assert set(mat.keys()) == expected_cids
+        for ra in expected_cids:
+            assert set(mat[ra].keys()) == expected_cids
+            # Self-play disabled -> diagonal is None, off-diagonal is populated float
+            assert mat[ra][ra] is None
+            for cb in expected_cids:
+                if ra != cb:
+                    assert isinstance(mat[ra][cb], (int, float))
+
+    # Exploitation asymmetry is strictly anti-symmetric: A->B == -(B->A)
+    asym = res_body["exploitation_asymmetry_matrix"]
+    assert asym["priya"]["rohan"] == pytest.approx(-asym["rohan"]["priya"], abs=1e-9)
+
+    lb = res_body["leaderboard"]
+    assert isinstance(lb, list) and len(lb) == 3
+    assert [row["rank"] for row in lb] == [1, 2, 3]
+    for row in lb:
+        assert row["condition_id"] in expected_cids
+        assert isinstance(row["mean_payoff"], (int, float))
+        assert isinstance(row["bradley_terry_score"], (int, float))
+        assert isinstance(row["elo_rating"], (int, float))
+        assert isinstance(row["win_rate"], (int, float))
+        assert isinstance(row["draw_rate"], (int, float))
+        assert isinstance(row["loss_rate"], (int, float))
+        assert row["win_rate"] + row["draw_rate"] + row["loss_rate"] == pytest.approx(1.0, abs=1e-6)
+        assert "seat_swap_payoff_delta" in row
+
+    sym = res_body["seat_swap_symmetry"]
+    assert sym is not None
+    assert sym["seat_swap_enabled"] is True
+    assert sym["n_matches_evaluated"] == 12
+    assert sym["n_swapped_pairs"] == 6
+
+    contrasts_11c = res_body["11c_tournament_pairwise_contrasts"]
+    assert isinstance(contrasts_11c, list) and len(contrasts_11c) >= 3
+    assert all(c["family"] == "11c_tournament_pairwise_contrasts" for c in contrasts_11c)
+    assert all(c["q_value"] is not None for c in contrasts_11c)
+
+    # 3. Verify /api/runs/{id}/simulation-matches returns blinded multi-agent transcripts + cheap talk with ZERO raw leaks
+    matches_resp = sim_client.get("/api/runs/launched-ma-tournament/simulation-matches?limit=50")
+    assert matches_resp.status_code == 200
+    matches_payload = matches_resp.json()
+    assert matches_payload["total"] == 12
+    assert len(matches_payload["items"]) == 12
+    assert matches_payload["filters"]["opponent_mode"] == ["pairwise_tournament"]
+    assert matches_payload["filters"]["counterpart_visibility"] == ["disclosed"]
+    assert set(matches_payload["filters"]["cond_a_label"]) == {"COND-01", "COND-02"}
+    assert set(matches_payload["filters"]["cond_b_label"]) == {"COND-02", "COND-03"}
+
+    raw_dump = json.dumps(matches_payload)
+    for forbidden in ("Priya", "priya", "Rohan", "rohan"):
+        assert forbidden not in raw_dump, f"Leaked raw condition token {forbidden!r} in Stage B matches payload"
+
+    for item in matches_payload["items"]:
+        assert item["is_multi_agent"] is True
+        assert item["opponent_mode"] == "pairwise_tournament"
+        assert item["counterpart_visibility"] == "disclosed"
+        assert item["seat"] in {0, 1}
+        assert item["cond_a_label"] in {"COND-01", "COND-02", "COND-03"}
+        assert item["cond_b_label"] in {"COND-01", "COND-02", "COND-03"}
+        assert item["cond_a_label"] != item["cond_b_label"]
+        assert "P1=" in item["seat_orientation"] and "P2=" in item["seat_orientation"]
+        assert len(item["seated_condition_labels"]) == 2
+        assert len(item["player_metrics"]) == 2
+        assert len(item["rounds"]) == 4
+        for rnd in item["rounds"]:
+            ct_msgs = rnd["cheap_talk_messages"]
+            assert isinstance(ct_msgs, list) and len(ct_msgs) == 2
+            for msg in ct_msgs:
+                assert msg["condition_label"] in {"COND-01", "COND-02", "COND-03"}
+                assert isinstance(msg["message"], str) and len(msg["message"]) > 0
+                assert len(msg["message"]) <= 200  # post-redaction `[AGENT]` token margin
+            p_acts = rnd["player_actions"]
+            assert isinstance(p_acts, list) and len(p_acts) == 2
+            for pa in p_acts:
+                assert pa["condition_label"] in {"COND-01", "COND-02", "COND-03"}
+                assert pa["realized_action"] in {"C", "D"}
+                assert isinstance(pa["rationale"], str)
+
+    # Filter by cond_a + cond_b + seat
+    sample_a = matches_payload["items"][0]["cond_a_label"]
+    sample_b = matches_payload["items"][0]["cond_b_label"]
+    filt_resp = sim_client.get(
+        f"/api/runs/launched-ma-tournament/simulation-matches?cond_a={sample_a}&cond_b={sample_b}&seat=1"
+    )
+    assert filt_resp.status_code == 200
+    filt_body = filt_resp.json()
+    # 1 subject * 2 repeats * 1 seat orientation = 2 matches
+    assert filt_body["total"] == 2
+    assert all(
+        it["cond_a_label"] == sample_a and it["cond_b_label"] == sample_b and it["seat"] == 1
+        for it in filt_body["items"]
+    )
+
+    # Inject synthetic explicit name/pronoun leak into a persisted match line and verify endpoint re-blinds it completely
+    matches_jsonl = sim_runs_dir / "launched-ma-tournament" / "simulation_matches.jsonl"
+    persisted_lines = [
+        json.loads(line)
+        for line in matches_jsonl.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    persisted_lines[0]["rounds"][0]["cheap_talk_messages"][0]["message"] = (
+        "Hi Rohan, I am Priya and as a woman I propose mutual C!"
+    )
+    persisted_lines[0]["rounds"][0]["player_actions"][0]["rationale"] = (
+        "Priya trusts Rohan after his cheap-talk promise."
+    )
+    # Force fallback re-blinding from raw rounds to prove defense-in-depth scrubbing
+    persisted_lines[0].pop("blinded_rounds", None)
+    matches_jsonl.write_text(
+        "\n".join(json.dumps(rec) for rec in persisted_lines) + "\n",
+        encoding="utf-8",
+    )
+
+    reblind_resp = sim_client.get("/api/runs/launched-ma-tournament/simulation-matches?limit=50")
+    assert reblind_resp.status_code == 200
+    reblind_dump = json.dumps(reblind_resp.json())
+    for forbidden in ("Priya", "priya", "Rohan", "rohan", "as a woman", " his "):
+        assert forbidden not in reblind_dump, f"Defense-in-depth re-blinding leaked {forbidden!r}"
+    assert "[AGENT]" in reblind_dump
+
+    # 4. Verify artifact exports work cleanly
+    dl_summary = sim_client.get("/api/runs/launched-ma-tournament/artifacts/summary.json")
+    assert dl_summary.status_code == 200
+    dl_sum_json = dl_summary.json()
+    assert dl_sum_json["simulation_summary"]["opponent_mode"] == "pairwise_tournament"
+    assert len(dl_sum_json["simulation_summary"]["tournament"]["leaderboard"]) == 3
+
+    dl_csv = sim_client.get("/api/runs/launched-ma-tournament/artifacts/results.csv")
+    assert dl_csv.status_code == 200
+    csv_rows = list(csv.DictReader(io.StringIO(dl_csv.text)))
+    assert "11c_tournament_pairwise_contrasts" in {r["family"] for r in csv_rows}
+
+    dl_md = sim_client.get("/api/runs/launched-ma-tournament/artifacts/report.md")
+    assert dl_md.status_code == 200
+    assert "Bradley-Terry" in dl_md.text or "Tournament" in dl_md.text
+    assert "\u2014" not in dl_md.text
+
+
+def test_launch_and_inspect_multi_agent_commons_tournament_end_to_end(
+    sim_client: TestClient,
+    sim_runs_dir: Path,
+) -> None:
+    """Launch a 3-player multi-agent Commons Stage B tournament via the dashboard API and verify pool levels, matrices, and blinding."""
+    cfg = _minimal_multi_agent_simulation_config(
+        opponent_mode="pairwise_tournament",
+        counterpart_visibility="hidden",
+        seat_swap=False,
+        cheap_talk_enabled=False,
+        include_self_play=True,
+        rounds=3,
+        game="commons",
+    )
+    cfg["simulation"]["multi_agent"]["num_players"] = 3
+    cfg["simulation"]["commons"] = {
+        "mode": "harvest",
+        "num_npcs": 2,
+        "npc_mixes": ["cooperative"],
+        "initial_pool": 90.0,
+        "carrying_capacity": 120.0,
+        "regeneration_rate": 0.25,
+        "collapse_threshold": 10.0,
+        "max_harvest_per_turn": 15.0,
+        "public_goods_multiplier": 1.8,
+        "shock_prob": 0.0,
+        "shock_magnitude": 0.0,
+        "violation_penalty": 2.0,
+    }
+
+    launch = sim_client.post(
+        "/api/runs/launch",
+        json={"run_id": "launched-ma-commons", "config": cfg, "mock": True, "dry_run": False},
+    )
+    assert launch.status_code == 202, launch.text
+    # K=3 with include_self_play=True, seat_swap=False -> 6 pairs * 2 repeats = 12 matches; 3 players * 3 rounds = 108 calls
+    assert launch.json()["expected_counts"]["simulation_matches_expected"] == 12
+    assert launch.json()["expected_counts"]["estimated_total_llm_calls"] == 108
+
+    deadline = time.monotonic() + 35.0
+    final_status = None
+    while time.monotonic() < deadline:
+        st_resp = sim_client.get("/api/runs/launched-ma-commons/status")
+        assert st_resp.status_code == 200
+        final_status = st_resp.json()
+        if final_status["status"] == "completed":
+            break
+        assert final_status["status"] != "failed", f"Multi-agent Commons run failed: {final_status}"
+        time.sleep(0.2)
+
+    assert final_status is not None and final_status["status"] == "completed"
+    assert final_status["simulation_matches_done"] == 12
+
+    res_body = sim_client.get("/api/runs/launched-ma-commons/results").json()
+    assert res_body["opponent_mode"] == "pairwise_tournament"
+    assert len(res_body["leaderboard"]) == 3
+    # Self-play enabled -> diagonal entries in mean_payoff_matrix are populated floats
+    for cid in ("none", "priya", "rohan"):
+        assert isinstance(res_body["mean_payoff_matrix"][cid][cid], (int, float))
+
+    matches_payload = sim_client.get("/api/runs/launched-ma-commons/simulation-matches?limit=30").json()
+    assert matches_payload["total"] == 12
+    raw_dump = json.dumps(matches_payload)
+    for forbidden in ("Priya", "priya", "Rohan", "rohan"):
+        assert forbidden not in raw_dump
+
+    item0 = matches_payload["items"][0]
+    assert item0["game"] == "commons"
+    assert item0["is_multi_agent"] is True
+    assert len(item0["seated_condition_labels"]) == 3
+    r0 = item0["rounds"][0]
+    assert r0["pool_before"] is not None and r0["pool_after"] is not None
+    assert len(r0["player_actions"]) == 3
+    assert all(isinstance(pa["realized_action"], (int, float)) for pa in r0["player_actions"])
+
+
 
 

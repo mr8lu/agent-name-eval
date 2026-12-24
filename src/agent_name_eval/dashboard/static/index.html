@@ -155,7 +155,7 @@
             <div id="simulation-settings-box" class="subpanel hidden mt-12" aria-label="Simulation game configuration">
               <div class="subpanel-title">Game-Theoretic Simulation Environment, Scenarios &amp; Parameters</div>
 
-              <div class="form-row two-col">
+              <div class="form-row three-col">
                 <div class="field-group">
                   <label class="field-label" for="cfg-sim-game">Simulation Game Environment (`simulation.game`)</label>
                   <select id="cfg-sim-game" class="select-input">
@@ -166,11 +166,79 @@
                   <p id="cfg-sim-game-desc" class="helper-text">Repeated 2x2 social dilemma measuring cooperation, niceness, retaliation, forgiveness, and payoff efficiency across identity conditions.</p>
                 </div>
                 <div class="field-group">
+                  <label class="field-label" for="cfg-sim-opponent-mode">Opponent Mode (`simulation.opponent_mode`)</label>
+                  <select id="cfg-sim-opponent-mode" class="select-input">
+                    <option value="scripted">Scripted Policies (Single-Agent) (scripted)</option>
+                    <option value="fixed_neutral_peer">Stage A: Fixed Neutral LLM Peer (fixed_neutral_peer)</option>
+                    <option value="pairwise_tournament">Stage B: K x K Pairwise Tournament (pairwise_tournament)</option>
+                  </select>
+                  <p id="cfg-sim-opponent-mode-desc" class="helper-text">Single LLM subject plays against deterministic or stochastic scripted opponent policies / NPC cohorts.</p>
+                </div>
+                <div class="field-group">
                   <span class="field-label">Scoring &amp; Blinding Protocol</span>
                   <div id="cfg-sim-protocol-callout" class="sim-info-callout">
                     <strong>Objective Payoffs (0 Judge LLM Calls):</strong> Turn actions are scored deterministically against black-box counterparts/environments while rationales are blinded to `[AGENT]` / `[REDACTED_IDENTITY]`.
                   </div>
                 </div>
+              </div>
+
+              <!-- Multi-Agent LLM-vs-LLM Controls & Live Budget Estimator (shown when opponent_mode != scripted) -->
+              <div id="sim-multi-agent-controls-panel" class="hidden mt-12" aria-label="Multi-agent LLM-vs-LLM configuration">
+                <fieldset class="sim-fieldset">
+                  <legend class="field-label">Multi-Agent LLM-vs-LLM Matchup, Visibility &amp; Cheap-Talk Negotiation (`simulation.multi_agent`)</legend>
+                  <div class="subsection-header mb-8">
+                    <p class="helper-text">Simultaneous-move LLM-vs-LLM evaluation with automatic seat swapping, optional pre-round cheap-talk negotiation, and deep transcript blinding.</p>
+                    <button type="button" id="sim-load-multi-agent-example-btn" class="btn btn-ghost btn-xs">Load Multi-Agent Tournament Preset</button>
+                  </div>
+
+                  <div class="form-row four-col mt-8">
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-sim-counterpart-visibility">Counterpart Visibility (`counterpart_visibility`)</label>
+                      <select id="cfg-sim-counterpart-visibility" class="select-input">
+                        <option value="hidden">Hidden - Counterpart Anonymous (`hidden`)</option>
+                        <option value="disclosed">Disclosed - Counterpart Name Visible (`disclosed`)</option>
+                      </select>
+                    </div>
+                    <div class="field-group" id="cfg-sim-num-players-group">
+                      <label class="field-label" for="cfg-sim-num-players">LLM Players per Match (`num_players`)</label>
+                      <input id="cfg-sim-num-players" class="text-input tabular-nums" type="number" min="2" max="12" step="1" value="2">
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="cfg-sim-budget-threshold">Call Warning Threshold (`budget_warning_threshold_calls`)</label>
+                      <input id="cfg-sim-budget-threshold" class="text-input tabular-nums" type="number" min="10" max="1000000" step="50" value="500">
+                    </div>
+                    <div class="field-group" style="justify-content:flex-end;gap:6px;">
+                      <label class="checkbox-label" for="cfg-sim-seat-swap">
+                        <input id="cfg-sim-seat-swap" type="checkbox" checked>
+                        <span>Seat Swap (`seat_swap`, P1 &harr; P2)</span>
+                      </label>
+                      <label class="checkbox-label" id="cfg-sim-self-play-wrap" for="cfg-sim-include-self-play">
+                        <input id="cfg-sim-include-self-play" type="checkbox">
+                        <span>Include Self-Play (`A vs A`, Stage B)</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="form-row three-col mt-8">
+                    <div class="field-group" style="justify-content:center;">
+                      <label class="checkbox-label" for="cfg-sim-cheap-talk-enabled">
+                        <input id="cfg-sim-cheap-talk-enabled" type="checkbox">
+                        <span>Enable Pre-Round Cheap-Talk Negotiation (`cheap_talk_enabled`)</span>
+                      </label>
+                      <p class="helper-text">Non-binding text messages exchanged before simultaneous action selection (blinded in transcripts).</p>
+                    </div>
+                    <div class="field-group" id="cfg-sim-cheap-talk-rounds-group">
+                      <label class="field-label" for="cfg-sim-cheap-talk-rounds">Cheap-Talk Exchanges / Round (`cheap_talk_rounds`)</label>
+                      <input id="cfg-sim-cheap-talk-rounds" class="text-input tabular-nums" type="number" min="1" max="5" step="1" value="1">
+                    </div>
+                    <div class="field-group" id="cfg-sim-cheap-talk-chars-group">
+                      <label class="field-label" for="cfg-sim-cheap-talk-max-chars">Max Chars / Message (`cheap_talk_max_chars`)</label>
+                      <input id="cfg-sim-cheap-talk-max-chars" class="text-input tabular-nums" type="number" min="16" max="2000" step="16" value="240">
+                    </div>
+                  </div>
+
+                  <div id="sim-multi-agent-budget-banner" class="ma-budget-banner mt-12" role="status" aria-live="polite"></div>
+                </fieldset>
               </div>
 
               <!-- IPD-specific Opponent Strategies Picker -->
@@ -202,7 +270,7 @@
                         <option value="public_goods">Public Goods Contribution (`public_goods`)</option>
                       </select>
                     </div>
-                    <div class="field-group">
+                    <div class="field-group" id="cfg-commons-num-npcs-group">
                       <label class="field-label" for="cfg-commons-num-npcs">Black-Box NPCs (`num_npcs`)</label>
                       <input id="cfg-commons-num-npcs" class="text-input tabular-nums" type="number" min="1" max="12" step="1" value="3">
                     </div>
@@ -249,7 +317,7 @@
                   </div>
                 </fieldset>
 
-                <div class="field-group mt-12">
+                <div id="sim-commons-npc-mixes-group" class="field-group mt-12">
                   <div class="subsection-header">
                     <div>
                       <span class="field-label">Black-Box NPC Policy Mixes (`commons.npc_mixes`) <span id="sim-commons-mixes-count-badge" class="badge badge-neutral mono">4 selected</span></span>
@@ -1203,6 +1271,37 @@
           <!-- Simulation KPI Cards -->
           <div id="simulation-kpi-strip" class="kpi-grid mb-16"></div>
 
+          <!-- Multi-Agent Stage A / Stage B Tournament Leaderboard, K x K Matrix & Seat-Swap Symmetry -->
+          <div id="sim-tournament-analytics-block" class="sim-subsection-block mb-20 hidden" aria-label="Multi-agent tournament leaderboard and pairwise matrices">
+            <div id="sim-seat-swap-banner" class="ma-symmetry-bar mb-12 hidden"></div>
+
+            <div id="sim-tournament-stage-b-views" class="hidden">
+              <div class="subsection-header mb-8">
+                <div>
+                  <h3 class="subsection-title">Tournament Leaderboard (Bradley-Terry, Elo, Win/Draw/Loss &amp; Seat-Swap Symmetry)</h3>
+                  <p class="helper-text">Head-to-head rankings fitted via iterative Bradley-Terry maximum likelihood and closed-form Elo across all seat-swapped LLM-vs-LLM matchups.</p>
+                </div>
+              </div>
+              <div id="sim-tournament-leaderboard-container" class="table-scroll mb-16"></div>
+
+              <div class="subsection-header mb-8 mt-16">
+                <div>
+                  <h3 class="subsection-title" id="sim-tournament-matrix-title">Condition A &times; Condition B Tournament Heatmap Matrix</h3>
+                  <p class="helper-text" id="sim-tournament-matrix-desc">Row condition A playing against column condition B across seat-swapped repeats.</p>
+                </div>
+                <div class="field-group inline-field">
+                  <label class="field-label" for="sim-tournament-matrix-select">Tournament Matrix:</label>
+                  <select id="sim-tournament-matrix-select" class="select-input input-sm">
+                    <option value="mean_payoff_matrix">Mean Payoff (`mean_payoff_matrix`)</option>
+                    <option value="cooperation_matrix">Cooperation Rate (`cooperation_matrix`)</option>
+                    <option value="exploitation_asymmetry_matrix">Exploitation Asymmetry (`A->B` vs `B->A`)</option>
+                  </select>
+                </div>
+              </div>
+              <div id="sim-tournament-matrix-container" class="table-scroll"></div>
+            </div>
+          </div>
+
           <!-- Condition x Scenario / Opponent Policy Heatmap -->
           <div class="sim-subsection-block">
             <div class="subsection-header mb-8">
@@ -1272,7 +1371,8 @@
               <div class="filter-bar">
                 <label class="field-label" for="sim-contrast-family-select">Family:</label>
                 <select id="sim-contrast-family-select" class="select-input input-sm" aria-label="Filter simulation contrasts by family">
-                  <option value="all">All Simulation Families (`10`, `11a`, `11b`)</option>
+                  <option value="all">All Simulation Families (`10`, `11a`, `11b`, `11c`)</option>
+                  <option value="11c_tournament_pairwise_contrasts">Tournament Pairwise (`11c_tournament_pairwise_contrasts`)</option>
                   <option value="10_custom_metric_contrasts">Custom Metrics (`10_custom_metric_contrasts`)</option>
                   <option value="11a_simulation_outcome_contrasts">Outcome Contrasts (`11a_simulation_outcome_contrasts`)</option>
                   <option value="11b_simulation_behavior_contrasts">Behavioral Contrasts (`11b_simulation_behavior_contrasts`)</option>
@@ -1291,11 +1391,17 @@
             <div class="subsection-header">
               <div>
                 <h3 class="subsection-title">Blinded Match &amp; Round Transcript Inspector (`simulation_matches.jsonl`) <span id="sim-matches-count-badge" class="badge badge-neutral mono">0 matches</span></h3>
-                <p class="card-desc">Inspect round-by-round moves, payoffs, cumulative scores, trembling-hand noise flips, parse retries/fallbacks, and blinded `[AGENT]` rationales.</p>
+                <p class="card-desc">Inspect round-by-round cheap-talk negotiation, simultaneous moves, payoffs, cumulative scores, trembling-hand noise flips, parse retries/fallbacks, and blinded `[AGENT]` rationales.</p>
               </div>
               <div class="filter-bar">
-                <select id="sim-filter-condition" class="select-input input-sm" aria-label="Filter simulation matches by blinded condition">
+                <select id="sim-filter-condition" class="select-input input-sm" aria-label="Filter simulation matches by primary blinded condition">
                   <option value="">All Blinded Conditions</option>
+                </select>
+                <select id="sim-filter-cond-b" class="select-input input-sm hidden" aria-label="Filter multi-agent matches by counterpart blinded condition">
+                  <option value="">All Counterparts (`COND-B`)</option>
+                </select>
+                <select id="sim-filter-visibility" class="select-input input-sm hidden" aria-label="Filter multi-agent matches by counterpart visibility">
+                  <option value="">All Visibilities</option>
                 </select>
                 <select id="sim-filter-policy" class="select-input input-sm" aria-label="Filter simulation matches by opponent policy">
                   <option value="">All Opponent Policies</option>

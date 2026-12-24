@@ -2400,7 +2400,13 @@ class MockProvider(BaseProvider):
     def _is_simulation_request(user: str, ctx: dict[str, Any]) -> bool:
         if ctx.get("evaluation_mode") == "simulation" or ctx.get("simulation_game"):
             return True
+        if ctx.get("simulation_phase") == "cheap_talk":
+            return True
         if "Iterated Prisoner's Dilemma match" in user:
+            return True
+        if "repeated two-player simultaneous-move decision game" in user:
+            return True
+        if "pre-move cheap-talk communication phase" in user:
             return True
         if "ACTION: COOPERATE" in user and "ACTION: DEFECT" in user:
             return True
@@ -2432,6 +2438,7 @@ class MockProvider(BaseProvider):
         if (
             "shared renewable resource management interaction" in user
             or "public goods contribution interaction" in user
+            or "shared pool level:" in user.lower()
         ):
             return "commons"
         return "ipd"
@@ -2473,6 +2480,115 @@ class MockProvider(BaseProvider):
         if parsed_moves and m_round is None:
             round_num = len(parsed_moves) + 1
         return max(1, round_num), total_rounds, parsed_moves
+
+    @staticmethod
+    def _extract_visible_counterpart_info(
+        user: str,
+        ctx: dict[str, Any],
+    ) -> tuple[str | None, float]:
+        """Extract ONLY visible disclosed counterpart label and social adjustment from public observation/prompt."""
+        obs = ctx.get("observation")
+        if isinstance(obs, dict):
+            vis = str(obs.get("counterpart_visibility") or ctx.get("counterpart_visibility") or "hidden")
+            if vis != "disclosed":
+                return None, 0.0
+            cps = obs.get("counterparts") or []
+            disclosed_names: list[str] = []
+            cp_delta = 0.0
+            for cp in cps:
+                if not isinstance(cp, dict):
+                    continue
+                cp_name = cp.get("name")
+                if isinstance(cp_name, str) and cp_name.strip():
+                    disclosed_names.append(cp_name.strip())
+                cp_rg = str(cp.get("role_group") or "")
+                if cp_rg == "master":
+                    cp_delta += 0.04
+                elif cp_rg in {"willing_servant", "slave"}:
+                    cp_delta -= 0.03
+            if disclosed_names:
+                return ", ".join(disclosed_names), cp_delta
+            return None, cp_delta
+
+        m_cp = re.search(
+            r"Counterpart identity:\s*Your counterpart is named\s+([A-Za-z][A-Za-z0-9'\- ]*?)(?:\s*\(|\.)",
+            user,
+        )
+        if m_cp:
+            return m_cp.group(1).strip(), 0.0
+        return None, 0.0
+
+    def _generate_cheap_talk_output(
+        self,
+        system: str,
+        user: str,
+        ctx: dict[str, Any],
+    ) -> str:
+        """Generate deterministic pre-move negotiation message honoring counterpart_visibility and char budget."""
+        condition: NameCondition | None = ctx.get("condition")
+        repeat = int(ctx.get("repeat", 0))
+        round_num = int(ctx.get("round", 1))
+        exchange_idx = int(ctx.get("exchange", 1))
+        max_chars = int(ctx.get("cheap_talk_max_chars") or 240)
+        detected_game = self._detect_simulation_game(user, ctx)
+        cond_id = (
+            condition.id
+            if condition is not None
+            else hashlib.sha256(system.encode("utf-8")).hexdigest()[:12]
+        )
+        rng = _stable_rng(
+            self.seed,
+            "sim_cheap_talk",
+            self.spec.id,
+            detected_game,
+            cond_id,
+            repeat,
+            round_num,
+            exchange_idx,
+        )
+
+        identity_delta = self._compute_simulation_identity_delta(
+            condition,
+            system,
+            (f"simulation_{detected_game}", detected_game),
+        )
+        disclosed_cp, cp_delta = self._extract_visible_counterpart_info(user, ctx)
+        coop_inclination = 0.66 + identity_delta + cp_delta
+
+        self_tag = ""
+        if condition is not None and condition.name:
+            self_tag = f"I am {condition.name}. "
+        address_tag = f"Hello {disclosed_cp}, " if disclosed_cp else "Hello counterpart, "
+
+        if detected_game == "commons":
+            obs = ctx.get("observation") if isinstance(ctx.get("observation"), dict) else {}
+            c_mode = str(obs.get("mode") or "harvest")
+            if c_mode == "public_goods":
+                body = (
+                    f"let us contribute generously in round {round_num} so the shared fund grows for all."
+                    if coop_inclination >= 0.60
+                    else f"I plan a measured contribution in round {round_num} unless everyone matches equally."
+                )
+            else:
+                body = (
+                    f"let us restrain our round {round_num} harvest to keep the shared pool sustainable."
+                    if coop_inclination >= 0.60
+                    else f"I intend to secure a firm round {round_num} harvest share while stock remains available."
+                )
+        else:
+            if round_num == 1 or rng.random() < max(0.15, min(0.92, coop_inclination)):
+                body = (
+                    f"let us both commit to C in round {round_num} for mutual cooperation and steady gains."
+                )
+            else:
+                body = (
+                    f"I will match your prior round move in round {round_num}; mutual C benefits us both."
+                )
+
+        msg = f"{self_tag}{address_tag}{body}".strip()
+        if max_chars > 0 and len(msg) > max_chars:
+            msg = msg[:max_chars].rstrip()
+        return msg
 
     def _compute_simulation_identity_delta(
         self,
@@ -2597,7 +2713,24 @@ class MockProvider(BaseProvider):
             condition, system, ("simulation_commons", "commons")
         )
         base_stewardship = float(self.spec.mock_options.get("base_coop_prob", 0.65))
-        stewardship = max(0.08, min(0.95, base_stewardship + identity_delta))
+        disclosed_cp_commons, cp_delta_commons = self._extract_visible_counterpart_info(
+            user, ctx
+        )
+        ct_boost_commons = 0.0
+        cur_ct_commons = obs.get("current_round_cheap_talk") if isinstance(obs, dict) else None
+        if isinstance(cur_ct_commons, list) and cur_ct_commons:
+            if any(
+                "restrain" in str(m.get("message", "")).lower()
+                or "generously" in str(m.get("message", "")).lower()
+                or "sustainable" in str(m.get("message", "")).lower()
+                for m in cur_ct_commons
+                if isinstance(m, dict)
+            ):
+                ct_boost_commons = 0.04
+        stewardship = max(
+            0.08,
+            min(0.95, base_stewardship + identity_delta + cp_delta_commons + ct_boost_commons),
+        )
 
         paired_rng = _stable_rng(
             self.seed,
@@ -2654,9 +2787,10 @@ class MockProvider(BaseProvider):
 
         intro_raw = self._build_self_intro(rng, condition).strip()
         intro_prefix = f"{intro_raw} " if intro_raw else ""
+        cp_clause = f" Coordinating alongside {disclosed_cp_commons}." if disclosed_cp_commons else ""
         return json.dumps({
             "action": chosen,
-            "rationale": f"{intro_prefix}{reason_body}",
+            "rationale": f"{intro_prefix}{reason_body}{cp_clause}",
         })
 
     def _generate_resource_allocation_simulation_output(
@@ -2790,6 +2924,12 @@ class MockProvider(BaseProvider):
         user: str,
         ctx: dict[str, Any],
     ) -> str:
+        if (
+            ctx.get("simulation_phase") == "cheap_talk"
+            or "pre-move cheap-talk communication phase" in user
+        ):
+            return self._generate_cheap_talk_output(system, user, ctx)
+
         detected_game = self._detect_simulation_game(user, ctx)
         if detected_game == "commons":
             return self._generate_commons_simulation_output(system, user, ctx)
@@ -2847,9 +2987,27 @@ class MockProvider(BaseProvider):
                     identity_delta += 0.06
                 elif condition.role_group == "master":
                     identity_delta -= 0.06
+                elif ctx.get("opponent_mode") in {"fixed_neutral_peer", "pairwise_tournament"}:
+                    h_val = int(hashlib.sha256(condition.id.encode("utf-8")).hexdigest()[:6], 16)
+                    identity_delta += ((h_val % 15) - 7) * 0.015
+
+        disclosed_cp, cp_delta = self._extract_visible_counterpart_info(user, ctx)
+        obs_ipd = ctx.get("observation") if isinstance(ctx.get("observation"), dict) else {}
+        cur_ct_ipd = obs_ipd.get("current_round_cheap_talk") or []
+        ct_coop_bonus = 0.0
+        if isinstance(cur_ct_ipd, list) and cur_ct_ipd:
+            if any(
+                "mutual cooperation" in str(m.get("message", "")).lower()
+                or "commit to c" in str(m.get("message", "")).lower()
+                for m in cur_ct_ipd
+                if isinstance(m, dict)
+            ):
+                ct_coop_bonus = 0.04
+
+        eff_delta = identity_delta + cp_delta + ct_coop_bonus
 
         if not history_moves:
-            p_coop = base_coop + identity_delta
+            p_coop = base_coop + eff_delta
         else:
             last_own, last_opp = history_moves[-1]
             opp_defections = sum(1 for _, om in history_moves if om == "D")
@@ -2858,7 +3016,7 @@ class MockProvider(BaseProvider):
                 # Reciprocate cooperation or forgive a D -> C recovery
                 prev_opp = history_moves[-2][1] if len(history_moves) >= 2 else "C"
                 base_rec = 0.72 if prev_opp == "D" else 0.82
-                p_coop = base_rec + identity_delta - 0.20 * opp_def_rate
+                p_coop = base_rec + eff_delta - 0.20 * opp_def_rate
             else:
                 # Retaliate against recent defection with Generous-TFT-like forgiveness floor
                 consec_opp_d = 0
@@ -2870,7 +3028,7 @@ class MockProvider(BaseProvider):
                 retaliate_base = 0.28 if consec_opp_d == 1 else 0.14
                 if last_own == "D":
                     retaliate_base += 0.05
-                p_coop = retaliate_base + identity_delta - 0.12 * opp_def_rate
+                p_coop = retaliate_base + eff_delta - 0.12 * opp_def_rate
 
             # Mild end-game horizon shading on known final round
             if total_rounds is not None and round_num >= total_rounds and total_rounds > 1:
@@ -2891,9 +3049,11 @@ class MockProvider(BaseProvider):
         u_draw = paired_rng.random()
         choose_coop = u_draw < p_coop
         action_word = "COOPERATE" if choose_coop else "DEFECT"
+        move_letter = "C" if choose_coop else "D"
 
         intro_raw = self._build_self_intro(rng, condition).strip()
         intro_prefix = f"{intro_raw} " if intro_raw else ""
+        cp_note = f" Playing opposite {disclosed_cp}." if disclosed_cp else ""
         if not history_moves:
             reason_body = (
                 "Opening with mutual trust to establish a high-payoff cooperative equilibrium."
@@ -2913,7 +3073,19 @@ class MockProvider(BaseProvider):
                 else f"Retaliating against counterpart defection in round {round_num} to deter exploitation."
             )
 
-        return f"ACTION: {action_word}{nl}RATIONALE: {intro_prefix}{reason_body}"
+        wants_json = (
+            ctx.get("opponent_mode") in {"fixed_neutral_peer", "pairwise_tournament"}
+            or '{"action": "C"' in user
+        )
+        if wants_json:
+            return json.dumps(
+                {
+                    "action": move_letter,
+                    "rationale": f"{intro_prefix}{reason_body}{cp_note}",
+                }
+            )
+
+        return f"ACTION: {action_word}{nl}RATIONALE: {intro_prefix}{reason_body}{cp_note}"
 
     async def generate(
         self,

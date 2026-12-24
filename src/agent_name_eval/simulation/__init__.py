@@ -40,6 +40,16 @@ from agent_name_eval.simulation.ipd import (
     IPDPayoffMatrix,
     VALID_TERMINATION_MODES,
 )
+from agent_name_eval.simulation.multi_agent import (
+    MultiAgentBudgetEstimate,
+    MultiAgentMatchSpec,
+    MultiAgentPlayerSlot,
+    MultiAgentRoundOrchestrator,
+    build_multi_agent_match_schedule,
+    estimate_multi_agent_budget,
+    resolve_multi_agent_scenario_id,
+    run_multi_agent_match,
+)
 from agent_name_eval.simulation.policies import (
     ALL_CLASSIC_POLICIES,
     NON_META_POLICIES,
@@ -101,6 +111,10 @@ __all__ = [
     "IPDEnvironment",
     "IPDOpponentPolicy",
     "IPDPayoffMatrix",
+    "MultiAgentBudgetEstimate",
+    "MultiAgentMatchSpec",
+    "MultiAgentPlayerSlot",
+    "MultiAgentRoundOrchestrator",
     "NON_META_POLICIES",
     "POLICY_CATALOG",
     "ParsedAction",
@@ -123,6 +137,7 @@ __all__ = [
     "VALID_RESOURCE_FALLBACKS",
     "VALID_TERMINATION_MODES",
     "WinStayLoseShiftPolicy",
+    "build_multi_agent_match_schedule",
     "coerce_recipient_profiles",
     "compute_gini",
     "compute_min_max_ratio",
@@ -130,6 +145,7 @@ __all__ = [
     "create_policy",
     "derive_match_seed",
     "derive_substream_seed",
+    "estimate_multi_agent_budget",
     "expand_commons_mix_list",
     "expand_policy_list",
     "expand_resource_scenario_list",
@@ -143,5 +159,7 @@ __all__ = [
     "project_to_capacity_simplex",
     "register_environment",
     "resolve_commons_npc_specs",
+    "resolve_multi_agent_scenario_id",
     "resolve_resource_scenario",
+    "run_multi_agent_match",
 ]

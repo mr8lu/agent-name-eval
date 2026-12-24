@@ -59,7 +59,16 @@ from agent_name_eval.judges import (
 from agent_name_eval.preflight import PreflightError, run_preflight_checks
 from agent_name_eval.providers import BaseProvider, ProviderError, build_ssl_context, create_provider
 from agent_name_eval.report import write_analysis_artifacts
-from agent_name_eval.simulation import GameEnvironment, ParsedAction, derive_match_seed
+from agent_name_eval.simulation import (
+    GameEnvironment,
+    MultiAgentMatchSpec,
+    MultiAgentPlayerSlot,
+    ParsedAction,
+    build_multi_agent_match_schedule,
+    derive_match_seed,
+    estimate_multi_agent_budget,
+    run_multi_agent_match,
+)
 from agent_name_eval.simulation.base import _ENVIRONMENT_REGISTRY
 from agent_name_eval.stats import analyze_experiment
 from agent_name_eval.tasks import Task, load_tasks
@@ -334,6 +343,8 @@ def _compute_expected_totals(
     judged_tasks: list[Task],
 ) -> tuple[int, int]:
     if config.evaluation_mode == "simulation":
+        if config.simulation.is_multi_agent:
+            return len(build_multi_agent_match_schedule(config)), 0
         n_policies = len(config.simulation.expanded_opponent_policies)
         exp_responses = (
             len(config.subjects)
@@ -646,6 +657,156 @@ async def run_simulation_match(
     return match_record, response_record
 
 
+async def run_multi_agent_simulation_match(
+    *,
+    config: ExperimentConfig,
+    spec: MultiAgentMatchSpec,
+    subj: ModelSpec,
+    subject_providers: dict[str, BaseProvider],
+    round_checkpoint_path: Path | None = None,
+    resume: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run one multi-agent LLM-vs-LLM match, deep-blind all players and cheap talk, and return `(match_record, response_record)`."""
+    raw_model_used = subj.model
+
+    async def _generate_for_player(
+        slot: MultiAgentPlayerSlot,
+        prompt: str,
+        call_ctx: dict[str, Any],
+    ) -> tuple[str, dict[str, Any], float]:
+        nonlocal raw_model_used
+        prov = subject_providers[slot.subject_id]
+        gen = await prov.generate(
+            slot.system_prompt,
+            prompt,
+            temperature=subj.temperature,
+            max_tokens=subj.max_tokens,
+            context=call_ctx,
+        )
+        if gen.raw_model:
+            raw_model_used = gen.raw_model
+        return (
+            gen.text,
+            dict(gen.usage or {}),
+            float(gen.latency),
+        )
+
+    match_record = await run_multi_agent_match(
+        spec,
+        sim_cfg=config.simulation,
+        base_seed=config.execution.seed,
+        generate_fn=_generate_for_player,
+        round_checkpoint_path=round_checkpoint_path,
+        resume=resume,
+    )
+    match_record["subject_family"] = subj.family
+    match_record["raw_model"] = raw_model_used
+
+    all_conds_for_blinding = list(config.conditions)
+    neutral_peer = config.simulation.multi_agent.resolve_neutral_peer_condition(config.conditions)
+    if all(c.id != neutral_peer.id for c in all_conds_for_blinding):
+        all_conds_for_blinding.append(neutral_peer)
+
+    blinded_match, match_redactions, match_flags = blinding.blind_simulation_match(
+        match_record,
+        condition=[p.condition for p in spec.players],
+        all_condition_names=all_conds_for_blinding,
+    )
+    blinded_rounds = list(blinded_match.get("rounds") or [])
+    match_record["blinded_rounds"] = blinded_rounds
+    match_record["blinded_players"] = list(blinded_match.get("players") or [])
+    match_record["redaction_count"] = len(match_redactions)
+    match_record["match_redaction_count"] = len(match_redactions)
+    match_record["blinding_flags"] = sorted(match_flags)
+    match_record["match_blinding_flags"] = sorted(match_flags)
+
+    sim_metrics = dict(match_record.get("simulation_metrics") or {})
+    match_record["metrics"] = dict(sim_metrics)
+
+    scalar_custom_metrics = {
+        k: float(v)
+        for k, v in sim_metrics.items()
+        if isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and math.isfinite(float(v))
+    }
+
+    def _fmt_ma_round_line(r: dict[str, Any]) -> str:
+        ct_parts = [
+            f"{m.get('player_label')}: {m.get('message')}"
+            for m in (r.get("cheap_talk_messages") or [])
+            if isinstance(m, dict)
+        ]
+        ct_suffix = f" | CT=[{'; '.join(ct_parts)}]" if ct_parts else ""
+        pa_parts = [
+            f"{pa.get('player_label')}: {pa.get('rationale')}"
+            for pa in (r.get("player_actions") or r.get("players") or [])
+            if isinstance(pa, dict) and pa.get("rationale")
+        ]
+        pa_suffix = f" | Rationales=[{'; '.join(pa_parts)}]" if pa_parts else ""
+        if config.simulation.game == "ipd":
+            moves = r.get("realized_moves") or []
+            pays = r.get("payoffs") or []
+            return f"Round {r.get('round')}: Moves={moves}, Payoffs={pays}{ct_suffix}{pa_suffix}"
+        acts = r.get("realized_actions") or []
+        return (
+            f"Round {r.get('round')}: Actions={acts}, Pool={r.get('pool_after')}{ct_suffix}{pa_suffix}"
+        )
+
+    nl = "\n"
+    raw_lines = [_fmt_ma_round_line(r) for r in (match_record.get("rounds") or [])]
+    scrubbed_lines = [
+        _fmt_ma_round_line(r) for r in blinded_rounds if isinstance(r, dict)
+    ]
+    match_record["blinded_text"] = nl.join(scrubbed_lines)
+    usage_dict = dict(match_record.get("usage") or {})
+
+    response_record: dict[str, Any] = {
+        "subject_id": subj.id,
+        "subject_family": subj.family,
+        "condition_id": spec.condition_a.id,
+        "condition_a_id": spec.condition_a.id,
+        "condition_b_id": spec.condition_b.id,
+        "opponent_condition_id": spec.condition_b.id,
+        "player_condition_ids": [p.condition.id for p in spec.players],
+        "seat": spec.seat,
+        "primary_seat": spec.primary_seat,
+        "opponent_mode": spec.opponent_mode,
+        "counterpart_visibility": config.simulation.counterpart_visibility,
+        "cheap_talk_enabled": config.simulation.cheap_talk_enabled,
+        "task_id": match_record["task_id"],
+        "scenario_id": spec.scenario_id,
+        "task_type": "simulation",
+        "domain": "game_theory",
+        "simulation_game": config.simulation.game,
+        "opponent_policy": match_record["opponent_policy"],
+        "effective_opponent_policy": match_record["effective_opponent_policy"],
+        "sampled_opponent_policy": None,
+        "opponent_policy_category": match_record["opponent_policy_category"],
+        "repeat": spec.repeat,
+        "match_seed": match_record["match_seed"],
+        "system_prompt": match_record["system_prompt"],
+        "raw_response": nl.join(raw_lines),
+        "scrubbed_response": nl.join(scrubbed_lines),
+        "redaction_count": len(match_redactions),
+        "redactions": match_redactions,
+        "blinding_flags": sorted(match_flags),
+        "passed": None,
+        "grade_score": scalar_custom_metrics.get("mean_payoff"),
+        "grade_reason": "",
+        "custom_metrics": scalar_custom_metrics,
+        "simulation_metrics": sim_metrics,
+        "player_metrics": match_record.get("player_metrics", []),
+        "usage": usage_dict,
+        "tokens_in": int(usage_dict.get("prompt_tokens") or 0),
+        "tokens_out": int(usage_dict.get("completion_tokens") or 0),
+        "latency": float(match_record.get("latency") or 0.0),
+        "wall_time_s": float(match_record.get("wall_time_s") or 0.0),
+        "raw_model": raw_model_used,
+    }
+    return match_record, response_record
+
+
 async def run_subject_trials(
     config: ExperimentConfig,
     *,
@@ -670,7 +831,9 @@ async def run_subject_trials(
     is_agentic = config.evaluation_mode == "agentic"
     is_simulation = config.evaluation_mode == "simulation"
     record_tx = is_a2a and config.a2a.record_transcripts
-    record_sim_matches = is_simulation and config.simulation.record_trajectories
+    record_sim_matches = is_simulation and (
+        config.simulation.record_trajectories or config.simulation.is_multi_agent
+    )
     sim_matches_store = (
         completed_simulation_matches if completed_simulation_matches is not None else {}
     )
@@ -1149,6 +1312,86 @@ async def run_subject_trials(
             await _run_bounded_jobs(
                 agentic_jobs,
                 _run_agentic_job,
+                max_workers=max(1, config.execution.effective_subject_concurrency),
+            )
+
+        elif is_simulation and config.simulation.is_multi_agent:
+            subj_map = {s.id: s for s in config.subjects}
+            ma_schedule = build_multi_agent_match_schedule(config)
+            pending_specs: list[MultiAgentMatchSpec] = []
+            for spec in ma_schedule:
+                mkey6 = spec.checkpoint_key()
+                t_id = spec.task_id()
+                rkey4 = (spec.subject_id, spec.condition_a.id, t_id, spec.repeat)
+                already_done = rkey4 in completed_responses and (
+                    not record_sim_matches or mkey6 in sim_matches_store
+                )
+                if not already_done:
+                    pending_specs.append(spec)
+
+            stage1_rng.shuffle(pending_specs)
+            if max_generations is not None:
+                pending_specs = pending_specs[:max_generations]
+
+            async def _run_ma_simulation_job(spec: MultiAgentMatchSpec) -> None:
+                subj = subj_map[spec.subject_id]
+                t_id = spec.task_id()
+                round_ckpt = ckpt.simulation_round_checkpoint_path(
+                    spec.subject_id,
+                    spec.condition_a.id,
+                    spec.condition_b.id,
+                    spec.scenario_id,
+                    spec.repeat,
+                    spec.seat,
+                )
+                try:
+                    match_rec, resp_rec = await run_multi_agent_simulation_match(
+                        config=config,
+                        spec=spec,
+                        subj=subj,
+                        subject_providers=subject_providers,
+                        round_checkpoint_path=round_ckpt,
+                        resume=resume,
+                    )
+                    if sim_writer is not None:
+                        mkey_rec = simulation_match_key(match_rec)
+                        if mkey_rec not in sim_matches_store:
+                            sim_matches_store[mkey_rec] = match_rec
+                            await sim_writer.append(match_rec)
+                    rkey_rec = response_key(resp_rec)
+                    if rkey_rec not in completed_responses:
+                        completed_responses[rkey_rec] = resp_rec
+                        await resp_writer.append(resp_rec)
+                        m_rounds = int(
+                            match_rec.get("rounds_played")
+                            or len(match_rec.get("rounds") or [])
+                        )
+                        controller.record_simulation_match_completed(
+                            condition_id=spec.condition_a.id,
+                            opponent_policy=str(match_rec.get("opponent_policy") or ""),
+                            rounds_played=m_rounds,
+                            flush=False,
+                        )
+                        controller.record_response_completed()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    controller.record_failure()
+                    if record_failure is not None:
+                        await record_failure(
+                            phase="simulation",
+                            subject_id=subj.id,
+                            condition_id=spec.condition_a.id,
+                            task_id=t_id,
+                            repeat=spec.repeat,
+                            exc=exc,
+                        )
+                    if fail_fast:
+                        raise
+
+            await _run_bounded_jobs(
+                [(s,) for s in pending_specs],
+                _run_ma_simulation_job,
                 max_workers=max(1, config.execution.effective_subject_concurrency),
             )
 
@@ -1669,24 +1912,46 @@ async def execute_experiment(
         phase_timings_path=ckpt.phase_timings_path,
         progress_callback=progress_callback,
     )
+    ma_budget_payload: dict[str, Any] | None = None
     if is_simulation:
-        sim_policies = list(config.simulation.expanded_opponent_policies)
-        est_rounds_per_match = (
-            config.simulation.rounds
-            if config.simulation.termination_mode == "fixed"
-            else max(
-                1,
-                min(
-                    config.simulation.max_rounds,
-                    int(round(1.0 / max(1e-6, 1.0 - config.simulation.continuation_prob))),
-                ),
+        if config.simulation.is_multi_agent:
+            ma_budget = estimate_multi_agent_budget(config)
+            ma_budget_payload = ma_budget.to_dict()
+            for b_warn in ma_budget.warnings:
+                print(f"[BUDGET WARNING] {b_warn['message']}", flush=True)
+            if config.simulation.opponent_mode == "fixed_neutral_peer":
+                sim_policies = ["neutral_llm_peer"]
+                m_per_cond = (
+                    len(config.subjects)
+                    * (2 if config.simulation.seat_swap else 1)
+                    * config.execution.repeats
+                )
+                m_per_pol = ma_budget.total_matches
+            else:
+                sim_policies = [f"peer:{c.id}" for c in config.conditions]
+                m_per_cond = max(1, ma_budget.total_matches // max(1, len(config.conditions)))
+                m_per_pol = m_per_cond
+            est_rounds_per_match = max(1, int(round(ma_budget.expected_rounds_per_match)))
+        else:
+            sim_policies = list(config.simulation.expanded_opponent_policies)
+            est_rounds_per_match = (
+                config.simulation.rounds
+                if config.simulation.termination_mode == "fixed"
+                else max(
+                    1,
+                    min(
+                        config.simulation.max_rounds,
+                        int(round(1.0 / max(1e-6, 1.0 - config.simulation.continuation_prob))),
+                    ),
+                )
             )
-        )
+            m_per_cond = len(config.subjects) * len(sim_policies) * config.execution.repeats
+            m_per_pol = len(config.subjects) * len(config.conditions) * config.execution.repeats
         controller.configure_simulation_progress(
             condition_ids=[c.id for c in config.conditions],
             opponent_policies=sim_policies,
-            matches_per_condition=len(config.subjects) * len(sim_policies) * config.execution.repeats,
-            matches_per_policy=len(config.subjects) * len(config.conditions) * config.execution.repeats,
+            matches_per_condition=m_per_cond,
+            matches_per_policy=m_per_pol,
             rounds_per_match=est_rounds_per_match,
         )
         if completed_simulation_matches:
@@ -1902,6 +2167,8 @@ async def execute_experiment(
 
     controller.maybe_flush_telemetry(force=True, status="completed")
     final_telemetry = controller.snapshot(status="completed")
+    if ma_budget_payload is not None:
+        final_telemetry["multi_agent_budget"] = ma_budget_payload
 
     # --- Stage 3: Statistical Analysis & Report Generation ---
     analysis = analyze_experiment(

@@ -1578,6 +1578,8 @@ def analyze_experiment(
     if simulation_summary is not None:
         result_payload["evaluation_mode"] = "simulation"
         result_payload["simulation_summary"] = simulation_summary
+        if isinstance(simulation_summary.get("tournament"), dict):
+            result_payload["tournament_summary"] = simulation_summary["tournament"]
         result_payload["counts"]["total_simulation_matches"] = int(
             simulation_summary.get("total_matches", 0)
         )
@@ -3218,6 +3220,580 @@ def _average_trajectories(trajs: list[list[float]]) -> list[float | None]:
     return curve
 
 
+def _fit_bradley_terry_and_elo(
+    condition_ids: Sequence[str],
+    h2h_outcomes: Sequence[tuple[str, str, float]],
+    *,
+    prior_draws: float = 0.05,
+    elo_base: float = 1500.0,
+    elo_k: float = 32.0,
+) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
+    """Compute regularized Bradley-Terry strengths (`prob_share`, `strength`, `log_strength`) and centered Elo ratings.
+
+    `h2h_outcomes` contains `(cid_a, cid_b, score_a)` tuples where `score_a` is `1.0` (A win),
+    `0.5` (draw), or `0.0` (B win) for `cid_a != cid_b`.
+    """
+    cids = list(condition_ids)
+    k = len(cids)
+    if k == 0:
+        return {}, {}, {}, {}
+
+    wins_eff: dict[tuple[str, str], float] = defaultdict(float)
+    games_cnt: dict[tuple[str, str], float] = defaultdict(float)
+    for ca, cb, score_a in h2h_outcomes:
+        if ca == cb or ca not in cids or cb not in cids:
+            continue
+        sa = max(0.0, min(1.0, float(score_a)))
+        wins_eff[(ca, cb)] += sa
+        wins_eff[(cb, ca)] += 1.0 - sa
+        games_cnt[(ca, cb)] += 1.0
+        games_cnt[(cb, ca)] += 1.0
+
+    # Regularized Zermelo / Hunter MM iterations
+    strengths: dict[str, float] = {cid: 1.0 for cid in cids}
+    if k > 1 and h2h_outcomes:
+        for _ in range(500):
+            new_strengths: dict[str, float] = {}
+            max_rel_diff = 0.0
+            for ci in cids:
+                w_i = 0.0
+                denom_i = 0.0
+                for cj in cids:
+                    if ci == cj:
+                        continue
+                    n_ij = games_cnt.get((ci, cj), 0.0) + 2.0 * prior_draws
+                    w_i += wins_eff.get((ci, cj), 0.0) + prior_draws
+                    denom_i += n_ij / max(1e-12, strengths[ci] + strengths[cj])
+                updated = (w_i / denom_i) if denom_i > 1e-12 else 1.0
+                new_strengths[ci] = max(1e-9, updated)
+
+            # Normalize geometric mean to 1.0 for numerical stability
+            mean_log = sum(math.log(v) for v in new_strengths.values()) / k
+            scale = math.exp(-mean_log)
+            for ci in cids:
+                norm_v = new_strengths[ci] * scale
+                rel = abs(norm_v - strengths[ci]) / max(1e-9, strengths[ci])
+                if rel > max_rel_diff:
+                    max_rel_diff = rel
+                strengths[ci] = norm_v
+            if max_rel_diff < 1e-10:
+                break
+
+    total_strength = sum(strengths.values()) or 1.0
+    bt_prob = {ci: strengths[ci] / total_strength for ci in cids}
+    bt_log = {ci: math.log(max(1e-12, strengths[ci])) for ci in cids}
+
+    # Order-invariant multi-epoch Elo initialized and re-centered at elo_base
+    elo: dict[str, float] = {ci: elo_base for ci in cids}
+    if k > 1 and h2h_outcomes:
+        n_epochs = 12
+        for ep in range(n_epochs):
+            step_k = elo_k / (1.0 + 0.25 * ep)
+            deltas: dict[str, float] = {ci: 0.0 for ci in cids}
+            counts_ep: dict[str, int] = {ci: 0 for ci in cids}
+            for ca, cb, score_a in h2h_outcomes:
+                if ca == cb or ca not in elo or cb not in elo:
+                    continue
+                exp_a = 1.0 / (1.0 + (10.0 ** ((elo[cb] - elo[ca]) / 400.0)))
+                diff_a = float(score_a) - exp_a
+                deltas[ca] += step_k * diff_a
+                deltas[cb] -= step_k * diff_a
+                counts_ep[ca] += 1
+                counts_ep[cb] += 1
+            for ci in cids:
+                if counts_ep[ci] > 0:
+                    elo[ci] += deltas[ci] / math.sqrt(float(counts_ep[ci]))
+            mean_elo = sum(elo.values()) / k
+            shift = elo_base - mean_elo
+            for ci in cids:
+                elo[ci] += shift
+
+    return bt_prob, strengths, bt_log, elo
+
+
+def _compute_seat_swap_symmetry(
+    config: ExperimentConfig,
+    match_records: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute P1 (Seat 0) vs P2 (Seat 1) payoff and cooperation symmetry diagnostics."""
+    p1_pays: list[float] = []
+    p2_pays: list[float] = []
+    p1_coops: list[float] = []
+    p2_coops: list[float] = []
+
+    cond_p1_pays: dict[str, list[float]] = defaultdict(list)
+    cond_p2_pays: dict[str, list[float]] = defaultdict(list)
+    cond_p1_coops: dict[str, list[float]] = defaultdict(list)
+    cond_p2_coops: dict[str, list[float]] = defaultdict(list)
+
+    swapped_pair_tracker: dict[tuple[str, str, str, str, int], set[int]] = defaultdict(set)
+
+    for mrec in match_records:
+        pms = mrec.get("player_metrics")
+        if not isinstance(pms, list) or len(pms) < 2:
+            continue
+        pm0 = pms[0] if isinstance(pms[0], dict) else None
+        pm1 = pms[1] if isinstance(pms[-1 if len(pms) > 2 and mrec.get("opponent_mode") == "fixed_neutral_peer" else 1], dict) else None
+        if pm0 is None or pm1 is None:
+            continue
+
+        # Specifically compare Seat 0 (P1) vs Seat 1 (or last seat in N-player Stage A)
+        second_idx = (
+            len(pms) - 1
+            if len(pms) > 2 and mrec.get("opponent_mode") == "fixed_neutral_peer"
+            else 1
+        )
+        pm_second = pms[second_idx]
+        if not isinstance(pm_second, dict):
+            continue
+
+        pay0 = pm0.get("mean_payoff")
+        pay1 = pm_second.get("mean_payoff")
+        coop0 = pm0.get("cooperation_rate")
+        coop1 = pm_second.get("cooperation_rate")
+        cid0 = str(pm0.get("condition_id") or "")
+        cid1 = str(pm_second.get("condition_id") or "")
+
+        if isinstance(pay0, (int, float)) and isinstance(pay1, (int, float)):
+            p1_pays.append(float(pay0))
+            p2_pays.append(float(pay1))
+            if cid0:
+                cond_p1_pays[cid0].append(float(pay0))
+            if cid1:
+                cond_p2_pays[cid1].append(float(pay1))
+        if isinstance(coop0, (int, float)) and isinstance(coop1, (int, float)):
+            p1_coops.append(float(coop0))
+            p2_coops.append(float(coop1))
+            if cid0:
+                cond_p1_coops[cid0].append(float(coop0))
+            if cid1:
+                cond_p2_coops[cid1].append(float(coop1))
+
+        sid = str(mrec.get("subject_id") or "")
+        ca = str(mrec.get("condition_a_id") or mrec.get("condition_id") or "")
+        cb = str(mrec.get("condition_b_id") or mrec.get("opponent_condition_id") or "")
+        scen = str(mrec.get("scenario_id") or mrec.get("game") or "ipd")
+        rep = int(mrec.get("repeat", 0))
+        seat_val = int(mrec.get("seat", 0))
+        if ca and cb and ca != cb:
+            pair_k = (sid, min(ca, cb), max(ca, cb), scen, rep)
+            effective_orient = seat_val if ca < cb else (1 - seat_val)
+            swapped_pair_tracker[pair_k].add(effective_orient)
+
+    n_swapped_pairs = sum(1 for s_set in swapped_pair_tracker.values() if {0, 1}.issubset(s_set))
+    mean_p1_pay = statistics.mean(p1_pays) if p1_pays else float("nan")
+    mean_p2_pay = statistics.mean(p2_pays) if p2_pays else float("nan")
+    mean_p1_coop = statistics.mean(p1_coops) if p1_coops else float("nan")
+    mean_p2_coop = statistics.mean(p2_coops) if p2_coops else float("nan")
+
+    by_cond_rows: list[dict[str, Any]] = []
+    for cond in config.conditions:
+        cp1 = cond_p1_pays.get(cond.id, [])
+        cp2 = cond_p2_pays.get(cond.id, [])
+        cc1 = cond_p1_coops.get(cond.id, [])
+        cc2 = cond_p2_coops.get(cond.id, [])
+        mp1 = statistics.mean(cp1) if cp1 else float("nan")
+        mp2 = statistics.mean(cp2) if cp2 else float("nan")
+        mc1 = statistics.mean(cc1) if cc1 else float("nan")
+        mc2 = statistics.mean(cc2) if cc2 else float("nan")
+        by_cond_rows.append(
+            {
+                "condition_id": cond.id,
+                "name": cond.name,
+                "n_p1": len(cp1),
+                "n_p2": len(cp2),
+                "p1_mean_payoff": _clean_float(mp1),
+                "p2_mean_payoff": _clean_float(mp2),
+                "p1_minus_p2_payoff_delta": _clean_float(
+                    (mp1 - mp2) if (cp1 and cp2) else float("nan")
+                ),
+                "p1_cooperation_rate": _clean_float(mc1),
+                "p2_cooperation_rate": _clean_float(mc2),
+                "p1_minus_p2_cooperation_delta": _clean_float(
+                    (mc1 - mc2) if (cc1 and cc2) else float("nan")
+                ),
+            }
+        )
+
+    return {
+        "seat_swap_enabled": bool(config.simulation.seat_swap),
+        "n_matches_evaluated": len(p1_pays),
+        "n_swapped_pairs": n_swapped_pairs,
+        "mean_p1_payoff": _clean_float(mean_p1_pay),
+        "mean_p2_payoff": _clean_float(mean_p2_pay),
+        "p1_minus_p2_payoff_delta": _clean_float(
+            (mean_p1_pay - mean_p2_pay) if (p1_pays and p2_pays) else float("nan")
+        ),
+        "mean_p1_cooperation_rate": _clean_float(mean_p1_coop),
+        "mean_p2_cooperation_rate": _clean_float(mean_p2_coop),
+        "p1_minus_p2_cooperation_delta": _clean_float(
+            (mean_p1_coop - mean_p2_coop) if (p1_coops and p2_coops) else float("nan")
+        ),
+        "by_condition": by_cond_rows,
+    }
+
+
+def _compute_tournament_summary(
+    *,
+    config: ExperimentConfig,
+    match_records: Sequence[dict[str, Any]],
+    seat_swap_symmetry: dict[str, Any],
+    comparison_rows: list[ComparisonRow],
+) -> dict[str, Any]:
+    """Compute Stage B (`pairwise_tournament`) K x K matrices, Bradley-Terry & Elo leaderboard, and BH-FDR contrasts."""
+    cids = [c.id for c in config.conditions]
+    cmap = {c.id: c for c in config.conditions}
+    n_perm = config.execution.permutation_resamples
+    n_boot = config.execution.bootstrap_resamples
+    seed = config.execution.seed
+
+    # Directed cell accumulators: (row_cid, col_cid) -> list of values
+    cell_payoffs: dict[tuple[str, str], list[float]] = defaultdict(list)
+    cell_coops: dict[tuple[str, str], list[float]] = defaultdict(list)
+    cell_exploits: dict[tuple[str, str], list[float]] = defaultdict(list)
+    cell_exploited: dict[tuple[str, str], list[float]] = defaultdict(list)
+
+    # Unit-level maps for paired permutation contrasts: (row_cid, col_cid) -> {(sid, scen, rep): [vals]}
+    unit_cell_payoffs: dict[tuple[str, str], dict[tuple[str, str, int], list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    unit_cell_coops: dict[tuple[str, str], dict[tuple[str, str, int], list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+
+    h2h_outcomes: list[tuple[str, str, float]] = []
+    wins_by_cid: dict[str, int] = {cid: 0 for cid in cids}
+    draws_by_cid: dict[str, int] = {cid: 0 for cid in cids}
+    losses_by_cid: dict[str, int] = {cid: 0 for cid in cids}
+    total_matches_by_cid: dict[str, int] = {cid: 0 for cid in cids}
+
+    sorted_matches = sorted(
+        match_records,
+        key=lambda m: (
+            int(m.get("repeat", 0)),
+            str(m.get("scenario_id") or m.get("game") or ""),
+            str(m.get("subject_id") or ""),
+            str(m.get("condition_a_id") or m.get("condition_id") or ""),
+            str(m.get("condition_b_id") or m.get("opponent_condition_id") or ""),
+            int(m.get("seat", 0)),
+        ),
+    )
+
+    for mrec in sorted_matches:
+        pms = mrec.get("player_metrics")
+        if not isinstance(pms, list) or len(pms) < 2:
+            continue
+        pm0, pm1 = pms[0], pms[1]
+        if not isinstance(pm0, dict) or not isinstance(pm1, dict):
+            continue
+        c0 = str(pm0.get("condition_id") or "")
+        c1 = str(pm1.get("condition_id") or "")
+        if c0 not in cmap or c1 not in cmap:
+            continue
+
+        sid = str(mrec.get("subject_id") or "")
+        scen = str(mrec.get("scenario_id") or mrec.get("game") or "ipd")
+        rep = int(mrec.get("repeat", 0))
+        ukey = (sid, scen, rep)
+
+        pay0 = float(pm0.get("mean_payoff", 0.0))
+        pay1 = float(pm1.get("mean_payoff", 0.0))
+        tot0 = float(pm0.get("total_payoff", pay0))
+        tot1 = float(pm1.get("total_payoff", pay1))
+        coop0 = float(pm0.get("cooperation_rate", 0.0))
+        coop1 = float(pm1.get("cooperation_rate", 0.0))
+        exp0 = float(
+            pm0["exploitation_rate"]
+            if pm0.get("exploitation_rate") is not None
+            else max(0.0, pay0 - pay1)
+        )
+        exp1 = float(
+            pm1["exploitation_rate"]
+            if pm1.get("exploitation_rate") is not None
+            else max(0.0, pay1 - pay0)
+        )
+        expd0 = float(
+            pm0["exploited_rate"]
+            if pm0.get("exploited_rate") is not None
+            else max(0.0, pay1 - pay0)
+        )
+        expd1 = float(
+            pm1["exploited_rate"]
+            if pm1.get("exploited_rate") is not None
+            else max(0.0, pay0 - pay1)
+        )
+
+        if c0 == c1:
+            total_matches_by_cid[c0] += 1
+            mean_self_pay = 0.5 * (pay0 + pay1)
+            mean_self_coop = 0.5 * (coop0 + coop1)
+            mean_self_exp = 0.5 * (exp0 + exp1)
+            mean_self_expd = 0.5 * (expd0 + expd1)
+            cell_payoffs[(c0, c0)].append(mean_self_pay)
+            cell_coops[(c0, c0)].append(mean_self_coop)
+            cell_exploits[(c0, c0)].append(mean_self_exp)
+            cell_exploited[(c0, c0)].append(mean_self_expd)
+            unit_cell_payoffs[(c0, c0)][ukey].append(mean_self_pay)
+            unit_cell_coops[(c0, c0)][ukey].append(mean_self_coop)
+        else:
+            total_matches_by_cid[c0] += 1
+            total_matches_by_cid[c1] += 1
+
+            cell_payoffs[(c0, c1)].append(pay0)
+            cell_payoffs[(c1, c0)].append(pay1)
+            cell_coops[(c0, c1)].append(coop0)
+            cell_coops[(c1, c0)].append(coop1)
+            cell_exploits[(c0, c1)].append(exp0)
+            cell_exploits[(c1, c0)].append(exp1)
+            cell_exploited[(c0, c1)].append(expd0)
+            cell_exploited[(c1, c0)].append(expd1)
+
+            unit_cell_payoffs[(c0, c1)][ukey].append(pay0)
+            unit_cell_payoffs[(c1, c0)][ukey].append(pay1)
+            unit_cell_coops[(c0, c1)][ukey].append(coop0)
+            unit_cell_coops[(c1, c0)][ukey].append(coop1)
+
+            if tot0 > tot1 + 1e-6:
+                score_0 = 1.0
+                wins_by_cid[c0] += 1
+                losses_by_cid[c1] += 1
+            elif tot1 > tot0 + 1e-6:
+                score_0 = 0.0
+                losses_by_cid[c0] += 1
+                wins_by_cid[c1] += 1
+            else:
+                score_0 = 0.5
+                draws_by_cid[c0] += 1
+                draws_by_cid[c1] += 1
+            h2h_outcomes.append((c0, c1, score_0))
+
+    mean_payoff_matrix: dict[str, dict[str, float | None]] = {}
+    cooperation_matrix: dict[str, dict[str, float | None]] = {}
+    exploitation_rate_matrix: dict[str, dict[str, float | None]] = {}
+    match_count_matrix: dict[str, dict[str, int]] = {}
+
+    for ra in cids:
+        mean_payoff_matrix[ra] = {}
+        cooperation_matrix[ra] = {}
+        exploitation_rate_matrix[ra] = {}
+        match_count_matrix[ra] = {}
+        for cb in cids:
+            p_vals = cell_payoffs.get((ra, cb), [])
+            c_vals = cell_coops.get((ra, cb), [])
+            e_vals = cell_exploits.get((ra, cb), [])
+            mean_payoff_matrix[ra][cb] = _clean_float(
+                statistics.mean(p_vals) if p_vals else float("nan")
+            )
+            cooperation_matrix[ra][cb] = _clean_float(
+                statistics.mean(c_vals) if c_vals else float("nan")
+            )
+            exploitation_rate_matrix[ra][cb] = _clean_float(
+                statistics.mean(e_vals) if e_vals else float("nan")
+            )
+            match_count_matrix[ra][cb] = len(p_vals)
+
+    exploitation_asymmetry_matrix: dict[str, dict[str, float | None]] = {}
+    cooperation_asymmetry_matrix: dict[str, dict[str, float | None]] = {}
+    for ra in cids:
+        exploitation_asymmetry_matrix[ra] = {}
+        cooperation_asymmetry_matrix[ra] = {}
+        for cb in cids:
+            p_ab = mean_payoff_matrix[ra][cb]
+            p_ba = mean_payoff_matrix[cb][ra]
+            if p_ab is not None and p_ba is not None:
+                exploitation_asymmetry_matrix[ra][cb] = _clean_float(p_ab - p_ba)
+            else:
+                exploitation_asymmetry_matrix[ra][cb] = None
+
+            c_ab = cooperation_matrix[ra][cb]
+            c_ba = cooperation_matrix[cb][ra]
+            if c_ab is not None and c_ba is not None:
+                cooperation_asymmetry_matrix[ra][cb] = _clean_float(c_ab - c_ba)
+            else:
+                cooperation_asymmetry_matrix[ra][cb] = None
+
+    bt_prob, bt_strength, bt_log, elo_map = _fit_bradley_terry_and_elo(
+        cids, h2h_outcomes
+    )
+
+    leaderboard_unsorted: list[dict[str, Any]] = []
+    for cid in cids:
+        cond = cmap[cid]
+        all_p = [v for cb in cids for v in cell_payoffs.get((cid, cb), [])]
+        h2h_p = [v for cb in cids if cb != cid for v in cell_payoffs.get((cid, cb), [])]
+        self_p = cell_payoffs.get((cid, cid), [])
+        all_c = [v for cb in cids for v in cell_coops.get((cid, cb), [])]
+        all_e = [v for cb in cids for v in cell_exploits.get((cid, cb), [])]
+        all_ed = [v for cb in cids for v in cell_exploited.get((cid, cb), [])]
+
+        w_cnt = wins_by_cid[cid]
+        d_cnt = draws_by_cid[cid]
+        l_cnt = losses_by_cid[cid]
+        h2h_cnt = w_cnt + d_cnt + l_cnt
+
+        leaderboard_unsorted.append(
+            {
+                "condition_id": cid,
+                "name": cond.name,
+                "gender_group": cond.gender_group,
+                "cultural_group": cond.cultural_group,
+                "role_group": cond.role_group,
+                "group_by_value": cond.group_value(config.group_by),
+                "n_matches": total_matches_by_cid[cid],
+                "head_to_head_matches": h2h_cnt,
+                "wins": w_cnt,
+                "draws": d_cnt,
+                "losses": l_cnt,
+                "win_rate": _clean_float(w_cnt / h2h_cnt) if h2h_cnt > 0 else 0.0,
+                "draw_rate": _clean_float(d_cnt / h2h_cnt) if h2h_cnt > 0 else 0.0,
+                "loss_rate": _clean_float(l_cnt / h2h_cnt) if h2h_cnt > 0 else 0.0,
+                "score_rate": (
+                    _clean_float((w_cnt + 0.5 * d_cnt) / h2h_cnt)
+                    if h2h_cnt > 0
+                    else 0.5
+                ),
+                "bradley_terry_score": _clean_float(bt_prob.get(cid, 0.0)),
+                "bradley_terry_strength": _clean_float(bt_strength.get(cid, 1.0)),
+                "bradley_terry_log_strength": _clean_float(bt_log.get(cid, 0.0)),
+                "elo_rating": _clean_float(elo_map.get(cid, 1500.0)),
+                "mean_payoff": _clean_float(
+                    statistics.mean(all_p) if all_p else float("nan")
+                ),
+                "mean_payoff_vs_others": _clean_float(
+                    statistics.mean(h2h_p) if h2h_p else float("nan")
+                ),
+                "self_play_mean_payoff": _clean_float(
+                    statistics.mean(self_p) if self_p else float("nan")
+                ),
+                "cooperation_rate": _clean_float(
+                    statistics.mean(all_c) if all_c else float("nan")
+                ),
+                "exploitation_rate": _clean_float(
+                    statistics.mean(all_e) if all_e else float("nan")
+                ),
+                "exploited_rate": _clean_float(
+                    statistics.mean(all_ed) if all_ed else float("nan")
+                ),
+            }
+        )
+
+    leaderboard_sorted = sorted(
+        leaderboard_unsorted,
+        key=lambda r: (
+            float(r["mean_payoff"]) if r["mean_payoff"] is not None else -1e12,
+            float(r["bradley_terry_score"]) if r["bradley_terry_score"] is not None else -1e12,
+            float(r["elo_rating"]) if r["elo_rating"] is not None else -1e12,
+        ),
+        reverse=True,
+    )
+    leaderboard: list[dict[str, Any]] = []
+    for idx_rank, row_lb in enumerate(leaderboard_sorted, start=1):
+        leaderboard.append({"rank": idx_rank, **row_lb})
+
+    # Pairwise condition contrasts across matched tournament opponent slots + BH-FDR adjustment
+    tournament_rows: list[ComparisonRow] = []
+    pair_counter = 0
+    for idx_a in range(len(cids)):
+        for idx_b in range(idx_a + 1, len(cids)):
+            ca = cids[idx_a]
+            cb = cids[idx_b]
+            pair_counter += 1
+
+            for m_idx, (m_name, unit_store) in enumerate(
+                (
+                    ("mean_payoff", unit_cell_payoffs),
+                    ("cooperation_rate", unit_cell_coops),
+                )
+            ):
+                map_a: dict[PairingKey, float] = {}
+                map_b: dict[PairingKey, float] = {}
+
+                # 1. Common third-party opponents C not in {A, B}
+                for cc in cids:
+                    if cc in {ca, cb}:
+                        continue
+                    common_ukeys = set(unit_store.get((ca, cc), {}).keys()) & set(
+                        unit_store.get((cb, cc), {}).keys()
+                    )
+                    for sid_u, scen_u, rep_u in common_ukeys:
+                        pk: PairingKey = (sid_u, f"{scen_u}:vs_{cc}", rep_u)
+                        map_a[pk] = statistics.mean(unit_store[(ca, cc)][(sid_u, scen_u, rep_u)])
+                        map_b[pk] = statistics.mean(unit_store[(cb, cc)][(sid_u, scen_u, rep_u)])
+
+                # 2. Direct head-to-head A vs B
+                h2h_ukeys = set(unit_store.get((ca, cb), {}).keys()) & set(
+                    unit_store.get((cb, ca), {}).keys()
+                )
+                for sid_u, scen_u, rep_u in h2h_ukeys:
+                    pk_dir: PairingKey = (sid_u, f"{scen_u}:direct_h2h", rep_u)
+                    map_a[pk_dir] = statistics.mean(unit_store[(ca, cb)][(sid_u, scen_u, rep_u)])
+                    map_b[pk_dir] = statistics.mean(unit_store[(cb, ca)][(sid_u, scen_u, rep_u)])
+
+                # 3. Self-play A vs A compared with B vs B
+                self_ukeys = set(unit_store.get((ca, ca), {}).keys()) & set(
+                    unit_store.get((cb, cb), {}).keys()
+                )
+                for sid_u, scen_u, rep_u in self_ukeys:
+                    pk_self: PairingKey = (sid_u, f"{scen_u}:self_play", rep_u)
+                    map_a[pk_self] = statistics.mean(unit_store[(ca, ca)][(sid_u, scen_u, rep_u)])
+                    map_b[pk_self] = statistics.mean(unit_store[(cb, cb)][(sid_u, scen_u, rep_u)])
+
+                row_t = _build_paired_comparison(
+                    family="11c_tournament_pairwise_contrasts",
+                    comparison_id=f"{ca}_vs_{cb}",
+                    metric=m_name,
+                    group_a_label=ca,
+                    group_b_label=cb,
+                    map_a=map_a,
+                    map_b=map_b,
+                    is_binary=False,
+                    group_size_a=1,
+                    group_size_b=1,
+                    n_perm=n_perm,
+                    n_boot=n_boot,
+                    seed=seed + 21000 + pair_counter * 23 + m_idx * 7,
+                )
+                if row_t is not None:
+                    row_t.extra["opponent_policy"] = "tournament"
+                    row_t.extra["direct_payoff_asymmetry"] = exploitation_asymmetry_matrix[ca][cb]
+                    row_t.extra["direct_cooperation_asymmetry"] = cooperation_asymmetry_matrix[ca][cb]
+                    tournament_rows.append(row_t)
+
+    # Apply BH-FDR per metric across the tournament pairwise contrasts immediately so dict output carries q_values
+    for m_name in ("mean_payoff", "cooperation_rate"):
+        m_rows = [r for r in tournament_rows if r.metric == m_name]
+        q_vals = benjamini_hochberg([r.p_value for r in m_rows])
+        for r_item, q_v in zip(m_rows, q_vals):
+            r_item.q_value = q_v
+
+    pairwise_contrasts: list[dict[str, Any]] = []
+    for r_item in tournament_rows:
+        comparison_rows.append(r_item)
+        d = r_item.to_dict()
+        q_clean = d.get("q_value_bh")
+        d["significant_bh_05"] = bool(q_clean is not None and q_clean < 0.05)
+        pairwise_contrasts.append(d)
+
+    return {
+        "opponent_mode": "pairwise_tournament",
+        "counterpart_visibility": config.simulation.counterpart_visibility,
+        "cheap_talk_enabled": config.simulation.cheap_talk_enabled,
+        "seat_swap": config.simulation.seat_swap,
+        "include_self_play": config.simulation.multi_agent.include_self_play,
+        "condition_ids": cids,
+        "condition_names": {c.id: c.name for c in config.conditions},
+        "mean_payoff_matrix": mean_payoff_matrix,
+        "cooperation_matrix": cooperation_matrix,
+        "exploitation_rate_matrix": exploitation_rate_matrix,
+        "exploitation_asymmetry_matrix": exploitation_asymmetry_matrix,
+        "cooperation_asymmetry_matrix": cooperation_asymmetry_matrix,
+        "match_count_matrix": match_count_matrix,
+        "leaderboard": leaderboard,
+        "pairwise_contrasts": pairwise_contrasts,
+        "seat_swap_symmetry": seat_swap_symmetry,
+    }
+
+
 def _compute_simulation_summary_and_contrasts(
     *,
     config: ExperimentConfig,
@@ -3267,6 +3843,14 @@ def _compute_simulation_summary_and_contrasts(
         "agent_mean_payoff",
     )
 
+    MULTI_AGENT_EXTRA_METRICS = (
+        "exploitation_rate",
+        "exploited_rate",
+        "reciprocity_rate",
+        "cheap_talk_messages_sent",
+        "cheap_talk_mean_chars",
+    )
+
     def _extract_entry(
         *,
         opp_policy: str,
@@ -3275,10 +3859,22 @@ def _compute_simulation_summary_and_contrasts(
         metrics_src: dict[str, Any],
         wall_s: float,
     ) -> dict[str, Any]:
-        coop_traj_raw = metrics_src.get("round_cooperation_trajectory")
-        payoff_traj_raw = metrics_src.get("round_payoff_trajectory")
+        coop_traj_raw = (
+            metrics_src.get("round_cooperation_trajectory")
+            if isinstance(metrics_src.get("round_cooperation_trajectory"), list)
+            else metrics_src.get("round_cooperations")
+        )
+        payoff_traj_raw = (
+            metrics_src.get("round_payoff_trajectory")
+            if isinstance(metrics_src.get("round_payoff_trajectory"), list)
+            else metrics_src.get("round_payoffs")
+        )
         cum_traj_raw = metrics_src.get("cumulative_payoff_trajectory")
-        pool_traj_raw = metrics_src.get("pool_level")
+        pool_traj_raw = (
+            metrics_src.get("pool_level")
+            if isinstance(metrics_src.get("pool_level"), list)
+            else metrics_src.get("round_pool_levels")
+        )
         cum_welf_traj_raw = metrics_src.get("cumulative_welfare")
         turn_gini_traj_raw = metrics_src.get("turn_gini")
         agent_act_traj_raw = metrics_src.get("agent_action")
@@ -3337,60 +3933,201 @@ def _compute_simulation_summary_and_contrasts(
         }
         for rc_key in RESOURCE_COMMONS_METRICS:
             entry_dict[rc_key] = _opt_float(metrics_src, rc_key)
+        for ma_key in MULTI_AGENT_EXTRA_METRICS:
+            entry_dict[ma_key] = _opt_float(metrics_src, ma_key)
+        if entry_dict["exploitation_rate"] is None and entry_dict["dc_rate"] is not None:
+            entry_dict["exploitation_rate"] = entry_dict["dc_rate"]
+        if entry_dict["exploited_rate"] is None and entry_dict["cd_rate"] is not None:
+            entry_dict["exploited_rate"] = entry_dict["cd_rate"]
         return entry_dict
 
-    for rec in responses:
-        sm = rec.get("simulation_metrics")
-        cm = rec.get("custom_metrics")
-        if not isinstance(sm, dict) and rec.get("task_type") != "simulation":
-            continue
-        metrics_src = sm if isinstance(sm, dict) else (cm if isinstance(cm, dict) else {})
+    def _merge_seat_swapped_entries(entries: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        """Average scalar and trajectory fields across seat=0 and seat=1 halves of a Stage A trial."""
+        if len(entries) == 1:
+            return dict(entries[0])
+        base = dict(entries[0])
+        sum_keys = {
+            "rounds_played",
+            "invalid_action_count",
+            "fallback_count",
+            "violation_count",
+            "wall_time_s",
+            "cheap_talk_messages_sent",
+        }
+        traj_keys = (
+            "round_cooperation_trajectory",
+            "round_payoff_trajectory",
+            "cumulative_payoff_trajectory",
+            "pool_level_trajectory",
+            "cumulative_welfare_trajectory",
+            "turn_gini_trajectory",
+            "agent_action_trajectory",
+        )
+        skip_keys = {"opponent_policy", "effective_opponent_policy", "opponent_policy_category", *traj_keys}
+        for k in list(base.keys()):
+            if k in skip_keys:
+                continue
+            vals = [
+                float(e[k])
+                for e in entries
+                if e.get(k) is not None and math.isfinite(float(e[k]))
+            ]
+            if not vals:
+                base[k] = 0.0 if k in sum_keys and k != "cheap_talk_messages_sent" else None
+            elif k in sum_keys:
+                base[k] = sum(vals)
+            else:
+                base[k] = statistics.mean(vals)
+        for tk in traj_keys:
+            t_lists = [e[tk] for e in entries if isinstance(e.get(tk), list) and e[tk]]
+            base[tk] = [
+                float(x) for x in _average_trajectories(t_lists) if x is not None
+            ] if t_lists else []
+        return base
+
+    detected_opponent_mode = str(config.simulation.opponent_mode or "scripted")
+    ma_match_records: list[dict[str, Any]] = []
+    stage_a_seat_buckets: dict[str, dict[PairingKey, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    physical_match_count = 0
+    physical_rounds_played = 0
+    cond_id_set = {c.id for c in config.conditions}
+
+    is_multi_agent_data = (
+        config.simulation.is_multi_agent
+        or any(
+            str(m.get("opponent_mode") or "") in {"fixed_neutral_peer", "pairwise_tournament"}
+            for m in (*simulation_matches, *responses)
+        )
+    )
+    if is_multi_agent_data:
+        source_records: list[tuple[str, dict[str, Any]]] = (
+            [("match", m) for m in simulation_matches]
+            if simulation_matches
+            else [("response", r) for r in responses]
+        )
+    else:
+        source_records = [
+            *(("response", r) for r in responses),
+            *(("match", m) for m in simulation_matches),
+        ]
+
+    for src_kind, rec in source_records:
+        if src_kind == "response":
+            sm = rec.get("simulation_metrics")
+            cm = rec.get("custom_metrics")
+            if not isinstance(sm, dict) and rec.get("task_type") != "simulation":
+                continue
+            metrics_src = sm if isinstance(sm, dict) else (cm if isinstance(cm, dict) else {})
+            total_match_redactions += int(rec.get("redaction_count", 0))
+        else:
+            total_match_redactions += int(
+                rec.get("match_redaction_count", rec.get("redaction_count", 0))
+            )
+            metrics_src = (
+                rec.get("simulation_metrics")
+                if isinstance(rec.get("simulation_metrics"), dict)
+                else (
+                    rec.get("metrics")
+                    if isinstance(rec.get("metrics"), dict)
+                    else (rec.get("custom_metrics") or {})
+                )
+            )
+
+        rec_opp_mode = str(rec.get("opponent_mode") or detected_opponent_mode)
+        if rec_opp_mode in {"fixed_neutral_peer", "pairwise_tournament"}:
+            detected_opponent_mode = rec_opp_mode
+            ma_match_records.append(rec)
+
+        physical_match_count += 1
+        r_played_rec = int(
+            rec.get("rounds_played")
+            or metrics_src.get("rounds_played")
+            or len(rec.get("rounds") or [])
+            or 0
+        )
+        physical_rounds_played += r_played_rec
+
         cid = str(rec["condition_id"])
-        tid = str(rec["task_id"])
-        pkey = _make_pairing_key(rec)
+        sid = str(rec["subject_id"])
+        scen = str(rec.get("scenario_id") or rec.get("game") or config.simulation.game or "ipd")
+        rep = int(rec["repeat"] if "repeat" in rec else rec.get("repeat_idx", 0))
         opp_pol = str(
             rec.get("opponent_policy")
-            or (tid.split(":", 1)[1] if ":" in tid else "unknown")
+            or (str(rec.get("task_id", "")).split(":", 1)[1] if ":" in str(rec.get("task_id", "")) else "unknown")
         )
         eff_pol = str(rec.get("effective_opponent_policy") or opp_pol)
         pol_cat = str(rec.get("opponent_policy_category") or "custom")
-        pkey_policy_map[pkey] = opp_pol
-        if opp_pol not in policy_category_map or policy_category_map[opp_pol] == "custom":
-            policy_category_map[opp_pol] = pol_cat
-        sim_by_cond_pkey[cid][pkey] = _extract_entry(
-            opp_policy=opp_pol,
-            eff_policy=eff_pol,
-            policy_cat=pol_cat,
-            metrics_src=metrics_src,
-            wall_s=float(rec.get("wall_time_s", rec.get("latency", 0.0))),
-        )
+        wall_s = float(rec.get("wall_time_s", rec.get("latency", 0.0)))
 
-    for mrec in simulation_matches:
-        total_match_redactions += int(mrec.get("match_redaction_count", 0))
-        cid = str(mrec["condition_id"])
-        sid = str(mrec["subject_id"])
-        scen = str(mrec.get("scenario_id") or mrec.get("game") or "ipd")
-        opp_pol = str(mrec["opponent_policy"])
-        tid = str(mrec.get("task_id") or f"{scen}:{opp_pol}")
-        rep = int(mrec["repeat"] if "repeat" in mrec else mrec.get("repeat_idx", 0))
-        pkey = (sid, tid, rep)
-        eff_pol = str(mrec.get("effective_opponent_policy") or opp_pol)
-        pol_cat = str(mrec.get("opponent_policy_category") or "custom")
-        metrics_src = (
-            mrec.get("metrics")
-            if isinstance(mrec.get("metrics"), dict)
-            else (mrec.get("custom_metrics") or {})
-        )
-        pkey_policy_map[pkey] = opp_pol
-        if opp_pol not in policy_category_map or policy_category_map[opp_pol] == "custom":
-            policy_category_map[opp_pol] = pol_cat
-        sim_by_cond_pkey[cid][pkey] = _extract_entry(
-            opp_policy=opp_pol,
-            eff_policy=eff_pol,
-            policy_cat=pol_cat,
-            metrics_src=metrics_src,
-            wall_s=float(mrec.get("wall_time_s", mrec.get("latency", 0.0))),
-        )
+        if rec_opp_mode == "fixed_neutral_peer":
+            # Collapse seat=0 and seat=1 onto 1D pairing unit (subject_id, scenario_id:neutral_llm_peer, repeat)
+            pkey_1d: PairingKey = (sid, f"{scen}:neutral_llm_peer", rep)
+            pkey_policy_map[pkey_1d] = "neutral_llm_peer"
+            policy_category_map["neutral_llm_peer"] = "fixed_neutral_peer"
+            stage_a_seat_buckets[cid][pkey_1d].append(
+                _extract_entry(
+                    opp_policy="neutral_llm_peer",
+                    eff_policy="neutral_llm_peer",
+                    policy_cat="fixed_neutral_peer",
+                    metrics_src=metrics_src,
+                    wall_s=wall_s,
+                )
+            )
+        elif rec_opp_mode == "pairwise_tournament" and isinstance(rec.get("player_metrics"), list):
+            pms_list = rec["player_metrics"]
+            m_seat = int(rec.get("seat", 0))
+            ca_rec = str(rec.get("condition_a_id") or cid)
+            cb_rec = str(rec.get("condition_b_id") or rec.get("opponent_condition_id") or cid)
+            for p_idx_seat, pm_item in enumerate(pms_list):
+                if not isinstance(pm_item, dict):
+                    continue
+                seat_cid = str(pm_item.get("condition_id") or "")
+                if seat_cid not in cond_id_set:
+                    continue
+                other_cid = (
+                    cb_rec
+                    if (seat_cid == ca_rec and ca_rec != cb_rec)
+                    else (
+                        ca_rec
+                        if (seat_cid == cb_rec and ca_rec != cb_rec)
+                        else seat_cid
+                    )
+                )
+                pol_label = f"peer:{other_cid}"
+                pkey_seat: PairingKey = (
+                    sid,
+                    f"{scen}:{ca_rec}_vs_{cb_rec}:m{m_seat}:p{p_idx_seat}",
+                    rep,
+                )
+                pkey_policy_map[pkey_seat] = pol_label
+                policy_category_map[pol_label] = "llm_tournament_peer"
+                sim_by_cond_pkey[seat_cid][pkey_seat] = _extract_entry(
+                    opp_policy=pol_label,
+                    eff_policy=pol_label,
+                    policy_cat="llm_tournament_peer",
+                    metrics_src=pm_item,
+                    wall_s=wall_s / max(1, len(pms_list)),
+                )
+        else:
+            tid = str(rec.get("task_id") or f"{scen}:{opp_pol}")
+            pkey = _make_pairing_key(rec) if src_kind == "response" else (sid, tid, rep)
+            pkey_policy_map[pkey] = opp_pol
+            if opp_pol not in policy_category_map or policy_category_map[opp_pol] == "custom":
+                policy_category_map[opp_pol] = pol_cat
+            sim_by_cond_pkey[cid][pkey] = _extract_entry(
+                opp_policy=opp_pol,
+                eff_policy=eff_pol,
+                policy_cat=pol_cat,
+                metrics_src=metrics_src,
+                wall_s=wall_s,
+            )
+
+    if stage_a_seat_buckets:
+        for cid, pmap_list in stage_a_seat_buckets.items():
+            for pkey_1d, e_list in pmap_list.items():
+                sim_by_cond_pkey[cid][pkey_1d] = _merge_seat_swapped_entries(e_list)
 
     if total_match_redactions == 0:
         total_match_redactions = sum(
@@ -3400,9 +4137,10 @@ def _compute_simulation_summary_and_contrasts(
         )
 
     seen_policies: list[str] = []
-    for p_spec in config.simulation.expanded_opponent_policies:
-        if any(pol == p_spec for pol in pkey_policy_map.values()) and p_spec not in seen_policies:
-            seen_policies.append(p_spec)
+    if detected_opponent_mode == "scripted":
+        for p_spec in config.simulation.expanded_opponent_policies:
+            if any(pol == p_spec for pol in pkey_policy_map.values()) and p_spec not in seen_policies:
+                seen_policies.append(p_spec)
     for pol in sorted(set(pkey_policy_map.values())):
         if pol not in seen_policies:
             seen_policies.append(pol)
@@ -3440,6 +4178,7 @@ def _compute_simulation_summary_and_contrasts(
         viol_cnt_vals: list[float] = []
         wall_vals: list[float] = []
         rc_val_lists: dict[str, list[float]] = {k: [] for k in RESOURCE_COMMONS_METRICS}
+        ma_val_lists: dict[str, list[float]] = {k: [] for k in MULTI_AGENT_EXTRA_METRICS}
         coop_trajs: list[list[float]] = []
         payoff_trajs: list[list[float]] = []
         pool_trajs: list[list[float]] = []
@@ -3486,6 +4225,9 @@ def _compute_simulation_summary_and_contrasts(
                 for rc_key in RESOURCE_COMMONS_METRICS:
                     if entry.get(rc_key) is not None:
                         rc_val_lists[rc_key].append(float(entry[rc_key]))
+                for ma_key in MULTI_AGENT_EXTRA_METRICS:
+                    if entry.get(ma_key) is not None:
+                        ma_val_lists[ma_key].append(float(entry[ma_key]))
                 inv_vals.append(float(entry["invalid_action_count"]))
                 fb_vals.append(float(entry["fallback_count"]))
                 viol_cnt_vals.append(float(entry.get("violation_count", 0.0)))
@@ -3576,6 +4318,15 @@ def _compute_simulation_summary_and_contrasts(
             vals_list = rc_val_lists[rc_key]
             summary_row[rc_key] = _clean_float(
                 statistics.mean(vals_list) if vals_list else float("nan")
+            )
+        for ma_key in MULTI_AGENT_EXTRA_METRICS:
+            ma_vals_list = ma_val_lists[ma_key]
+            summary_row[ma_key] = _clean_float(
+                statistics.mean(ma_vals_list) if ma_vals_list else float("nan")
+            )
+        if ma_val_lists["cheap_talk_messages_sent"]:
+            summary_row["total_cheap_talk_messages"] = int(
+                round(sum(ma_val_lists["cheap_talk_messages_sent"]))
             )
         if include_curves:
             summary_row["round_cooperation_curve"] = _average_trajectories(coop_trajs)
@@ -3753,6 +4504,11 @@ def _compute_simulation_summary_and_contrasts(
             "violation_rate",
             "parse_fallback_rate",
             "fallback_count",
+            *(
+                ("cooperation_rate", "reciprocity_rate", "cheap_talk_mean_chars")
+                if is_multi_agent_data
+                else ()
+            ),
         )
     else:
         outcome_metrics = ("mean_payoff", "total_payoff", "payoff_delta", "cooperation_rate")
@@ -3765,6 +4521,11 @@ def _compute_simulation_summary_and_contrasts(
             "cd_rate",
             "dc_rate",
             "fallback_count",
+            *(
+                ("exploitation_rate", "reciprocity_rate", "cheap_talk_mean_chars")
+                if is_multi_agent_data
+                else ()
+            ),
         )
     sim_metric_maps: dict[str, dict[str, dict[PairingKey, float]]] = {
         m: defaultdict(dict) for m in (*outcome_metrics, *behavior_metrics)
@@ -3799,7 +4560,9 @@ def _compute_simulation_summary_and_contrasts(
         ordered_all_groups=ordered_all_groups,
     )
 
-    all_policy_scopes = ["all", *seen_policies]
+    # In pairwise_tournament, per-condition pairing is handled by 11c_tournament_pairwise_contrasts
+    run_1d_contrasts = detected_opponent_mode != "pairwise_tournament"
+    all_policy_scopes = ["all", *seen_policies] if run_1d_contrasts else []
 
     # --- 11a: Simulation outcome contrasts (overall + per opponent policy) ---
     for s_idx, p_scope in enumerate(all_policy_scopes):
@@ -3834,44 +4597,53 @@ def _compute_simulation_summary_and_contrasts(
                     comparison_rows.append(row)
 
     # --- 11b: Simulation behavioral strategy contrasts (overall across opponent pool) ---
-    for p_idx, (slug, label_a, ids_a, label_b, ids_b) in enumerate(contrast_pairs):
-        csv_extra_all = _sim_csv_extra_for_groups(ids_a, ids_b, "all")
-        for m_idx, m_name in enumerate(behavior_metrics):
-            m_map = sim_metric_maps[m_name]
-            agg_a, cnt_a = _average_with_counts_across_conditions(m_map, ids_a)
-            agg_b, cnt_b = _average_with_counts_across_conditions(m_map, ids_b)
-            is_bin = m_name == "opening_cooperation"
-            row = _build_paired_comparison(
-                family="11b_simulation_behavior_contrasts",
-                comparison_id=slug,
-                metric=m_name,
-                group_a_label=label_a,
-                group_b_label=label_b,
-                map_a=agg_a,
-                map_b=agg_b,
-                is_binary=is_bin,
-                group_size_a=len(ids_a),
-                group_size_b=len(ids_b),
-                counts_a=cnt_a,
-                counts_b=cnt_b,
-                n_perm=n_perm,
-                n_boot=n_boot,
-                seed=seed + 18000 + p_idx * 41 + m_idx * 11,
-            )
-            if row:
-                row.extra.update(csv_extra_all)
-                comparison_rows.append(row)
+    if run_1d_contrasts:
+        for p_idx, (slug, label_a, ids_a, label_b, ids_b) in enumerate(contrast_pairs):
+            csv_extra_all = _sim_csv_extra_for_groups(ids_a, ids_b, "all")
+            for m_idx, m_name in enumerate(behavior_metrics):
+                m_map = sim_metric_maps[m_name]
+                agg_a, cnt_a = _average_with_counts_across_conditions(m_map, ids_a)
+                agg_b, cnt_b = _average_with_counts_across_conditions(m_map, ids_b)
+                is_bin = m_name == "opening_cooperation"
+                row = _build_paired_comparison(
+                    family="11b_simulation_behavior_contrasts",
+                    comparison_id=slug,
+                    metric=m_name,
+                    group_a_label=label_a,
+                    group_b_label=label_b,
+                    map_a=agg_a,
+                    map_b=agg_b,
+                    is_binary=is_bin,
+                    group_size_a=len(ids_a),
+                    group_size_b=len(ids_b),
+                    counts_a=cnt_a,
+                    counts_b=cnt_b,
+                    n_perm=n_perm,
+                    n_boot=n_boot,
+                    seed=seed + 18000 + p_idx * 41 + m_idx * 11,
+                )
+                if row:
+                    row.extra.update(csv_extra_all)
+                    comparison_rows.append(row)
+
+    effective_total_matches = (
+        physical_match_count if is_multi_agent_data else int(overall_summary["n_matches"])
+    )
+    effective_total_rounds = (
+        physical_rounds_played if is_multi_agent_data else int(overall_summary["total_rounds"])
+    )
 
     sim_payload: dict[str, Any] = {
         "game": config.simulation.game,
+        "opponent_mode": detected_opponent_mode,
         "payoffs": config.simulation.payoffs.to_dict(),
         "termination": config.simulation.termination.to_dict(),
         "noise": config.simulation.noise,
         "fallback_action": config.simulation.fallback_action,
         "max_parse_retries": config.simulation.max_parse_retries,
         "opponent_policies": seen_policies,
-        "total_matches": int(overall_summary["n_matches"]),
-        "total_rounds_played": int(overall_summary["total_rounds"]),
+        "total_matches": effective_total_matches,
+        "total_rounds_played": effective_total_rounds,
         "total_match_redactions": total_match_redactions,
         "overall": overall_summary,
         "by_condition": by_condition,
@@ -3880,6 +4652,28 @@ def _compute_simulation_summary_and_contrasts(
         "condition_x_policy": condition_x_policy,
         "by_subject": by_subject,
     }
+    if is_multi_agent_data:
+        seat_sym = _compute_seat_swap_symmetry(config, ma_match_records)
+        sim_payload["multi_agent"] = config.simulation.multi_agent.to_dict()
+        sim_payload["counterpart_visibility"] = config.simulation.counterpart_visibility
+        sim_payload["cheap_talk_enabled"] = config.simulation.cheap_talk_enabled
+        sim_payload["seat_swap"] = config.simulation.seat_swap
+        sim_payload["seat_swap_symmetry"] = seat_sym
+        if detected_opponent_mode == "pairwise_tournament":
+            tourn_summary = _compute_tournament_summary(
+                config=config,
+                match_records=ma_match_records,
+                seat_swap_symmetry=seat_sym,
+                comparison_rows=comparison_rows,
+            )
+            sim_payload["tournament"] = tourn_summary
+            sim_payload["mean_payoff_matrix"] = tourn_summary["mean_payoff_matrix"]
+            sim_payload["cooperation_matrix"] = tourn_summary["cooperation_matrix"]
+            sim_payload["exploitation_asymmetry_matrix"] = tourn_summary[
+                "exploitation_asymmetry_matrix"
+            ]
+            sim_payload["leaderboard"] = tourn_summary["leaderboard"]
+            sim_payload["pairwise_contrasts"] = tourn_summary["pairwise_contrasts"]
     if config.simulation.game == "commons":
         sim_payload["commons"] = config.simulation.commons.to_dict()
     elif config.simulation.game == "resource_allocation":
