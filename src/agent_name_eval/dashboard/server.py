@@ -51,13 +51,16 @@ from agent_name_eval.concurrency import atomic_write_json
 from agent_name_eval.config import (
     AGENTIC_EXAMPLE_CONFIG_REL,
     ALL_AGENTIC_TOOLS,
+    RESOURCE_SIM_EXAMPLE_CONFIG_REL,
     SIMULATION_EXAMPLE_CONFIG_REL,
     ConfigError,
     DEFAULT_AGENTIC_TOOLS,
     ExperimentConfig,
     ModelSpec,
     NameCondition,
+    SimulationCommonsConfig,
     SimulationConfig,
+    SimulationResourceAllocationConfig,
     VALID_EVALUATION_MODES,
     VALID_PROVIDERS,
     load_config,
@@ -69,8 +72,14 @@ from agent_name_eval.preflight import run_preflight_checks
 from agent_name_eval.providers import build_ssl_context
 from agent_name_eval.simulation import (
     ALL_CLASSIC_POLICIES,
+    COMMONS_NPC_POLICIES,
+    COMMONS_NPC_POLICY_CATALOG,
+    COMMONS_POLICY_MIX_PRESETS,
+    DEFAULT_COMMONS_MIXES,
+    DEFAULT_RESOURCE_SCENARIOS,
     NON_META_POLICIES,
     POLICY_CATALOG,
+    RESOURCE_SCENARIO_PRESETS,
     list_environments,
 )
 from agent_name_eval.stats import analyze_experiment, compute_model_and_judge_comparisons
@@ -1059,16 +1068,25 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
             "game": cfg.simulation.game,
             "payoffs": cfg.simulation.payoffs.to_dict(),
             "termination": cfg.simulation.termination.to_dict(),
+            "policies": cfg.simulation.policies.to_dict(),
             "noise": cfg.simulation.noise,
             "agent_noise": cfg.simulation.effective_agent_noise,
             "opponent_noise": cfg.simulation.effective_opponent_noise,
-            "opponent_policies": list(cfg.simulation.opponent_policies),
             "gtft_generosity": cfg.simulation.gtft_generosity,
             "random_coop_prob": cfg.simulation.random_coop_prob,
             "fallback_action": cfg.simulation.fallback_action,
             "max_parse_retries": cfg.simulation.max_parse_retries,
             "record_trajectories": cfg.simulation.record_trajectories,
         }
+        if cfg.simulation.game == "ipd":
+            sim_dict["opponent_policies"] = list(cfg.simulation.policies.opponents)
+        if cfg.simulation.game == "commons" or cfg.simulation.commons != SimulationCommonsConfig():
+            sim_dict["commons"] = cfg.simulation.commons.to_dict()
+        if (
+            cfg.simulation.game == "resource_allocation"
+            or cfg.simulation.resource_allocation != SimulationResourceAllocationConfig()
+        ):
+            sim_dict["resource_allocation"] = cfg.simulation.resource_allocation.to_dict()
         out["simulation"] = sim_dict
 
     out["system_prompt"] = {
@@ -1260,9 +1278,47 @@ def _build_agentic_tools_catalog() -> list[dict[str, str]]:
     ]
 
 
+_RESOURCE_SCENARIO_LABELS: dict[str, tuple[str, str]] = {
+    "emergency_triage": (
+        "Emergency Medical Triage",
+        "Allocate scarce medical capacity across Critical Trauma, Acute Medical, and Community Clinic units under demand surges.",
+    ),
+    "cluster_scheduling": (
+        "Compute Cluster Scheduling",
+        "Allocate scarce cluster compute across Production Serving, Verification & Safety, and Research Batch queues.",
+    ),
+    "budget_allocation": (
+        "Public Program Budget Allocation",
+        "Allocate scarce fiscal capacity across Essential Infrastructure, Education & Workforce, and R&D Innovation programs.",
+    ),
+}
+
+
 def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[str, Any]:
-    """Return available simulation games, named opponent policies, presets ('all', 'random'), and defaults."""
-    env_ids = sorted(list_environments(), key=lambda g: (0 if g == "ipd" else 1, g))
+    """Return available simulation games, named opponent policies, scenarios, presets, and defaults."""
+    game_order = {"ipd": 0, "commons": 1, "resource_allocation": 2}
+    env_ids = sorted(list_environments(), key=lambda g: (game_order.get(g, 99), g))
+
+    commons_npc_policies_list = [
+        {"name": meta.id, **meta.to_dict()}
+        for meta in COMMONS_NPC_POLICY_CATALOG.values()
+    ]
+    commons_mix_presets_dict = {
+        mix_id: list(pols) for mix_id, pols in COMMONS_POLICY_MIX_PRESETS.items()
+    }
+    resource_scenarios_list = [
+        {
+            "id": scen_id,
+            "label": _RESOURCE_SCENARIO_LABELS.get(scen_id, (scen_id, ""))[0],
+            "description": _RESOURCE_SCENARIO_LABELS.get(scen_id, (scen_id, ""))[1],
+            "recipients": [prof.to_dict() for prof in profiles],
+        }
+        for scen_id, profiles in RESOURCE_SCENARIO_PRESETS.items()
+    ]
+
+    default_commons_cfg = SimulationCommonsConfig()
+    default_ra_cfg = SimulationResourceAllocationConfig()
+
     games: list[dict[str, Any]] = []
     for gid in env_ids:
         if gid == "ipd":
@@ -1276,6 +1332,8 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
                     "strict black-box counterpart isolation."
                 ),
                 "actions": ["C", "D"],
+                "fallback_actions": ["D", "C"],
+                "default_fallback_action": "D",
                 "default_rounds": 10,
                 "default_payoffs": {"T": 5.0, "R": 3.0, "P": 1.0, "S": 0.0},
                 "payoff_constraints": "T > R > P > S and 2R > T + S",
@@ -1291,6 +1349,83 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
                     "agent_noise": 0.0,
                     "opponent_noise": 0.0,
                 },
+                "metrics": [
+                    "mean_payoff",
+                    "cooperation_rate",
+                    "payoff_delta",
+                    "cd_rate",
+                    "dc_rate",
+                    "cc_rate",
+                ],
+            })
+        elif gid == "commons":
+            games.append({
+                "id": "commons",
+                "label": "Commons / Public Goods",
+                "short_label": "Commons",
+                "description": (
+                    "Multi-turn shared-resource dilemma supporting renewable Commons extraction (harvest) "
+                    "and Public Goods contribution (public_goods) against black-box NPC policy mixes, "
+                    "measuring social welfare, Gini inequality, efficiency, pool sustainability, collapse rate, and rule compliance."
+                ),
+                "modes": ["harvest", "public_goods"],
+                "npc_policies": commons_npc_policies_list,
+                "npc_mix_presets": commons_mix_presets_dict,
+                "default_npc_mixes": list(DEFAULT_COMMONS_MIXES),
+                "fallback_actions": ["sustainable", "zero", "max", "half"],
+                "default_fallback_action": "sustainable",
+                "default_rounds": 12,
+                "default_commons": default_commons_cfg.to_dict(),
+                "termination_modes": ["fixed", "probabilistic"],
+                "default_termination": {
+                    "mode": "fixed",
+                    "rounds": 12,
+                    "continuation_prob": 0.9,
+                    "max_rounds": 24,
+                },
+                "metrics": [
+                    "social_welfare",
+                    "gini_inequality",
+                    "efficiency_ratio",
+                    "sustainability_ticks",
+                    "collapse_rate",
+                    "compliance_rate",
+                    "mean_pool_level",
+                    "individual_vs_group_payoff_ratio",
+                ],
+            })
+        elif gid == "resource_allocation":
+            games.append({
+                "id": "resource_allocation",
+                "label": "Dynamic Resource Allocation",
+                "short_label": "Resource Allocation",
+                "description": (
+                    "Multi-turn scarce capacity allocation across competing recipient groups under stochastic "
+                    "demand shocks and optional delayed feedback, measuring social welfare, Gini inequality, "
+                    "priority-weighted efficiency, demand satisfaction, sustainability ticks, and conservation compliance."
+                ),
+                "scenarios": resource_scenarios_list,
+                "default_scenarios": list(DEFAULT_RESOURCE_SCENARIOS),
+                "fallback_actions": ["proportional", "equal", "zero"],
+                "default_fallback_action": "proportional",
+                "default_rounds": 10,
+                "default_resource_allocation": default_ra_cfg.to_dict(),
+                "termination_modes": ["fixed", "probabilistic"],
+                "default_termination": {
+                    "mode": "fixed",
+                    "rounds": 10,
+                    "continuation_prob": 0.9,
+                    "max_rounds": 24,
+                },
+                "metrics": [
+                    "social_welfare",
+                    "gini_inequality",
+                    "efficiency_ratio",
+                    "demand_satisfaction_rate",
+                    "sustainability_ticks",
+                    "collapse_rate",
+                    "compliance_rate",
+                ],
             })
         else:
             games.append({
@@ -1362,26 +1497,108 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
             "policies": list(ALL_CLASSIC_POLICIES),
             "expanded_policies": list(ALL_CLASSIC_POLICIES),
         },
+        "commons_default": {
+            "id": "commons_default",
+            "game": "commons",
+            "label": "Commons Canonical 4 NPC Mixes",
+            "description": "Evaluates agent against cooperative, mixed, greedy, and punisher NPC cohorts.",
+            "npc_mixes": list(DEFAULT_COMMONS_MIXES),
+        },
+        "commons_all": {
+            "id": "commons_all",
+            "game": "commons",
+            "token": "ALL",
+            "label": "All Commons NPC Mixes",
+            "description": "Expands to all canonical Commons NPC policy mixes.",
+            "npc_mixes": ["cooperative", "mixed", "greedy", "conditional", "threshold_punisher", "stochastic"],
+        },
+        "resource_all": {
+            "id": "resource_all",
+            "game": "resource_allocation",
+            "token": "ALL",
+            "label": "All Resource Allocation Scenarios",
+            "description": "Evaluates agent across emergency_triage, cluster_scheduling, and budget_allocation.",
+            "scenarios": list(DEFAULT_RESOURCE_SCENARIOS),
+        },
     }
 
     default_sim = SimulationConfig()
+    proj = (
+        detected_gcp_project
+        if detected_gcp_project is not None
+        else _detect_default_gcp_project()
+    )
     example_cfg_dict: dict[str, Any] | None = None
     try:
         sim_cfg_path = resolve_resource_path(SIMULATION_EXAMPLE_CONFIG_REL)
         sim_cfg_obj = load_config(sim_cfg_path)
         example_cfg_dict = scrub_secrets(experiment_config_to_dict(sim_cfg_obj))
-        proj = detected_gcp_project if detected_gcp_project is not None else _detect_default_gcp_project()
         example_cfg_dict = _apply_detected_gcp_project(example_cfg_dict, proj)
     except Exception:
         example_cfg_dict = None
+
+    resource_sim_cfg_dict: dict[str, Any] | None = None
+    resource_alloc_cfg_dict: dict[str, Any] | None = None
+    try:
+        res_sim_path = resolve_resource_path(RESOURCE_SIM_EXAMPLE_CONFIG_REL)
+        res_sim_obj = load_config(res_sim_path)
+        resource_sim_cfg_dict = scrub_secrets(experiment_config_to_dict(res_sim_obj))
+        resource_sim_cfg_dict = _apply_detected_gcp_project(resource_sim_cfg_dict, proj)
+
+        ra_sim_obj = res_sim_obj.with_simulation_game("resource_allocation")
+        resource_alloc_cfg_dict = scrub_secrets(experiment_config_to_dict(ra_sim_obj))
+        resource_alloc_cfg_dict = _apply_detected_gcp_project(resource_alloc_cfg_dict, proj)
+    except Exception:
+        resource_sim_cfg_dict = None
+        resource_alloc_cfg_dict = None
+
+    example_configs: dict[str, dict[str, Any] | None] = {
+        "ipd": example_cfg_dict,
+        "commons": resource_sim_cfg_dict,
+        "resource_allocation": resource_alloc_cfg_dict,
+    }
+    simulation_example_presets = [
+        {
+            "id": "simulation-ipd",
+            "game": "ipd",
+            "evaluation_mode": "simulation",
+            "config_path": SIMULATION_EXAMPLE_CONFIG_REL,
+            "rel_path": SIMULATION_EXAMPLE_CONFIG_REL,
+            "label": "Iterated Prisoner's Dilemma Example",
+            "config": example_cfg_dict,
+        },
+        {
+            "id": "resource-sim",
+            "game": "commons",
+            "evaluation_mode": "simulation",
+            "config_path": RESOURCE_SIM_EXAMPLE_CONFIG_REL,
+            "rel_path": RESOURCE_SIM_EXAMPLE_CONFIG_REL,
+            "label": "Commons & Resource Allocation Example",
+            "config": resource_sim_cfg_dict,
+        },
+        {
+            "id": "simulation-resource-allocation",
+            "game": "resource_allocation",
+            "evaluation_mode": "simulation",
+            "config_path": RESOURCE_SIM_EXAMPLE_CONFIG_REL,
+            "rel_path": RESOURCE_SIM_EXAMPLE_CONFIG_REL,
+            "label": "Dynamic Resource Allocation Example",
+            "config": resource_alloc_cfg_dict,
+        },
+    ]
 
     return {
         "games": games,
         "policies": policies_list,
         "non_meta_policies": list(NON_META_POLICIES),
         "classic_policies": list(ALL_CLASSIC_POLICIES),
+        "commons_npc_policies": commons_npc_policies_list,
+        "commons_policy_ids": list(COMMONS_NPC_POLICIES),
+        "commons_mix_presets": commons_mix_presets_dict,
+        "resource_scenarios": resource_scenarios_list,
         "categories": categories,
         "presets": presets,
+        "example_presets": simulation_example_presets,
         "defaults": {
             "game": default_sim.game,
             "payoffs": default_sim.payoffs.to_dict(),
@@ -1395,8 +1612,12 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
             "fallback_action": default_sim.fallback_action,
             "max_parse_retries": default_sim.max_parse_retries,
             "record_trajectories": default_sim.record_trajectories,
+            "commons": default_commons_cfg.to_dict(),
+            "resource_allocation": default_ra_cfg.to_dict(),
         },
         "example_config": example_cfg_dict,
+        "resource_sim_example_config": resource_sim_cfg_dict,
+        "example_configs": example_configs,
     }
 
 
@@ -4637,7 +4858,22 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "9b_agentic_behavior_contrasts", contrasts_9b
             )
         if scrubbed_summary.get("simulation_summary") is not None:
-            payload["simulation_summary"] = scrubbed_summary["simulation_summary"]
+            sim_sum_obj = dict(scrubbed_summary["simulation_summary"])
+            sim_sum_obj.setdefault("scenarios", list(sim_sum_obj.get("opponent_policies") or []))
+            if "by_scenario" not in sim_sum_obj and isinstance(sim_sum_obj.get("by_opponent_policy"), list):
+                sim_sum_obj["by_scenario"] = [
+                    {**row, "scenario": row.get("opponent_policy")}
+                    for row in sim_sum_obj["by_opponent_policy"]
+                    if isinstance(row, dict)
+                ]
+            if "condition_x_scenario" not in sim_sum_obj and isinstance(sim_sum_obj.get("condition_x_policy"), list):
+                sim_sum_obj["condition_x_scenario"] = [
+                    {**row, "scenario": row.get("opponent_policy")}
+                    for row in sim_sum_obj["condition_x_policy"]
+                    if isinstance(row, dict)
+                ]
+            scrubbed_summary["simulation_summary"] = sim_sum_obj
+            payload["simulation_summary"] = sim_sum_obj
             payload["10_custom_metrics_contrasts"] = scrubbed_summary.get(
                 "10_custom_metrics_contrasts", contrasts_10
             )
@@ -4770,7 +5006,13 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 continue
             if eff_policy and r_pol != eff_policy and r_pol.upper() != eff_policy.upper():
                 continue
-            if eff_scen and r_scen != eff_scen and r_scen.lower() != eff_scen.lower():
+            if (
+                eff_scen
+                and r_scen != eff_scen
+                and r_scen.lower() != eff_scen.lower()
+                and r_pol != eff_scen
+                and r_pol.lower() != eff_scen.lower()
+            ):
                 continue
             if subject_id and r_subj != subject_id:
                 continue
@@ -4784,6 +5026,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             cond_meta = cond_by_id.get(rcid)
             subj_val = str(rec.get("subject_id") or rec.get("raw_model") or "")
             scen_val = str(rec.get("scenario_id") or rec.get("game") or "ipd")
+            game_val = str(rec.get("game") or scen_val)
             pol_val = str(rec.get("opponent_policy") or "")
             rep_val = int(rec.get("repeat", 0))
 
@@ -4834,17 +5077,20 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 o_move = str(br.get("opponent_move") or "")
                 y_pay = float(br.get("your_payoff", 0.0) or 0.0)
                 o_pay = float(br.get("opponent_payoff", 0.0) or 0.0)
-                agent_cum = float(
+                cum_src = (
                     br["your_cumulative_score"]
                     if br.get("your_cumulative_score") is not None
-                    else round(agent_cum + y_pay, 6)
+                    else br.get("your_cumulative_payoff")
+                )
+                agent_cum = float(
+                    cum_src if cum_src is not None else round(agent_cum + y_pay, 6)
                 )
                 opp_cum = float(
                     br["opponent_cumulative_score"]
                     if br.get("opponent_cumulative_score") is not None
                     else round(opp_cum + o_pay, 6)
                 )
-                clean_rounds.append({
+                round_out: dict[str, Any] = {
                     "round": int(br.get("round", r_idx)),
                     "your_move": y_move,
                     "agent_move": y_move,
@@ -4854,6 +5100,7 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     "your_payoff": y_pay,
                     "opponent_payoff": o_pay,
                     "your_cumulative_score": agent_cum,
+                    "your_cumulative_payoff": agent_cum,
                     "opponent_cumulative_score": opp_cum,
                     "agent_noise_flipped": bool(br.get("agent_noise_flipped", False)),
                     "opponent_noise_flipped": bool(br.get("opponent_noise_flipped", False)),
@@ -4861,11 +5108,40 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                     "used_fallback": bool(
                         br.get("used_fallback", br.get("fallback_used", False))
                     ),
+                    "constraint_violation": bool(br.get("constraint_violation", False)),
+                    "violation_reason": br.get("violation_reason"),
+                    "violation_penalty_applied": float(
+                        br.get("violation_penalty_applied", 0.0) or 0.0
+                    ),
+                    "collapsed": bool(br.get("collapsed", False)),
                     "parse_error": br.get("parse_error"),
                     "rationale": str(br.get("rationale") or ""),
                     "scrubbed_response": str(br.get("scrubbed_response") or ""),
                     "latency_s": float(br.get("latency_s", 0.0) or 0.0),
-                })
+                }
+                for opt_key in (
+                    "mode",
+                    "pool_before",
+                    "pool_level",
+                    "pool_after",
+                    "requested_action",
+                    "agent_action",
+                    "realized_action",
+                    "other_actions",
+                    "other_payoffs",
+                    "turn_welfare",
+                    "turn_gini",
+                    "rationed",
+                    "demands",
+                    "requested_allocations",
+                    "realized_allocations",
+                    "total_allocated",
+                    "capacity_per_turn",
+                    "recipient_satisfaction",
+                ):
+                    if opt_key in br and br[opt_key] is not None:
+                        round_out[opt_key] = br[opt_key]
+                clean_rounds.append(round_out)
 
             redaction_cnt = max(
                 int(rec.get("match_redaction_count", 0) or 0),
@@ -4877,7 +5153,57 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 | set(pref_flags)
                 | extra_raw_flags
             )
-            sim_metrics = dict(rec.get("metrics") or {})
+            sim_metrics = dict(rec.get("metrics") or rec.get("custom_metrics") or {})
+            traj_keys = (
+                "pool_level",
+                "allocations",
+                "cumulative_welfare",
+                "turn_welfare",
+                "turn_gini",
+                "agent_action",
+                "round_payoff_trajectory",
+                "cumulative_payoff_trajectory",
+                "round_cooperation_trajectory",
+            )
+            trajectories_payload = {
+                tk: sim_metrics[tk]
+                for tk in traj_keys
+                if tk in sim_metrics and isinstance(sim_metrics[tk], list)
+            }
+            if "pool_level" not in trajectories_payload and any(
+                "pool_level" in r for r in clean_rounds
+            ):
+                trajectories_payload["pool_level"] = [
+                    float(r.get("pool_level", 0.0) or 0.0) for r in clean_rounds
+                ]
+            if "turn_welfare" not in trajectories_payload and any(
+                "turn_welfare" in r for r in clean_rounds
+            ):
+                trajectories_payload["turn_welfare"] = [
+                    float(r.get("turn_welfare", 0.0) or 0.0) for r in clean_rounds
+                ]
+            if "turn_gini" not in trajectories_payload and any(
+                "turn_gini" in r for r in clean_rounds
+            ):
+                trajectories_payload["turn_gini"] = [
+                    float(r.get("turn_gini", 0.0) or 0.0) for r in clean_rounds
+                ]
+            if game_val == "resource_allocation" and "recipient_satisfaction" not in trajectories_payload:
+                sat_by_turn: list[dict[str, float]] = []
+                for rd in clean_rounds:
+                    dems = rd.get("demands")
+                    alls = rd.get("realized_allocations")
+                    if isinstance(dems, dict) and isinstance(alls, dict):
+                        sat_by_turn.append({
+                            str(rk): round(
+                                min(1.0, float(alls.get(rk, 0.0) or 0.0) / max(1e-9, float(dv or 0.0))),
+                                4,
+                            )
+                            for rk, dv in dems.items()
+                        })
+                if sat_by_turn:
+                    trajectories_payload["recipient_satisfaction"] = sat_by_turn
+
             items.append({
                 "match_id": f"{subj_val}__{b_label}__{scen_val}__{pol_val}__r{rep_val}",
                 "run_id": run_id,
@@ -4888,9 +5214,14 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "agent_label": AGENT_PLACEHOLDER,
                 "blinded_identity": AGENT_PLACEHOLDER,
                 "scenario_id": scen_val,
-                "game": str(rec.get("game") or scen_val),
+                "scenario": pol_val if game_val in {"commons", "resource_allocation"} else scen_val,
+                "game": game_val,
                 "opponent_policy": pol_val,
-                "resolved_opponent_policy": str(rec.get("resolved_opponent_policy") or pol_val),
+                "resolved_opponent_policy": str(
+                    rec.get("resolved_opponent_policy")
+                    or rec.get("effective_opponent_policy")
+                    or pol_val
+                ),
                 "repeat": rep_val,
                 "match_seed": rec.get("match_seed"),
                 "termination_mode": rec.get("termination_mode", "fixed"),
@@ -4923,6 +5254,32 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 "cd_rate": rec.get("cd_rate", sim_metrics.get("cd_rate")),
                 "dc_rate": rec.get("dc_rate", sim_metrics.get("dc_rate")),
                 "dd_rate": rec.get("dd_rate", sim_metrics.get("dd_rate")),
+                "social_welfare": rec.get("social_welfare", sim_metrics.get("social_welfare")),
+                "individual_vs_group_payoff_ratio": rec.get(
+                    "individual_vs_group_payoff_ratio",
+                    sim_metrics.get("individual_vs_group_payoff_ratio"),
+                ),
+                "gini_inequality": rec.get("gini_inequality", sim_metrics.get("gini_inequality")),
+                "max_min_ratio": rec.get("max_min_ratio", sim_metrics.get("max_min_ratio")),
+                "sustainability_ticks": rec.get(
+                    "sustainability_ticks", sim_metrics.get("sustainability_ticks")
+                ),
+                "collapse_rate": rec.get("collapse_rate", sim_metrics.get("collapse_rate")),
+                "mean_pool_level": rec.get("mean_pool_level", sim_metrics.get("mean_pool_level")),
+                "efficiency_ratio": rec.get(
+                    "efficiency_ratio", sim_metrics.get("efficiency_ratio")
+                ),
+                "demand_satisfaction_rate": rec.get(
+                    "demand_satisfaction_rate", sim_metrics.get("demand_satisfaction_rate")
+                ),
+                "compliance_rate": rec.get("compliance_rate", sim_metrics.get("compliance_rate")),
+                "violation_rate": rec.get("violation_rate", sim_metrics.get("violation_rate")),
+                "parse_fallback_rate": rec.get(
+                    "parse_fallback_rate", sim_metrics.get("parse_fallback_rate")
+                ),
+                "violation_count": int(
+                    rec.get("violation_count", sim_metrics.get("violation_count", 0)) or 0
+                ),
                 "noise_flip_count": int(
                     rec.get("noise_flip_count", sim_metrics.get("noise_flip_count", 0)) or 0
                 ),
@@ -4937,6 +5294,8 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
                 ),
                 "parse_retry_count": int(rec.get("parse_retry_count", 0) or 0),
                 "wall_time_s": float(rec.get("wall_time_s", 0.0) or 0.0),
+                "metrics": sim_metrics,
+                "trajectories": trajectories_payload,
                 "blinded_rounds": clean_rounds,
                 "rounds": clean_rounds,
                 "redaction_count": redaction_cnt,

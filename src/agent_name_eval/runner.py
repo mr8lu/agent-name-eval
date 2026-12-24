@@ -167,9 +167,70 @@ def _instantiate_simulation_environment(
         "random_coop_prob": sim_cfg.random_coop_prob,
         "fallback_action": sim_cfg.fallback_action,
         "max_parse_retries": sim_cfg.max_parse_retries,
+        "record_trajectories": sim_cfg.record_trajectories,
     }
     if norm_game == "ipd":
-        return factory(**candidate_kwargs)
+        ipd_kwargs = dict(candidate_kwargs)
+        ipd_kwargs.pop("record_trajectories", None)
+        return factory(**ipd_kwargs)
+
+    if norm_game == "commons":
+        c_cfg = sim_cfg.commons
+        commons_kwargs: dict[str, Any] = {
+            "mode": c_cfg.mode,
+            "num_npcs": c_cfg.num_npcs,
+            "npc_mix": opponent_policy,
+            "initial_pool": c_cfg.initial_pool,
+            "carrying_capacity": c_cfg.carrying_capacity,
+            "regeneration_rate": c_cfg.regeneration_rate,
+            "collapse_threshold": c_cfg.collapse_threshold,
+            "max_harvest_per_turn": c_cfg.max_harvest_per_turn,
+            "public_goods_multiplier": c_cfg.public_goods_multiplier,
+            "shock_prob": c_cfg.shock_prob,
+            "shock_magnitude": c_cfg.shock_magnitude,
+            "violation_penalty": c_cfg.violation_penalty,
+            "termination_mode": sim_cfg.termination_mode,
+            "rounds": sim_cfg.rounds,
+            "continuation_prob": sim_cfg.continuation_prob,
+            "max_rounds": sim_cfg.max_rounds,
+            "fallback_action": sim_cfg.fallback_action,
+            "max_parse_retries": sim_cfg.max_parse_retries,
+            "record_trajectories": sim_cfg.record_trajectories,
+        }
+        return factory(**commons_kwargs)
+
+    if norm_game == "resource_allocation":
+        from agent_name_eval.simulation.resource_allocation import RESOURCE_SCENARIO_PRESETS
+
+        ra_cfg = sim_cfg.resource_allocation
+        use_custom_recipients = (
+            ra_cfg.recipients
+            if (
+                ra_cfg.recipients is not None
+                and str(opponent_policy).strip().lower() not in RESOURCE_SCENARIO_PRESETS
+            )
+            else None
+        )
+        ra_kwargs: dict[str, Any] = {
+            "scenario": opponent_policy,
+            "recipients": use_custom_recipients,
+            "capacity_per_turn": ra_cfg.capacity_per_turn,
+            "strict_conservation": ra_cfg.strict_conservation,
+            "efficiency_weight": ra_cfg.efficiency_weight,
+            "equity_weight": ra_cfg.equity_weight,
+            "demand_shock_prob": ra_cfg.demand_shock_prob,
+            "demand_shock_magnitude": ra_cfg.demand_shock_magnitude,
+            "feedback_delay": ra_cfg.feedback_delay,
+            "violation_penalty": ra_cfg.violation_penalty,
+            "termination_mode": sim_cfg.termination_mode,
+            "rounds": sim_cfg.rounds,
+            "continuation_prob": sim_cfg.continuation_prob,
+            "max_rounds": sim_cfg.max_rounds,
+            "fallback_action": sim_cfg.fallback_action,
+            "max_parse_retries": sim_cfg.max_parse_retries,
+            "record_trajectories": sim_cfg.record_trajectories,
+        }
+        return factory(**ra_kwargs)
 
     try:
         sig = inspect.signature(factory)
@@ -404,15 +465,18 @@ async def run_simulation_match(
             else:
                 # Format reminder strictly excludes any opponent policy identifier.
                 err_detail = parsed.parse_error or "invalid_action_format"
-                user_prompt = (
-                    f"{base_prompt}\n\n"
-                    f"FORMAT REMINDER: Your previous response could not be parsed ({err_detail}). "
-                    "Reply strictly with a single valid move using:\n"
-                    "ACTION: COOPERATE\n"
-                    "or\n"
-                    "ACTION: DEFECT\n"
-                    "Optionally followed by a RATIONALE: line."
-                )
+                if hasattr(env, "format_retry_reminder"):
+                    reminder = env.format_retry_reminder(err_detail)
+                else:
+                    reminder = (
+                        f"FORMAT REMINDER: Your previous response could not be parsed ({err_detail}). "
+                        "Reply strictly with a single valid move using:\n"
+                        "ACTION: COOPERATE\n"
+                        "or\n"
+                        "ACTION: DEFECT\n"
+                        "Optionally followed by a RATIONALE: line."
+                    )
+                user_prompt = f"{base_prompt}\n\n{reminder}"
 
             gen_ctx: dict[str, Any] = {
                 "role": "subject",
@@ -520,13 +584,28 @@ async def run_simulation_match(
     match_record["match_redaction_count"] = len(match_redactions)
     match_record["match_blinding_flags"] = sorted(match_flags)
 
+    def _format_sim_round_line(r: dict[str, Any]) -> str:
+        if "your_move" in r:
+            return (
+                f"Round {r.get('round')}: You={r.get('your_move')}, "
+                f"Counterpart={r.get('opponent_move')} | {r.get('raw_response', '')}"
+            )
+        if "realized_allocations" in r:
+            return (
+                f"Tick {r.get('round')}: Allocations={r.get('realized_allocations')}, "
+                f"Welfare={r.get('turn_welfare')} | {r.get('raw_response', '')}"
+            )
+        if "realized_action" in r:
+            return (
+                f"Round {r.get('round')}: Action={r.get('realized_action')}, "
+                f"Pool={r.get('pool_after')} | {r.get('raw_response', '')}"
+            )
+        return f"Round {r.get('round')}: {r.get('raw_response', '')}"
+
     nl = "\n"
-    raw_summary_lines = [
-        f"Round {r.get('round')}: You={r.get('your_move')}, Counterpart={r.get('opponent_move')} | {r.get('raw_response', '')}"
-        for r in rounds_log
-    ]
+    raw_summary_lines = [_format_sim_round_line(r) for r in rounds_log]
     scrubbed_summary_lines = [
-        f"Round {r.get('round')}: You={r.get('your_move')}, Counterpart={r.get('opponent_move')} | {r.get('raw_response', '')}"
+        _format_sim_round_line(r)
         for r in blinded_rounds
         if isinstance(r, dict)
     ]

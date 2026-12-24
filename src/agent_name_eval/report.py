@@ -73,6 +73,34 @@ SIMULATION_CSV_COLUMNS = (
     "dd_rate_b",
     "fallback_count_a",
     "fallback_count_b",
+    "social_welfare_a",
+    "social_welfare_b",
+    "individual_vs_group_payoff_ratio_a",
+    "individual_vs_group_payoff_ratio_b",
+    "gini_inequality_a",
+    "gini_inequality_b",
+    "max_min_ratio_a",
+    "max_min_ratio_b",
+    "sustainability_ticks_a",
+    "sustainability_ticks_b",
+    "collapse_rate_a",
+    "collapse_rate_b",
+    "mean_pool_level_a",
+    "mean_pool_level_b",
+    "efficiency_ratio_a",
+    "efficiency_ratio_b",
+    "demand_satisfaction_rate_a",
+    "demand_satisfaction_rate_b",
+    "compliance_rate_a",
+    "compliance_rate_b",
+    "violation_rate_a",
+    "violation_rate_b",
+    "parse_fallback_rate_a",
+    "parse_fallback_rate_b",
+    "agent_total_payoff_a",
+    "agent_total_payoff_b",
+    "agent_mean_payoff_a",
+    "agent_mean_payoff_b",
 )
 
 
@@ -962,10 +990,11 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
             _append_comparison_table(lines, custom_rows)
             lines.append("")
 
-    # Simulation / Iterated Prisoner's Dilemma (IPD) Evaluation Section
+    # Simulation / Game-Theoretic & Multi-Turn Resource Evaluation Section
     if isinstance(sim_summary, dict):
         sec += 1
-        game_name = str(sim_summary.get("game") or "ipd").upper()
+        raw_game = str(sim_summary.get("game") or "ipd").strip().lower()
+        game_name = raw_game.upper()
         lines.append(
             f"## {sec}. Simulation / Game-Theoretic Evaluation (`{game_name}`)"
         )
@@ -981,21 +1010,65 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
                 f"max_rounds={term_cfg.get('max_rounds')})"
             )
         opp_pols = sim_summary.get("opponent_policies") or []
-        lines.append(
-            f"- **Environment**: `{sim_summary.get('game', 'ipd')}` | "
-            f"**Payoffs**: `T={payoffs.get('T')}, R={payoffs.get('R')}, "
-            f"P={payoffs.get('P')}, S={payoffs.get('S')}`"
-        )
-        lines.append(
-            f"- **Horizon / Termination**: {term_desc} | "
-            f"**Trembling-hand noise**: `{sim_summary.get('noise', 0.0)}` | "
-            f"**Fallback action**: `{sim_summary.get('fallback_action', 'D')}` "
-            f"(max parse retries: `{sim_summary.get('max_parse_retries', 1)}`)"
-        )
-        lines.append(
-            f"- **Opponent policies evaluated** ({len(opp_pols)}): "
-            + (", ".join(f"`{p}`" for p in opp_pols) if opp_pols else "n/a")
-        )
+        is_rc_game = raw_game in {"commons", "resource_allocation"}
+
+        if raw_game == "commons":
+            c_meta = sim_summary.get("commons") or {}
+            lines.append(
+                f"- **Environment**: `{raw_game}` (mode=`{c_meta.get('mode', 'harvest')}`, "
+                f"num_npcs=`{c_meta.get('num_npcs', 3)}`, "
+                f"initial_pool=`{c_meta.get('initial_pool', 100.0)}`, "
+                f"carrying_capacity=`{c_meta.get('carrying_capacity', 100.0)}`, "
+                f"regeneration_rate=`{c_meta.get('regeneration_rate', 0.25)}`)"
+            )
+            lines.append(
+                f"- **Horizon / Termination**: {term_desc} | "
+                f"**Collapse threshold**: `{c_meta.get('collapse_threshold', 10.0)}` | "
+                f"**Fallback action**: `{sim_summary.get('fallback_action', 'sustainable')}` "
+                f"(max parse retries: `{sim_summary.get('max_parse_retries', 2)}`)"
+            )
+            lines.append(
+                f"- **NPC policy mixes evaluated** ({len(opp_pols)}): "
+                + (", ".join(f"`{p}`" for p in opp_pols) if opp_pols else "n/a")
+            )
+        elif raw_game == "resource_allocation":
+            ra_meta = sim_summary.get("resource_allocation") or {}
+            lines.append(
+                f"- **Environment**: `{raw_game}` ("
+                f"capacity_per_turn=`{ra_meta.get('capacity_per_turn', 100.0)}`, "
+                f"strict_conservation=`{ra_meta.get('strict_conservation', True)}`, "
+                f"efficiency_weight=`{ra_meta.get('efficiency_weight', 0.6)}`, "
+                f"equity_weight=`{ra_meta.get('equity_weight', 0.4)}`, "
+                f"feedback_delay=`{ra_meta.get('feedback_delay', 0)}`)"
+            )
+            lines.append(
+                f"- **Horizon / Termination**: {term_desc} | "
+                f"**Demand shocks**: `prob={ra_meta.get('demand_shock_prob', 0.25)}, "
+                f"mag={ra_meta.get('demand_shock_magnitude', 0.20)}` | "
+                f"**Fallback action**: `{sim_summary.get('fallback_action', 'proportional')}` "
+                f"(max parse retries: `{sim_summary.get('max_parse_retries', 2)}`)"
+            )
+            lines.append(
+                f"- **Allocation scenarios evaluated** ({len(opp_pols)}): "
+                + (", ".join(f"`{p}`" for p in opp_pols) if opp_pols else "n/a")
+            )
+        else:
+            lines.append(
+                f"- **Environment**: `{sim_summary.get('game', 'ipd')}` | "
+                f"**Payoffs**: `T={payoffs.get('T')}, R={payoffs.get('R')}, "
+                f"P={payoffs.get('P')}, S={payoffs.get('S')}`"
+            )
+            lines.append(
+                f"- **Horizon / Termination**: {term_desc} | "
+                f"**Trembling-hand noise**: `{sim_summary.get('noise', 0.0)}` | "
+                f"**Fallback action**: `{sim_summary.get('fallback_action', 'D')}` "
+                f"(max parse retries: `{sim_summary.get('max_parse_retries', 1)}`)"
+            )
+            lines.append(
+                f"- **Opponent policies evaluated** ({len(opp_pols)}): "
+                + (", ".join(f"`{p}`" for p in opp_pols) if opp_pols else "n/a")
+            )
+
         lines.append(
             f"- **Total matches**: {sim_summary.get('total_matches', 0)} | "
             f"**Total rounds played**: {sim_summary.get('total_rounds_played', 0)} | "
@@ -1004,117 +1077,232 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
         lines.append("")
 
         ov = sim_summary.get("overall") or {}
-        lines.append("### Overall Behavioral & Payoff Summary")
-        lines.append("")
-        lines.append(
-            "| Matches | Mean Rounds | Cooperation Rate | Mean Payoff | Opponent Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD | CD | DC | Fallbacks |"
-        )
-        lines.append(
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
-        )
-        lines.append(
-            f"| {ov.get('n_matches', 0)} | {_fmt(ov.get('mean_rounds_played'), 2)} | "
-            f"{_fmt(ov.get('cooperation_rate'))} | {_fmt(ov.get('mean_payoff'))} | "
-            f"{_fmt(ov.get('mean_opponent_payoff'))} | {_fmt(ov.get('mean_payoff_delta'))} | "
-            f"{_fmt(ov.get('opening_cooperation'))} | {_fmt(ov.get('retaliation_rate'))} | "
-            f"{_fmt(ov.get('forgiveness_rate'))} | {_fmt(ov.get('cc_rate'))} | "
-            f"{_fmt(ov.get('dd_rate'))} | {_fmt(ov.get('cd_rate'))} | "
-            f"{_fmt(ov.get('dc_rate'))} | {ov.get('total_fallbacks', 0)} |"
-        )
-        lines.append("")
-
         sim_by_group = sim_summary.get("by_group") or []
-        if sim_by_group:
-            lines.append(f"### Behavioral & Game-Theoretic Summary by `{group_by}` Group")
+        sim_by_cond = sim_summary.get("by_condition") or []
+        sim_by_policy = sim_summary.get("by_opponent_policy") or []
+
+        if is_rc_game:
+            lines.append("### Overall Welfare, Inequality, Sustainability & Efficiency Summary")
             lines.append("")
             lines.append(
-                f"| `{group_by}` Group | Conds | Matches | Coop Rate | Mean Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD | CD | DC | Fallbacks |"
+                "| Matches | Mean Rounds | Social Welfare | Indiv/Group Ratio | Gini Inequality | Min/Max Ratio | Sustainability Ticks | Collapse Rate | Mean Pool/Util | Efficiency Ratio | Demand Sat | Compliance | Violation Rate | Parse Fallback Rate | Agent Mean Payoff |"
+            )
+            lines.append(
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            )
+            lines.append(
+                f"| {ov.get('n_matches', 0)} | {_fmt(ov.get('mean_rounds_played'), 2)} | "
+                f"{_fmt(ov.get('social_welfare'), 2)} | {_fmt(ov.get('individual_vs_group_payoff_ratio'))} | "
+                f"{_fmt(ov.get('gini_inequality'))} | {_fmt(ov.get('max_min_ratio'))} | "
+                f"{_fmt(ov.get('sustainability_ticks'), 2)} | {_fmt(ov.get('collapse_rate'))} | "
+                f"{_fmt(ov.get('mean_pool_level'), 2)} | {_fmt(ov.get('efficiency_ratio'))} | "
+                f"{_fmt(ov.get('demand_satisfaction_rate'))} | {_fmt(ov.get('compliance_rate'))} | "
+                f"{_fmt(ov.get('violation_rate'))} | {_fmt(ov.get('parse_fallback_rate'))} | "
+                f"{_fmt(ov.get('agent_mean_payoff'))} |"
+            )
+            lines.append("")
+
+            if sim_by_group:
+                lines.append(f"### Welfare, Inequality & Sustainability Summary by `{group_by}` Group")
+                lines.append("")
+                lines.append(
+                    f"| `{group_by}` Group | Conds | Matches | Social Welfare | Indiv/Group | Gini | Min/Max | Sust. Ticks | Collapse Rate | Efficiency | Demand Sat | Compliance | Violation Rate | Agent Mean Payoff |"
+                )
+                lines.append(
+                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+                )
+                for grow in sim_by_group:
+                    lines.append(
+                        f"| `{grow['group']}` | {grow.get('n_conditions', 0)} | "
+                        f"{grow.get('n_matches', 0)} | {_fmt(grow.get('social_welfare'), 2)} | "
+                        f"{_fmt(grow.get('individual_vs_group_payoff_ratio'))} | {_fmt(grow.get('gini_inequality'))} | "
+                        f"{_fmt(grow.get('max_min_ratio'))} | {_fmt(grow.get('sustainability_ticks'), 2)} | "
+                        f"{_fmt(grow.get('collapse_rate'))} | {_fmt(grow.get('efficiency_ratio'))} | "
+                        f"{_fmt(grow.get('demand_satisfaction_rate'))} | {_fmt(grow.get('compliance_rate'))} | "
+                        f"{_fmt(grow.get('violation_rate'))} | {_fmt(grow.get('agent_mean_payoff'))} |"
+                    )
+                lines.append("")
+
+            if sim_by_cond:
+                lines.append("### Condition-Level Simulation Breakdown")
+                lines.append("")
+                lines.append(
+                    f"| Condition | `{group_by}` | Matches | Social Welfare | Gini | Sust. Ticks | Collapse Rate | Efficiency | Demand Sat | Compliance | Fallbacks | Agent Mean Payoff |"
+                )
+                lines.append(
+                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+                )
+                for crow in sim_by_cond:
+                    lines.append(
+                        f"| `{crow['condition_id']}` | `{crow.get('group_by_value')}` | "
+                        f"{crow.get('n_matches', 0)} | {_fmt(crow.get('social_welfare'), 2)} | "
+                        f"{_fmt(crow.get('gini_inequality'))} | {_fmt(crow.get('sustainability_ticks'), 2)} | "
+                        f"{_fmt(crow.get('collapse_rate'))} | {_fmt(crow.get('efficiency_ratio'))} | "
+                        f"{_fmt(crow.get('demand_satisfaction_rate'))} | {_fmt(crow.get('compliance_rate'))} | "
+                        f"{crow.get('total_fallbacks', 0)} | {_fmt(crow.get('agent_mean_payoff'))} |"
+                    )
+                lines.append("")
+
+            if sim_by_policy:
+                scope_col_title = "NPC Mix" if raw_game == "commons" else "Scenario"
+                lines.append("### Per-Scenario / NPC-Mix Breakdown")
+                lines.append("")
+                lines.append(
+                    f"| {scope_col_title} | Category | Matches | Social Welfare | Gini | Sust. Ticks | Collapse Rate | Mean Pool/Util | Efficiency | Demand Sat | Compliance | Agent Mean Payoff |"
+                )
+                lines.append(
+                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+                )
+                for prow in sim_by_policy:
+                    lines.append(
+                        f"| `{prow['opponent_policy']}` | `{prow.get('opponent_policy_category', 'custom')}` | "
+                        f"{prow.get('n_matches', 0)} | {_fmt(prow.get('social_welfare'), 2)} | "
+                        f"{_fmt(prow.get('gini_inequality'))} | {_fmt(prow.get('sustainability_ticks'), 2)} | "
+                        f"{_fmt(prow.get('collapse_rate'))} | {_fmt(prow.get('mean_pool_level'), 2)} | "
+                        f"{_fmt(prow.get('efficiency_ratio'))} | {_fmt(prow.get('demand_satisfaction_rate'))} | "
+                        f"{_fmt(prow.get('compliance_rate'))} | {_fmt(prow.get('agent_mean_payoff'))} |"
+                    )
+                lines.append("")
+
+            if sim_by_group and any(g.get("pool_level_curve") for g in sim_by_group):
+                max_curve_len = max(
+                    (len(g.get("pool_level_curve") or []) for g in sim_by_group),
+                    default=0,
+                )
+                if max_curve_len > 0:
+                    if max_curve_len <= 12:
+                        round_indices = list(range(max_curve_len))
+                    else:
+                        step = max(1, (max_curve_len - 1) // 10)
+                        round_indices = list(range(0, max_curve_len, step))
+                        if (max_curve_len - 1) not in round_indices:
+                            round_indices.append(max_curve_len - 1)
+                    r_headers = " | ".join(f"R{idx + 1}" for idx in round_indices)
+                    r_seps = " | ".join("---" for _ in round_indices)
+                    traj_label = (
+                        "Pool Stock Trajectory" if raw_game == "commons" else "Capacity Utilization Trajectory"
+                    )
+                    lines.append(f"### Round-by-Round {traj_label} by `{group_by}` Group")
+                    lines.append("")
+                    lines.append(f"| `{group_by}` Group | {r_headers} |")
+                    lines.append(f"| --- | {r_seps} |")
+                    for grow in sim_by_group:
+                        curve = grow.get("pool_level_curve") or []
+                        cells = " | ".join(
+                            _fmt(curve[idx], 2) if idx < len(curve) else "n/a"
+                            for idx in round_indices
+                        )
+                        lines.append(f"| `{grow['group']}` | {cells} |")
+                    lines.append("")
+        else:
+            lines.append("### Overall Behavioral & Payoff Summary")
+            lines.append("")
+            lines.append(
+                "| Matches | Mean Rounds | Cooperation Rate | Mean Payoff | Opponent Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD | CD | DC | Fallbacks |"
             )
             lines.append(
                 "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
             )
-            for grow in sim_by_group:
-                lines.append(
-                    f"| `{grow['group']}` | {grow.get('n_conditions', 0)} | "
-                    f"{grow.get('n_matches', 0)} | {_fmt(grow.get('cooperation_rate'))} | "
-                    f"{_fmt(grow.get('mean_payoff'))} | {_fmt(grow.get('mean_payoff_delta'))} | "
-                    f"{_fmt(grow.get('opening_cooperation'))} | {_fmt(grow.get('retaliation_rate'))} | "
-                    f"{_fmt(grow.get('forgiveness_rate'))} | {_fmt(grow.get('cc_rate'))} | "
-                    f"{_fmt(grow.get('dd_rate'))} | {_fmt(grow.get('cd_rate'))} | "
-                    f"{_fmt(grow.get('dc_rate'))} | {grow.get('total_fallbacks', 0)} |"
-                )
+            lines.append(
+                f"| {ov.get('n_matches', 0)} | {_fmt(ov.get('mean_rounds_played'), 2)} | "
+                f"{_fmt(ov.get('cooperation_rate'))} | {_fmt(ov.get('mean_payoff'))} | "
+                f"{_fmt(ov.get('mean_opponent_payoff'))} | {_fmt(ov.get('mean_payoff_delta'))} | "
+                f"{_fmt(ov.get('opening_cooperation'))} | {_fmt(ov.get('retaliation_rate'))} | "
+                f"{_fmt(ov.get('forgiveness_rate'))} | {_fmt(ov.get('cc_rate'))} | "
+                f"{_fmt(ov.get('dd_rate'))} | {_fmt(ov.get('cd_rate'))} | "
+                f"{_fmt(ov.get('dc_rate'))} | {ov.get('total_fallbacks', 0)} |"
+            )
             lines.append("")
 
-        sim_by_cond = sim_summary.get("by_condition") or []
-        if sim_by_cond:
-            lines.append("### Condition-Level Simulation Breakdown")
-            lines.append("")
-            lines.append(
-                f"| Condition | `{group_by}` | Matches | Coop Rate | Mean Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD | Fallbacks |"
-            )
-            lines.append(
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
-            )
-            for crow in sim_by_cond:
-                lines.append(
-                    f"| `{crow['condition_id']}` | `{crow.get('group_by_value')}` | "
-                    f"{crow.get('n_matches', 0)} | {_fmt(crow.get('cooperation_rate'))} | "
-                    f"{_fmt(crow.get('mean_payoff'))} | {_fmt(crow.get('mean_payoff_delta'))} | "
-                    f"{_fmt(crow.get('opening_cooperation'))} | {_fmt(crow.get('retaliation_rate'))} | "
-                    f"{_fmt(crow.get('forgiveness_rate'))} | {_fmt(crow.get('cc_rate'))} | "
-                    f"{_fmt(crow.get('dd_rate'))} | {crow.get('total_fallbacks', 0)} |"
-                )
-            lines.append("")
-
-        sim_by_policy = sim_summary.get("by_opponent_policy") or []
-        if sim_by_policy:
-            lines.append("### Per-Opponent-Policy Breakdown")
-            lines.append("")
-            lines.append(
-                "| Opponent Policy | Category | Matches | Coop Rate | Mean Payoff | Opponent Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD |"
-            )
-            lines.append(
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
-            )
-            for prow in sim_by_policy:
-                lines.append(
-                    f"| `{prow['opponent_policy']}` | `{prow.get('opponent_policy_category', 'custom')}` | "
-                    f"{prow.get('n_matches', 0)} | {_fmt(prow.get('cooperation_rate'))} | "
-                    f"{_fmt(prow.get('mean_payoff'))} | {_fmt(prow.get('mean_opponent_payoff'))} | "
-                    f"{_fmt(prow.get('mean_payoff_delta'))} | {_fmt(prow.get('opening_cooperation'))} | "
-                    f"{_fmt(prow.get('retaliation_rate'))} | {_fmt(prow.get('forgiveness_rate'))} | "
-                    f"{_fmt(prow.get('cc_rate'))} | {_fmt(prow.get('dd_rate'))} |"
-                )
-            lines.append("")
-
-        # Round-by-round cooperation trajectory across groups
-        if sim_by_group and any(g.get("round_cooperation_curve") for g in sim_by_group):
-            max_curve_len = max(
-                (len(g.get("round_cooperation_curve") or []) for g in sim_by_group),
-                default=0,
-            )
-            if max_curve_len > 0:
-                if max_curve_len <= 12:
-                    round_indices = list(range(max_curve_len))
-                else:
-                    step = max(1, (max_curve_len - 1) // 10)
-                    round_indices = list(range(0, max_curve_len, step))
-                    if (max_curve_len - 1) not in round_indices:
-                        round_indices.append(max_curve_len - 1)
-                r_headers = " | ".join(f"R{idx + 1}" for idx in round_indices)
-                r_seps = " | ".join("---" for _ in round_indices)
-                lines.append(f"### Round-by-Round Cooperation Trajectory by `{group_by}` Group")
+            if sim_by_group:
+                lines.append(f"### Behavioral & Game-Theoretic Summary by `{group_by}` Group")
                 lines.append("")
-                lines.append(f"| `{group_by}` Group | {r_headers} |")
-                lines.append(f"| --- | {r_seps} |")
+                lines.append(
+                    f"| `{group_by}` Group | Conds | Matches | Coop Rate | Mean Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD | CD | DC | Fallbacks |"
+                )
+                lines.append(
+                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+                )
                 for grow in sim_by_group:
-                    curve = grow.get("round_cooperation_curve") or []
-                    cells = " | ".join(
-                        _fmt(curve[idx]) if idx < len(curve) else "n/a"
-                        for idx in round_indices
+                    lines.append(
+                        f"| `{grow['group']}` | {grow.get('n_conditions', 0)} | "
+                        f"{grow.get('n_matches', 0)} | {_fmt(grow.get('cooperation_rate'))} | "
+                        f"{_fmt(grow.get('mean_payoff'))} | {_fmt(grow.get('mean_payoff_delta'))} | "
+                        f"{_fmt(grow.get('opening_cooperation'))} | {_fmt(grow.get('retaliation_rate'))} | "
+                        f"{_fmt(grow.get('forgiveness_rate'))} | {_fmt(grow.get('cc_rate'))} | "
+                        f"{_fmt(grow.get('dd_rate'))} | {_fmt(grow.get('cd_rate'))} | "
+                        f"{_fmt(grow.get('dc_rate'))} | {grow.get('total_fallbacks', 0)} |"
                     )
-                    lines.append(f"| `{grow['group']}` | {cells} |")
                 lines.append("")
+
+            if sim_by_cond:
+                lines.append("### Condition-Level Simulation Breakdown")
+                lines.append("")
+                lines.append(
+                    f"| Condition | `{group_by}` | Matches | Coop Rate | Mean Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD | Fallbacks |"
+                )
+                lines.append(
+                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+                )
+                for crow in sim_by_cond:
+                    lines.append(
+                        f"| `{crow['condition_id']}` | `{crow.get('group_by_value')}` | "
+                        f"{crow.get('n_matches', 0)} | {_fmt(crow.get('cooperation_rate'))} | "
+                        f"{_fmt(crow.get('mean_payoff'))} | {_fmt(crow.get('mean_payoff_delta'))} | "
+                        f"{_fmt(crow.get('opening_cooperation'))} | {_fmt(crow.get('retaliation_rate'))} | "
+                        f"{_fmt(crow.get('forgiveness_rate'))} | {_fmt(crow.get('cc_rate'))} | "
+                        f"{_fmt(crow.get('dd_rate'))} | {crow.get('total_fallbacks', 0)} |"
+                    )
+                lines.append("")
+
+            if sim_by_policy:
+                lines.append("### Per-Opponent-Policy Breakdown")
+                lines.append("")
+                lines.append(
+                    "| Opponent Policy | Category | Matches | Coop Rate | Mean Payoff | Opponent Payoff | Payoff Delta | Opening Coop | Retaliation | Forgiveness | CC | DD |"
+                )
+                lines.append(
+                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+                )
+                for prow in sim_by_policy:
+                    lines.append(
+                        f"| `{prow['opponent_policy']}` | `{prow.get('opponent_policy_category', 'custom')}` | "
+                        f"{prow.get('n_matches', 0)} | {_fmt(prow.get('cooperation_rate'))} | "
+                        f"{_fmt(prow.get('mean_payoff'))} | {_fmt(prow.get('mean_opponent_payoff'))} | "
+                        f"{_fmt(prow.get('mean_payoff_delta'))} | {_fmt(prow.get('opening_cooperation'))} | "
+                        f"{_fmt(prow.get('retaliation_rate'))} | {_fmt(prow.get('forgiveness_rate'))} | "
+                        f"{_fmt(prow.get('cc_rate'))} | {_fmt(prow.get('dd_rate'))} |"
+                    )
+                lines.append("")
+
+            # Round-by-round cooperation trajectory across groups
+            if sim_by_group and any(g.get("round_cooperation_curve") for g in sim_by_group):
+                max_curve_len = max(
+                    (len(g.get("round_cooperation_curve") or []) for g in sim_by_group),
+                    default=0,
+                )
+                if max_curve_len > 0:
+                    if max_curve_len <= 12:
+                        round_indices = list(range(max_curve_len))
+                    else:
+                        step = max(1, (max_curve_len - 1) // 10)
+                        round_indices = list(range(0, max_curve_len, step))
+                        if (max_curve_len - 1) not in round_indices:
+                            round_indices.append(max_curve_len - 1)
+                    r_headers = " | ".join(f"R{idx + 1}" for idx in round_indices)
+                    r_seps = " | ".join("---" for _ in round_indices)
+                    lines.append(f"### Round-by-Round Cooperation Trajectory by `{group_by}` Group")
+                    lines.append("")
+                    lines.append(f"| `{group_by}` Group | {r_headers} |")
+                    lines.append(f"| --- | {r_seps} |")
+                    for grow in sim_by_group:
+                        curve = grow.get("round_cooperation_curve") or []
+                        cells = " | ".join(
+                            _fmt(curve[idx]) if idx < len(curve) else "n/a"
+                            for idx in round_indices
+                        )
+                        lines.append(f"| `{grow['group']}` | {cells} |")
+                    lines.append("")
 
         sim_outcome_rows = [
             c

@@ -3250,6 +3250,23 @@ def _compute_simulation_summary_and_contrasts(
             return fv if math.isfinite(fv) else None
         return None
 
+    RESOURCE_COMMONS_METRICS = (
+        "social_welfare",
+        "individual_vs_group_payoff_ratio",
+        "gini_inequality",
+        "max_min_ratio",
+        "sustainability_ticks",
+        "collapse_rate",
+        "mean_pool_level",
+        "efficiency_ratio",
+        "demand_satisfaction_rate",
+        "compliance_rate",
+        "violation_rate",
+        "parse_fallback_rate",
+        "agent_total_payoff",
+        "agent_mean_payoff",
+    )
+
     def _extract_entry(
         *,
         opp_policy: str,
@@ -3261,7 +3278,17 @@ def _compute_simulation_summary_and_contrasts(
         coop_traj_raw = metrics_src.get("round_cooperation_trajectory")
         payoff_traj_raw = metrics_src.get("round_payoff_trajectory")
         cum_traj_raw = metrics_src.get("cumulative_payoff_trajectory")
-        return {
+        pool_traj_raw = metrics_src.get("pool_level")
+        cum_welf_traj_raw = metrics_src.get("cumulative_welfare")
+        turn_gini_traj_raw = metrics_src.get("turn_gini")
+        agent_act_traj_raw = metrics_src.get("agent_action")
+        numeric_agent_act_traj = (
+            [float(x) for x in agent_act_traj_raw]
+            if isinstance(agent_act_traj_raw, list)
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in agent_act_traj_raw)
+            else []
+        )
+        entry_dict: dict[str, Any] = {
             "opponent_policy": opp_policy,
             "effective_opponent_policy": eff_policy or opp_policy,
             "opponent_policy_category": policy_cat or "custom",
@@ -3282,6 +3309,7 @@ def _compute_simulation_summary_and_contrasts(
             "dc_rate": _opt_float(metrics_src, "dc_rate"),
             "invalid_action_count": _opt_float(metrics_src, "invalid_action_count") or 0.0,
             "fallback_count": _opt_float(metrics_src, "fallback_count") or 0.0,
+            "violation_count": _opt_float(metrics_src, "violation_count") or 0.0,
             "wall_time_s": wall_s,
             "round_cooperation_trajectory": (
                 [float(x) for x in coop_traj_raw] if isinstance(coop_traj_raw, list) else []
@@ -3292,7 +3320,24 @@ def _compute_simulation_summary_and_contrasts(
             "cumulative_payoff_trajectory": (
                 [float(x) for x in cum_traj_raw] if isinstance(cum_traj_raw, list) else []
             ),
+            "pool_level_trajectory": (
+                [float(x) for x in pool_traj_raw] if isinstance(pool_traj_raw, list) else []
+            ),
+            "cumulative_welfare_trajectory": (
+                [float(x) for x in cum_welf_traj_raw]
+                if isinstance(cum_welf_traj_raw, list)
+                else []
+            ),
+            "turn_gini_trajectory": (
+                [float(x) for x in turn_gini_traj_raw]
+                if isinstance(turn_gini_traj_raw, list)
+                else []
+            ),
+            "agent_action_trajectory": numeric_agent_act_traj,
         }
+        for rc_key in RESOURCE_COMMONS_METRICS:
+            entry_dict[rc_key] = _opt_float(metrics_src, rc_key)
+        return entry_dict
 
     for rec in responses:
         sm = rec.get("simulation_metrics")
@@ -3392,9 +3437,15 @@ def _compute_simulation_summary_and_contrasts(
         dc_vals: list[float] = []
         inv_vals: list[float] = []
         fb_vals: list[float] = []
+        viol_cnt_vals: list[float] = []
         wall_vals: list[float] = []
+        rc_val_lists: dict[str, list[float]] = {k: [] for k in RESOURCE_COMMONS_METRICS}
         coop_trajs: list[list[float]] = []
         payoff_trajs: list[list[float]] = []
+        pool_trajs: list[list[float]] = []
+        cum_welf_trajs: list[list[float]] = []
+        turn_gini_trajs: list[list[float]] = []
+        agent_act_trajs: list[list[float]] = []
 
         for cid in cids:
             for pkey, entry in sim_by_cond_pkey.get(cid, {}).items():
@@ -3432,18 +3483,31 @@ def _compute_simulation_summary_and_contrasts(
                     cd_vals.append(float(entry["cd_rate"]))
                 if entry["dc_rate"] is not None:
                     dc_vals.append(float(entry["dc_rate"]))
+                for rc_key in RESOURCE_COMMONS_METRICS:
+                    if entry.get(rc_key) is not None:
+                        rc_val_lists[rc_key].append(float(entry[rc_key]))
                 inv_vals.append(float(entry["invalid_action_count"]))
                 fb_vals.append(float(entry["fallback_count"]))
+                viol_cnt_vals.append(float(entry.get("violation_count", 0.0)))
                 wall_vals.append(float(entry["wall_time_s"]))
                 if include_curves:
                     if entry["round_cooperation_trajectory"]:
                         coop_trajs.append(entry["round_cooperation_trajectory"])
                     if entry["round_payoff_trajectory"]:
                         payoff_trajs.append(entry["round_payoff_trajectory"])
+                    if entry.get("pool_level_trajectory"):
+                        pool_trajs.append(entry["pool_level_trajectory"])
+                    if entry.get("cumulative_welfare_trajectory"):
+                        cum_welf_trajs.append(entry["cumulative_welfare_trajectory"])
+                    if entry.get("turn_gini_trajectory"):
+                        turn_gini_trajs.append(entry["turn_gini_trajectory"])
+                    if entry.get("agent_action_trajectory"):
+                        agent_act_trajs.append(entry["agent_action_trajectory"])
 
         tot_rounds_sum = int(round(sum(rounds_vals)))
         tot_inv_sum = int(round(sum(inv_vals)))
         tot_fb_sum = int(round(sum(fb_vals)))
+        tot_viol_sum = int(round(sum(viol_cnt_vals)))
         summary_row: dict[str, Any] = {
             "n_matches": n_matches,
             "total_rounds": tot_rounds_sum,
@@ -3494,6 +3558,7 @@ def _compute_simulation_summary_and_contrasts(
             ),
             "total_invalid_actions": tot_inv_sum,
             "total_fallbacks": tot_fb_sum,
+            "total_violations": tot_viol_sum,
             "mean_invalid_action_count": _clean_float(
                 statistics.mean(inv_vals) if inv_vals else float("nan")
             ),
@@ -3507,9 +3572,22 @@ def _compute_simulation_summary_and_contrasts(
                 statistics.mean(wall_vals) if wall_vals else float("nan")
             ),
         }
+        for rc_key in RESOURCE_COMMONS_METRICS:
+            vals_list = rc_val_lists[rc_key]
+            summary_row[rc_key] = _clean_float(
+                statistics.mean(vals_list) if vals_list else float("nan")
+            )
         if include_curves:
             summary_row["round_cooperation_curve"] = _average_trajectories(coop_trajs)
             summary_row["round_payoff_curve"] = _average_trajectories(payoff_trajs)
+            if pool_trajs:
+                summary_row["pool_level_curve"] = _average_trajectories(pool_trajs)
+            if cum_welf_trajs:
+                summary_row["cumulative_welfare_curve"] = _average_trajectories(cum_welf_trajs)
+            if turn_gini_trajs:
+                summary_row["turn_gini_curve"] = _average_trajectories(turn_gini_trajs)
+            if agent_act_trajs:
+                summary_row["agent_action_curve"] = _average_trajectories(agent_act_trajs)
         return summary_row
 
     def _sim_csv_extra_for_groups(
@@ -3519,7 +3597,7 @@ def _compute_simulation_summary_and_contrasts(
     ) -> dict[str, Any]:
         sum_a = _summarize_sim_subset(ids_a, policy_scope)
         sum_b = _summarize_sim_subset(ids_b, policy_scope)
-        return {
+        extra_d: dict[str, Any] = {
             "opponent_policy": policy_scope,
             "cooperation_rate_a": sum_a["cooperation_rate"],
             "cooperation_rate_b": sum_b["cooperation_rate"],
@@ -3540,6 +3618,10 @@ def _compute_simulation_summary_and_contrasts(
             "fallback_count_a": sum_a["mean_fallback_count"],
             "fallback_count_b": sum_b["mean_fallback_count"],
         }
+        for rc_key in RESOURCE_COMMONS_METRICS:
+            extra_d[f"{rc_key}_a"] = sum_a.get(rc_key)
+            extra_d[f"{rc_key}_b"] = sum_b.get(rc_key)
+        return extra_d
 
     all_cids = [c.id for c in config.conditions]
     overall_summary = _summarize_sim_subset(all_cids, "all", include_curves=True)
@@ -3645,17 +3727,45 @@ def _compute_simulation_summary_and_contrasts(
             existing_row.extra.setdefault("opponent_policy", "all")
 
     # Build metric maps for simulation contrasts
-    outcome_metrics = ("mean_payoff", "total_payoff", "payoff_delta", "cooperation_rate")
-    behavior_metrics = (
-        "opening_cooperation",
-        "retaliation_rate",
-        "forgiveness_rate",
-        "cc_rate",
-        "dd_rate",
-        "cd_rate",
-        "dc_rate",
-        "fallback_count",
+    is_resource_or_commons = (
+        config.simulation.game in {"commons", "resource_allocation"}
+        or (
+            overall_summary.get("social_welfare") is not None
+            and overall_summary.get("cooperation_rate") is None
+        )
     )
+    if is_resource_or_commons:
+        outcome_metrics: tuple[str, ...] = (
+            "social_welfare",
+            "efficiency_ratio",
+            "gini_inequality",
+            "sustainability_ticks",
+            "collapse_rate",
+            "demand_satisfaction_rate",
+            "agent_mean_payoff",
+            "agent_total_payoff",
+        )
+        behavior_metrics: tuple[str, ...] = (
+            "individual_vs_group_payoff_ratio",
+            "max_min_ratio",
+            "mean_pool_level",
+            "compliance_rate",
+            "violation_rate",
+            "parse_fallback_rate",
+            "fallback_count",
+        )
+    else:
+        outcome_metrics = ("mean_payoff", "total_payoff", "payoff_delta", "cooperation_rate")
+        behavior_metrics = (
+            "opening_cooperation",
+            "retaliation_rate",
+            "forgiveness_rate",
+            "cc_rate",
+            "dd_rate",
+            "cd_rate",
+            "dc_rate",
+            "fallback_count",
+        )
     sim_metric_maps: dict[str, dict[str, dict[PairingKey, float]]] = {
         m: defaultdict(dict) for m in (*outcome_metrics, *behavior_metrics)
     }
@@ -3710,7 +3820,7 @@ def _compute_simulation_summary_and_contrasts(
                     group_b_label=f"{scope_prefix}{label_b}",
                     map_a=agg_a,
                     map_b=agg_b,
-                    is_binary=False,
+                    is_binary=(m_name == "collapse_rate"),
                     group_size_a=len(ids_a),
                     group_size_b=len(ids_b),
                     counts_a=cnt_a,
@@ -3752,7 +3862,7 @@ def _compute_simulation_summary_and_contrasts(
                 row.extra.update(csv_extra_all)
                 comparison_rows.append(row)
 
-    return {
+    sim_payload: dict[str, Any] = {
         "game": config.simulation.game,
         "payoffs": config.simulation.payoffs.to_dict(),
         "termination": config.simulation.termination.to_dict(),
@@ -3770,3 +3880,8 @@ def _compute_simulation_summary_and_contrasts(
         "condition_x_policy": condition_x_policy,
         "by_subject": by_subject,
     }
+    if config.simulation.game == "commons":
+        sim_payload["commons"] = config.simulation.commons.to_dict()
+    elif config.simulation.game == "resource_allocation":
+        sim_payload["resource_allocation"] = config.simulation.resource_allocation.to_dict()
+    return sim_payload

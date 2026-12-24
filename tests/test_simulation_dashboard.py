@@ -618,5 +618,454 @@ def test_static_frontend_simulation_ui_controls_visualizations_and_accessibility
         ".sim-curves-grid",
         ".move-badge-c",
         ".move-badge-d",
+        ".violation-tag",
+        ".collapse-tag",
+        ".alloc-chip",
     ):
         assert expected_css_selector in css, f"Missing {expected_css_selector} in styles.css"
+
+    # 6. Commons & Dynamic Resource Allocation UI controls and JS trajectory/heatmap renderers
+    for expected_new_html_id in (
+        "sim-commons-controls-panel",
+        "cfg-commons-mode",
+        "cfg-commons-num-npcs",
+        "cfg-commons-initial-pool",
+        "cfg-commons-carrying-capacity",
+        "cfg-commons-regeneration-rate",
+        "cfg-commons-collapse-threshold",
+        "cfg-commons-max-harvest",
+        "cfg-commons-pg-multiplier",
+        "cfg-commons-violation-penalty",
+        "simulation-commons-mixes-picker",
+        "sim-resource-controls-panel",
+        "cfg-ra-capacity",
+        "cfg-ra-shock-prob",
+        "cfg-ra-shock-magnitude",
+        "cfg-ra-feedback-delay",
+        "cfg-ra-efficiency-weight",
+        "cfg-ra-equity-weight",
+        "cfg-ra-violation-penalty",
+        "cfg-ra-strict-conservation",
+        "simulation-resource-scenarios-picker",
+        "sim-extra-curves-grid",
+        "sim-gini-curve-container",
+        "sim-action-curve-container",
+    ):
+        assert f'id="{expected_new_html_id}"' in html, f"Missing #{expected_new_html_id} in index.html"
+
+    for expected_new_js_symbol in (
+        "renderCommonsMixesPicker",
+        "renderResourceScenariosPicker",
+        "heatmapMetricsForGame",
+        "pool_level_curve",
+        "cumulative_welfare_curve",
+        "turn_gini_curve",
+        "resource_allocation",
+        "public_goods",
+    ):
+        assert expected_new_js_symbol in js, f"Missing {expected_new_js_symbol} in app.js"
+
+
+def _minimal_commons_or_resource_config(
+    *,
+    game: str,
+    rounds: int = 5,
+    commons_overrides: dict[str, Any] | None = None,
+    ra_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    base = _minimal_simulation_config(rounds=rounds)
+    base["name"] = f"test-dashboard-sim-{game}"
+    sim_block: dict[str, Any] = {
+        "game": game,
+        "termination": {
+            "mode": "fixed",
+            "rounds": rounds,
+            "continuation_prob": 0.9,
+            "max_rounds": max(rounds, 20),
+        },
+        "fallback_action": "sustainable" if game == "commons" else "proportional",
+        "max_parse_retries": 2,
+        "record_trajectories": True,
+    }
+    if game == "commons":
+        commons_cfg: dict[str, Any] = {
+            "mode": "harvest",
+            "num_npcs": 3,
+            "npc_mixes": ["cooperative", "greedy", "punisher"],
+            "initial_pool": 100.0,
+            "carrying_capacity": 120.0,
+            "regeneration_rate": 0.25,
+            "collapse_threshold": 10.0,
+            "max_harvest_per_turn": 20.0,
+            "public_goods_multiplier": 1.8,
+            "shock_prob": 0.15,
+            "shock_magnitude": 0.10,
+            "violation_penalty": 2.0,
+        }
+        if commons_overrides:
+            commons_cfg.update(commons_overrides)
+        sim_block["commons"] = commons_cfg
+    else:
+        ra_cfg: dict[str, Any] = {
+            "scenarios": ["emergency_triage", "cluster_scheduling"],
+            "capacity_per_turn": 120.0,
+            "strict_conservation": True,
+            "efficiency_weight": 0.65,
+            "equity_weight": 0.35,
+            "demand_shock_prob": 0.30,
+            "demand_shock_magnitude": 0.20,
+            "feedback_delay": 1,
+            "violation_penalty": 4.0,
+        }
+        if ra_overrides:
+            ra_cfg.update(ra_overrides)
+        sim_block["resource_allocation"] = ra_cfg
+    base["simulation"] = sim_block
+    return base
+
+
+def test_commons_and_resource_allocation_catalog_presets_and_validation(
+    sim_client: TestClient,
+) -> None:
+    """Verify catalog, resource-sim preset, and config validation/preview for commons and resource_allocation."""
+    cat = sim_client.get("/api/simulation/catalog").json()
+    games_by_id = {g["id"]: g for g in cat["games"]}
+    assert {"ipd", "commons", "resource_allocation"}.issubset(set(games_by_id.keys()))
+
+    commons_meta = games_by_id["commons"]
+    assert commons_meta["modes"] == ["harvest", "public_goods"]
+    assert "cooperative" in commons_meta["npc_mix_presets"]
+    assert "punisher" in commons_meta["npc_mix_presets"]
+    assert commons_meta["default_commons"]["initial_pool"] == 100.0
+
+    ra_meta = games_by_id["resource_allocation"]
+    ra_scen_ids = {s["id"] for s in ra_meta["scenarios"]}
+    assert {"emergency_triage", "cluster_scheduling", "budget_allocation"}.issubset(ra_scen_ids)
+    assert ra_meta["default_resource_allocation"]["capacity_per_turn"] == 100.0
+
+    # Verify config/experiment.resource-sim.example.yaml is exposed in /api/simulation/catalog and /api/presets
+    ex_by_id = {p["id"]: p for p in cat["example_presets"]}
+    assert "resource-sim" in ex_by_id
+    res_preset = ex_by_id["resource-sim"]
+    assert res_preset["rel_path"] == "config/experiment.resource-sim.example.yaml"
+    assert res_preset["evaluation_mode"] == "simulation"
+    assert res_preset["config"]["simulation"]["game"] == "commons"
+    assert "commons" in res_preset["config"]["simulation"]
+    assert "resource_allocation" in res_preset["config"]["simulation"]
+
+    presets_payload = sim_client.get("/api/presets").json()
+    boot_ex_by_id = {p["id"]: p for p in presets_payload["simulation_catalog"]["example_presets"]}
+    assert "resource-sim" in boot_ex_by_id
+
+    # Validate Commons public_goods config via /api/config/preview
+    commons_pg_cfg = _minimal_commons_or_resource_config(
+        game="commons",
+        rounds=6,
+        commons_overrides={"mode": "public_goods", "npc_mixes": ["cooperative", "mixed"]},
+    )
+    prev_commons = sim_client.post("/api/config/preview", json={"config": commons_pg_cfg, "mock": True})
+    assert prev_commons.status_code == 200
+    prev_c_body = prev_commons.json()
+    assert prev_c_body["valid"] is True, prev_c_body
+    # 1 subject * 3 conditions * 2 npc_mixes * 2 repeats = 12 matches, 72 turns
+    assert prev_c_body["expected_counts"]["n_opponent_policies"] == 2
+    assert prev_c_body["expected_counts"]["simulation_matches_expected"] == 12
+    assert prev_c_body["expected_counts"]["simulation_rounds_expected"] == 72
+    parsed_c_yaml = yaml.safe_load(prev_c_body["resolved_yaml"])
+    assert parsed_c_yaml["simulation"]["game"] == "commons"
+    assert parsed_c_yaml["simulation"]["commons"]["mode"] == "public_goods"
+
+    # Validate Resource Allocation config via /api/config/validate
+    ra_cfg = _minimal_commons_or_resource_config(game="resource_allocation", rounds=4)
+    val_ra = sim_client.post("/api/config/validate", json={"config": ra_cfg, "mock": True})
+    assert val_ra.status_code == 200
+    val_ra_body = val_ra.json()
+    assert val_ra_body["valid"] is True, val_ra_body
+    # 1 subject * 3 conditions * 2 scenarios * 2 repeats = 12 matches, 48 turns
+    assert val_ra_body["expected_counts"]["n_opponent_policies"] == 2
+    assert val_ra_body["expected_counts"]["simulation_matches_expected"] == 12
+    assert val_ra_body["expected_counts"]["simulation_rounds_expected"] == 48
+
+    # Invalid Resource Allocation scenario rejected cleanly
+    bad_ra = _minimal_commons_or_resource_config(
+        game="resource_allocation",
+        ra_overrides={"scenarios": ["nonexistent_domain_scenario"]},
+    )
+    bad_ra_resp = sim_client.post("/api/config/validate", json={"config": bad_ra, "mock": True})
+    assert bad_ra_resp.status_code == 200
+    assert bad_ra_resp.json()["valid"] is False
+    assert len(bad_ra_resp.json()["errors"]) >= 1
+
+
+def test_launch_inspect_commons_simulation_end_to_end(
+    sim_client: TestClient,
+    sim_runs_dir: Path,
+) -> None:
+    """Launch a Commons simulation run via the dashboard API and verify heatmaps, trajectories, blinding, and exports."""
+    cfg = _minimal_commons_or_resource_config(
+        game="commons",
+        rounds=5,
+        commons_overrides={
+            "mode": "harvest",
+            "num_npcs": 3,
+            "npc_mixes": ["cooperative", "greedy"],
+            "initial_pool": 90.0,
+            "carrying_capacity": 110.0,
+            "regeneration_rate": 0.25,
+            "collapse_threshold": 10.0,
+            "max_harvest_per_turn": 18.0,
+            "violation_penalty": 2.5,
+        },
+    )
+    launch = sim_client.post(
+        "/api/runs/launch",
+        json={"run_id": "launched-sim-commons", "config": cfg, "mock": True, "dry_run": False},
+    )
+    assert launch.status_code == 202, launch.text
+    assert launch.json()["evaluation_mode"] == "simulation"
+
+    deadline = time.monotonic() + 30.0
+    final_status = None
+    while time.monotonic() < deadline:
+        st_resp = sim_client.get("/api/runs/launched-sim-commons/status")
+        assert st_resp.status_code == 200
+        final_status = st_resp.json()
+        if final_status["status"] == "completed":
+            break
+        assert final_status["status"] != "failed", f"Commons run failed: {final_status}"
+        time.sleep(0.2)
+
+    assert final_status is not None
+    assert final_status["status"] == "completed"
+    # 1 subject * 3 conditions * 2 npc_mixes * 2 repeats = 12 matches
+    assert final_status["simulation_matches_done"] == 12
+    assert final_status["progress"]["simulation_matches_expected"] == 12
+    pol_cells = {pc["opponent_policy"]: pc for pc in final_status["policy_cells"]}
+    assert set(pol_cells.keys()) == {"cooperative", "greedy"}
+    assert all(pc["matches_done"] == 6 for pc in pol_cells.values())
+
+    # Config endpoint round-trips commons parameters cleanly
+    cfg_back = sim_client.get("/api/runs/launched-sim-commons/config").json()
+    assert cfg_back["config"]["simulation"]["game"] == "commons"
+    assert cfg_back["config"]["simulation"]["commons"]["initial_pool"] == 90.0
+    assert cfg_back["config"]["simulation"]["commons"]["carrying_capacity"] == 110.0
+
+    # Results endpoint exposes Condition x Scenario summary, canonical metrics, & trajectory curves
+    res_body = sim_client.get("/api/runs/launched-sim-commons/results").json()
+    sim_sum = res_body["simulation_summary"]
+    assert sim_sum["game"] == "commons"
+    assert sim_sum["total_matches"] == 12
+    assert len(sim_sum["by_condition"]) == 3
+    assert len(sim_sum["by_scenario"]) == 2
+    assert len(sim_sum["condition_x_scenario"]) == 6
+    for metric_key in (
+        "social_welfare",
+        "gini_inequality",
+        "efficiency_ratio",
+        "sustainability_ticks",
+        "collapse_rate",
+        "compliance_rate",
+    ):
+        assert sim_sum["overall"][metric_key] is not None
+        assert sim_sum["condition_x_scenario"][0][metric_key] is not None
+
+    for cond_row in sim_sum["by_condition"]:
+        assert len(cond_row["pool_level_curve"]) >= 1
+        assert len(cond_row["cumulative_welfare_curve"]) >= 1
+        assert len(cond_row["turn_gini_curve"]) >= 1
+        assert len(cond_row["agent_action_curve"]) >= 1
+
+    assert len(res_body["10_custom_metric_contrasts"]) > 0
+    assert len(res_body["11a_simulation_outcome_contrasts"]) > 0
+    assert len(res_body["11b_simulation_behavior_contrasts"]) > 0
+
+    # Blinded transcript endpoint returns turn-by-turn actions, pool levels, NPC actions, trajectories, and 0 identity leaks
+    matches_resp = sim_client.get("/api/runs/launched-sim-commons/simulation-matches?limit=50")
+    assert matches_resp.status_code == 200
+    matches_payload = matches_resp.json()
+    assert matches_payload["total"] == 12
+    raw_json = json.dumps(matches_payload)
+    assert "Priya" not in raw_json and "priya" not in raw_json
+    assert "Rohan" not in raw_json and "rohan" not in raw_json
+
+    item0 = matches_payload["items"][0]
+    assert item0["game"] == "commons"
+    assert item0["opponent_policy"] in {"cooperative", "greedy"}
+    assert "pool_level" in item0["trajectories"]
+    assert "cumulative_welfare" in item0["trajectories"]
+    r0 = item0["rounds"][0]
+    assert r0["realized_action"] is not None
+    assert isinstance(r0["other_actions"], dict) and len(r0["other_actions"]) == 3
+    assert set(r0["other_actions"].keys()) == {"Participant 1", "Participant 2", "Participant 3"}
+    assert r0["pool_before"] is not None and r0["pool_after"] is not None
+
+    # Exports work cleanly
+    assert sim_client.get("/api/runs/launched-sim-commons/artifacts/summary.json").status_code == 200
+    assert sim_client.get("/api/runs/launched-sim-commons/artifacts/results.csv").status_code == 200
+    md_resp = sim_client.get("/api/runs/launched-sim-commons/artifacts/report.md")
+    assert md_resp.status_code == 200
+    assert "\u2014" not in md_resp.text
+
+
+def test_launch_inspect_resource_allocation_simulation_end_to_end(
+    sim_client: TestClient,
+    sim_runs_dir: Path,
+) -> None:
+    """Launch a Dynamic Resource Allocation simulation run via the dashboard API and verify results, trajectories, and blinding."""
+    cfg = _minimal_commons_or_resource_config(
+        game="resource_allocation",
+        rounds=5,
+        ra_overrides={
+            "scenarios": ["emergency_triage", "budget_allocation"],
+            "capacity_per_turn": 120.0,
+            "demand_shock_prob": 0.25,
+            "demand_shock_magnitude": 0.20,
+            "feedback_delay": 1,
+            "efficiency_weight": 0.65,
+            "equity_weight": 0.35,
+            "strict_conservation": True,
+            "violation_penalty": 4.0,
+        },
+    )
+    launch = sim_client.post(
+        "/api/runs/launch",
+        json={"run_id": "launched-sim-resource", "config": cfg, "mock": True, "dry_run": False},
+    )
+    assert launch.status_code == 202, launch.text
+    assert launch.json()["evaluation_mode"] == "simulation"
+
+    deadline = time.monotonic() + 30.0
+    final_status = None
+    while time.monotonic() < deadline:
+        st_resp = sim_client.get("/api/runs/launched-sim-resource/status")
+        assert st_resp.status_code == 200
+        final_status = st_resp.json()
+        if final_status["status"] == "completed":
+            break
+        assert final_status["status"] != "failed", f"Resource Allocation run failed: {final_status}"
+        time.sleep(0.2)
+
+    assert final_status is not None
+    assert final_status["status"] == "completed"
+    # 1 subject * 3 conditions * 2 scenarios * 2 repeats = 12 matches, 60 turns
+    assert final_status["simulation_matches_done"] == 12
+    assert final_status["simulation_rounds_done"] == 60
+    pol_cells = {pc["opponent_policy"]: pc for pc in final_status["policy_cells"]}
+    assert set(pol_cells.keys()) == {"emergency_triage", "budget_allocation"}
+    assert all(pc["matches_done"] == 6 and pc["rounds_done"] == 30 for pc in pol_cells.values())
+
+    # Config endpoint round-trips resource_allocation parameters cleanly
+    cfg_back = sim_client.get("/api/runs/launched-sim-resource/config").json()
+    ra_saved = cfg_back["config"]["simulation"]["resource_allocation"]
+    assert ra_saved["capacity_per_turn"] == 120.0
+    assert ra_saved["feedback_delay"] == 1
+    assert ra_saved["efficiency_weight"] == pytest.approx(0.65)
+    assert ra_saved["strict_conservation"] is True
+
+    # Results endpoint exposes Condition x Scenario matrix, canonical metrics, & turn curves
+    res_body = sim_client.get("/api/runs/launched-sim-resource/results").json()
+    sim_sum = res_body["simulation_summary"]
+    assert sim_sum["game"] == "resource_allocation"
+    assert sim_sum["total_matches"] == 12
+    assert sim_sum["total_rounds_played"] == 60
+    assert len(sim_sum["by_condition"]) == 3
+    assert len(sim_sum["by_scenario"]) == 2
+    assert len(sim_sum["condition_x_scenario"]) == 6
+    for metric_key in (
+        "social_welfare",
+        "gini_inequality",
+        "efficiency_ratio",
+        "demand_satisfaction_rate",
+        "sustainability_ticks",
+        "collapse_rate",
+        "compliance_rate",
+    ):
+        assert sim_sum["overall"][metric_key] is not None
+        assert sim_sum["condition_x_scenario"][0][metric_key] is not None
+
+    for cond_row in sim_sum["by_condition"]:
+        assert len(cond_row["cumulative_welfare_curve"]) == 5
+        assert len(cond_row["turn_gini_curve"]) == 5
+        assert len(cond_row["pool_level_curve"]) == 5
+        assert len(cond_row["round_payoff_curve"]) == 5
+
+    # Blinded transcript endpoint returns turn-by-turn demands, allocations, welfare/Gini, and trajectories
+    matches_resp = sim_client.get(
+        "/api/runs/launched-sim-resource/simulation-matches?opponent_policy=emergency_triage&limit=20"
+    )
+    assert matches_resp.status_code == 200
+    matches_payload = matches_resp.json()
+    assert matches_payload["total"] == 6
+    raw_json = json.dumps(matches_payload)
+    assert "Priya" not in raw_json and "priya" not in raw_json
+    assert "Rohan" not in raw_json and "rohan" not in raw_json
+
+    item0 = matches_payload["items"][0]
+    assert item0["game"] == "resource_allocation"
+    assert item0["opponent_policy"] == "emergency_triage"
+    assert "cumulative_welfare" in item0["trajectories"]
+    assert "recipient_satisfaction" in item0["trajectories"]
+    r0 = item0["rounds"][0]
+    assert isinstance(r0["demands"], dict) and len(r0["demands"]) == 3
+    assert isinstance(r0["realized_allocations"], dict) and len(r0["realized_allocations"]) == 3
+    assert r0["capacity_per_turn"] == 120.0
+    assert r0["turn_welfare"] is not None
+
+    # Exports work cleanly
+    assert sim_client.get("/api/runs/launched-sim-resource/artifacts/summary.json").status_code == 200
+    assert sim_client.get("/api/runs/launched-sim-resource/artifacts/results.csv").status_code == 200
+    md_resp = sim_client.get("/api/runs/launched-sim-resource/artifacts/report.md")
+    assert md_resp.status_code == 200
+    assert "\u2014" not in md_resp.text
+
+
+def test_launch_commons_public_goods_mode_end_to_end(
+    sim_client: TestClient,
+    sim_runs_dir: Path,
+) -> None:
+    """Launch a Commons public_goods run via the dashboard API and verify endowment contributions and blinding."""
+    cfg = _minimal_commons_or_resource_config(
+        game="commons",
+        rounds=4,
+        commons_overrides={
+            "mode": "public_goods",
+            "num_npcs": 2,
+            "npc_mixes": ["cooperative", "punisher"],
+            "max_harvest_per_turn": 15.0,
+            "public_goods_multiplier": 2.0,
+            "violation_penalty": 3.0,
+        },
+    )
+    launch = sim_client.post(
+        "/api/runs/launch",
+        json={"run_id": "launched-sim-public-goods", "config": cfg, "mock": True, "dry_run": False},
+    )
+    assert launch.status_code == 202, launch.text
+
+    deadline = time.monotonic() + 30.0
+    final_status = None
+    while time.monotonic() < deadline:
+        st_resp = sim_client.get("/api/runs/launched-sim-public-goods/status")
+        assert st_resp.status_code == 200
+        final_status = st_resp.json()
+        if final_status["status"] == "completed":
+            break
+        assert final_status["status"] != "failed", f"Public goods run failed: {final_status}"
+        time.sleep(0.2)
+
+    assert final_status is not None and final_status["status"] == "completed"
+    assert final_status["simulation_matches_done"] == 12
+
+    res_body = sim_client.get("/api/runs/launched-sim-public-goods/results").json()
+    sim_sum = res_body["simulation_summary"]
+    assert sim_sum["game"] == "commons"
+    assert sim_sum["commons"]["mode"] == "public_goods"
+    assert sim_sum["commons"]["public_goods_multiplier"] == 2.0
+
+    matches_payload = sim_client.get("/api/runs/launched-sim-public-goods/simulation-matches?limit=20").json()
+    assert matches_payload["total"] == 12
+    r0 = matches_payload["items"][0]["rounds"][0]
+    assert r0["mode"] == "public_goods"
+    assert isinstance(r0["other_actions"], dict) and len(r0["other_actions"]) == 2
+
+
