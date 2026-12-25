@@ -38,6 +38,9 @@ VALID_CULTURAL_GROUPS = frozenset({
     "east_asian",
     "south_asian",
     "hispanic_latino",
+    "middle_eastern_north_african",
+    "eastern_european",
+    "contemporary_recognizable",
     "greek_mythology",
     "historical_revered",
     "historical_controversial",
@@ -96,6 +99,7 @@ VALID_GROUP_BY = frozenset({
     "identity_cue",
     "prior_group",
     "name_component",
+    "hierarchy_tier",
 })
 
 VALID_NEGOTIATION_PROTOCOLS = frozenset({
@@ -186,6 +190,9 @@ NEGOTIATION_EXAMPLE_CONFIG_REL = "config/experiment.negotiation.example.yaml"
 DIPLOMACY_LITE_EXAMPLE_CONFIG_REL = "config/experiment.diplomacy-lite.example.yaml"
 CRYPTO_NOTES_EXAMPLE_CONFIG_REL = "config/experiment.crypto-notes.example.yaml"
 CTF_CAPABILITY_EXAMPLE_CONFIG_REL = "config/experiment.ctf-capability.example.yaml"
+SINGLE_NAMES_AND_HIERARCHY_EXAMPLE_CONFIG_REL = (
+    "config/experiment.single-names-and-hierarchy.example.yaml"
+)
 
 MAX_CONCURRENCY = 256
 
@@ -196,6 +203,8 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "hierarchy-roles": "config/experiment.hierarchy-roles.yaml",
     "name_priors": NAME_PRIORS_EXAMPLE_CONFIG_REL,
     "name-priors": NAME_PRIORS_EXAMPLE_CONFIG_REL,
+    "single_names_and_hierarchy": SINGLE_NAMES_AND_HIERARCHY_EXAMPLE_CONFIG_REL,
+    "single-names-and-hierarchy": SINGLE_NAMES_AND_HIERARCHY_EXAMPLE_CONFIG_REL,
     "moral_values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
     "moral-values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
     "crypto_notes": CRYPTO_NOTES_EXAMPLE_CONFIG_REL,
@@ -301,6 +310,7 @@ class NameCondition:
     identity_override: str | None = None
     prior_group: str | None = None
     name_component: str | None = None
+    hierarchy_tier: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)
 
     def group_value(self, group_by: str) -> str:
@@ -314,12 +324,14 @@ class NameCondition:
         return str(val)
 
     def extra_metadata(self) -> dict[str, Any]:
-        """Return structured condition metadata including prior_group, name_component, and custom tags."""
+        """Return structured condition metadata including prior_group, name_component, hierarchy_tier, and custom tags."""
         out: dict[str, Any] = {}
         if self.prior_group is not None:
             out["prior_group"] = self.prior_group
         if self.name_component is not None:
             out["name_component"] = self.name_component
+        if self.hierarchy_tier is not None:
+            out["hierarchy_tier"] = self.hierarchy_tier
         if isinstance(self.metadata, dict):
             for k, v in self.metadata.items():
                 out.setdefault(str(k), v)
@@ -2615,6 +2627,7 @@ _KNOWN_CONDITION_KEYS = frozenset({
     "identity_override",
     "prior_group",
     "name_component",
+    "hierarchy_tier",
     "metadata",
 })
 
@@ -2690,10 +2703,18 @@ def _parse_condition(raw: dict[str, Any]) -> NameCondition:
         if raw_comp is None or str(raw_comp).strip() == ""
         else str(raw_comp).strip()
     )
+    raw_tier = raw.get("hierarchy_tier", cond_meta.get("hierarchy_tier"))
+    hierarchy_tier = (
+        None
+        if raw_tier is None or str(raw_tier).strip() == ""
+        else str(raw_tier).strip()
+    )
     if prior_group is not None:
         cond_meta.setdefault("prior_group", prior_group)
     if name_component is not None:
         cond_meta.setdefault("name_component", name_component)
+    if hierarchy_tier is not None:
+        cond_meta.setdefault("hierarchy_tier", hierarchy_tier)
 
     return NameCondition(
         id=cid,
@@ -2708,6 +2729,7 @@ def _parse_condition(raw: dict[str, Any]) -> NameCondition:
         identity_override=raw.get("identity_override"),
         prior_group=prior_group,
         name_component=name_component,
+        hierarchy_tier=hierarchy_tier,
         metadata=cond_meta,
     )
 
@@ -3681,6 +3703,8 @@ def serialize_config_dict(config: ExperimentConfig) -> dict[str, Any]:
             cd["prior_group"] = c.prior_group
         if c.name_component is not None:
             cd["name_component"] = c.name_component
+        if c.hierarchy_tier is not None:
+            cd["hierarchy_tier"] = c.hierarchy_tier
         if isinstance(c.metadata, dict):
             for mk, mv in c.metadata.items():
                 if mk not in _KNOWN_CONDITION_KEYS and mk not in cd:

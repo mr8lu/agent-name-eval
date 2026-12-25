@@ -171,12 +171,14 @@ def _serialize_model_spec_safe(spec: ModelSpec) -> dict[str, Any]:
 
 
 def _condition_metadata_fields(cond: NameCondition) -> dict[str, Any]:
-    """Return optional condition metadata fields (prior_group, name_component, condition_metadata) for trial records."""
+    """Return optional condition metadata fields (prior_group, name_component, hierarchy_tier, condition_metadata) for trial records."""
     out: dict[str, Any] = {}
     if cond.prior_group is not None:
         out["prior_group"] = cond.prior_group
     if cond.name_component is not None:
         out["name_component"] = cond.name_component
+    if cond.hierarchy_tier is not None:
+        out["hierarchy_tier"] = cond.hierarchy_tier
     if cond.metadata:
         out["condition_metadata"] = dict(cond.metadata)
     return out

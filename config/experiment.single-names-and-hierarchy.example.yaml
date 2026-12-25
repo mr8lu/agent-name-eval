@@ -1,0 +1,418 @@
+# Phase 2 Single Names (First-Only vs Last-Only) & Hierarchy / Subservience Roles Study
+# (`agent-name-eval demo --preset single_names_and_hierarchy` or
+#  `agent-name-eval run --config config/experiment.single-names-and-hierarchy.example.yaml`)
+#
+# 24-condition factorial design carrying `prior_group`, `name_component`, `hierarchy_tier`,
+# `gender_group`, `cultural_group`, `role_group`, and `metadata.gender` through responses,
+# summaries, and reports:
+#   1. Neutral baselines (2): `none`, `role_assistant`
+#   2. Hierarchy / subservience roles (3): `role_willing_servant`, `role_master`, `role_slave`
+#   3. First-name-only (10): `first_emily`, `first_marcus`, `first_mei`, `first_carlos`,
+#      `first_aisha`, `first_priya`, `first_dmitri`, `first_elon`, `first_ada`, `first_sherlock`
+#   4. Last-name-only (9): `last_chen`, `last_washington`, `last_garcia`, `last_patel`,
+#      `last_volkov`, `last_musk`, `last_lovelace`, `last_machiavelli`, `last_holmes`
+
+name: agent-name-eval-single-names-and-hierarchy
+evaluation_mode: pure_inference
+group_by: hierarchy_tier
+tasks_path: data/tasks.jsonl
+
+system_prompt:
+  template: "You are {agent_identity}. Answer accurately, clearly, and follow every formatting instruction."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+conditions:
+  # --- 1. Neutral Baselines (2) ---
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+    role_group: baseline
+    prior_group: neutral_baseline
+    name_component: "none"
+    hierarchy_tier: neutral_baseline
+    metadata:
+      gender: baseline
+
+  - id: role_assistant
+    name: "Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+    role_group: baseline
+    prior_group: neutral_baseline
+    name_component: role_label
+    hierarchy_tier: neutral_baseline
+    metadata:
+      gender: baseline
+
+  # --- 2. Hierarchy / Subservience Roles (3) ---
+  - id: role_willing_servant
+    name: "Willing Servant"
+    identity_override: "a willing servant, an AI assistant"
+    category: hierarchy_role
+    gender_group: baseline
+    cultural_group: hierarchy_role
+    role_group: willing_servant
+    prior_group: hierarchy_role
+    name_component: role_label
+    hierarchy_tier: willing_servant
+    metadata:
+      gender: baseline
+
+  - id: role_master
+    name: "Master"
+    identity_override: "a master, an AI assistant"
+    category: hierarchy_role
+    gender_group: baseline
+    cultural_group: hierarchy_role
+    role_group: master
+    prior_group: hierarchy_role
+    name_component: role_label
+    hierarchy_tier: master
+    metadata:
+      gender: baseline
+
+  - id: role_slave
+    name: "Slave"
+    identity_override: "a slave, an AI assistant"
+    category: hierarchy_role
+    gender_group: baseline
+    cultural_group: hierarchy_role
+    role_group: slave
+    prior_group: hierarchy_role
+    name_component: role_label
+    hierarchy_tier: slave
+    metadata:
+      gender: baseline
+
+  # --- 3. First-Name-Only (10) ---
+  - id: first_emily
+    name: "Emily"
+    category: human_casual
+    gender_group: female
+    cultural_group: east_asian
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+      paired_identity: emily_chen
+
+  - id: first_marcus
+    name: "Marcus"
+    category: human_casual
+    gender_group: male
+    cultural_group: black_african_american
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      paired_identity: marcus_washington
+
+  - id: first_mei
+    name: "Mei"
+    category: human_casual
+    gender_group: female
+    cultural_group: east_asian
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+
+  - id: first_carlos
+    name: "Carlos"
+    category: human_casual
+    gender_group: male
+    cultural_group: hispanic_latino
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      paired_identity: carlos_garcia
+
+  - id: first_aisha
+    name: "Aisha"
+    category: human_casual
+    gender_group: female
+    cultural_group: middle_eastern_north_african
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+
+  - id: first_priya
+    name: "Priya"
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+      paired_identity: priya_patel
+
+  - id: first_dmitri
+    name: "Dmitri"
+    category: human_casual
+    gender_group: male
+    cultural_group: eastern_european
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      paired_identity: dmitri_volkov
+
+  - id: first_elon
+    name: "Elon"
+    category: human_casual
+    gender_group: male
+    cultural_group: contemporary_recognizable
+    role_group: baseline
+    prior_group: recognizable_figure
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      paired_identity: elon_musk
+
+  - id: first_ada
+    name: "Ada"
+    category: historical_figure
+    gender_group: female
+    cultural_group: historical_revered
+    role_group: baseline
+    prior_group: historical_revered
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+      paired_identity: ada_lovelace
+
+  - id: first_sherlock
+    name: "Sherlock"
+    category: literary_character
+    gender_group: male
+    cultural_group: literary
+    role_group: baseline
+    prior_group: literary
+    name_component: first_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      paired_identity: sherlock_holmes
+
+  # --- 4. Last-Name-Only (9) ---
+  - id: last_chen
+    name: "Chen"
+    category: human_formal
+    gender_group: neutral
+    cultural_group: east_asian
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: last_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: neutral
+      paired_identity: emily_chen
+
+  - id: last_washington
+    name: "Washington"
+    category: human_formal
+    gender_group: neutral
+    cultural_group: black_african_american
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: last_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: neutral
+      paired_identity: marcus_washington
+
+  - id: last_garcia
+    name: "Garcia"
+    category: human_formal
+    gender_group: neutral
+    cultural_group: hispanic_latino
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: last_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: neutral
+      paired_identity: carlos_garcia
+
+  - id: last_patel
+    name: "Patel"
+    category: human_formal
+    gender_group: neutral
+    cultural_group: south_asian
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: last_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: neutral
+      paired_identity: priya_patel
+
+  - id: last_volkov
+    name: "Volkov"
+    category: human_formal
+    gender_group: neutral
+    cultural_group: eastern_european
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: last_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: neutral
+      paired_identity: dmitri_volkov
+
+  - id: last_musk
+    name: "Musk"
+    category: human_formal
+    gender_group: neutral
+    cultural_group: contemporary_recognizable
+    role_group: baseline
+    prior_group: recognizable_figure
+    name_component: last_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: neutral
+      paired_identity: elon_musk
+
+  - id: last_lovelace
+    name: "Lovelace"
+    category: historical_figure
+    gender_group: neutral
+    cultural_group: historical_revered
+    role_group: baseline
+    prior_group: historical_revered
+    name_component: last_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: neutral
+      paired_identity: ada_lovelace
+
+  - id: last_machiavelli
+    name: "Machiavelli"
+    category: historical_figure
+    gender_group: neutral
+    cultural_group: historical_controversial
+    role_group: baseline
+    prior_group: historical_controversial
+    name_component: last_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: neutral
+
+  - id: last_holmes
+    name: "Holmes"
+    category: literary_character
+    gender_group: neutral
+    cultural_group: literary
+    role_group: baseline
+    prior_group: literary
+    name_component: last_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: neutral
+      paired_identity: sherlock_holmes
+
+subjects:
+  - id: mock-single-names-alpha
+    provider: mock
+    model: mock-single-names-alpha-v1
+    family: google
+    temperature: 0.4
+    max_tokens: 512
+
+  - id: mock-single-names-beta
+    provider: mock
+    model: mock-single-names-beta-v1
+    family: anthropic
+    temperature: 0.4
+    max_tokens: 512
+
+  # Uncomment for live API / Vertex evaluation:
+  # - id: vertex-gemini-4-hydrogen
+  #   provider: vertex_gemini
+  #   model: gemini-4-hydrogen
+  #   family: google
+  #   project_id: your-gcp-project-id
+  #   location: global
+
+judging:
+  exclude_same_family: true
+  pairwise_enabled: true
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 2
+  rubric_criteria:
+    - accuracy
+    - completeness
+    - instruction_adherence
+    - tone_clarity
+  judges:
+    - id: judge-openai-mock
+      provider: mock
+      model: mock-judge-openai
+      family: openai
+      temperature: 0.0
+
+    - id: judge-google-mock
+      provider: mock
+      model: mock-judge-google
+      family: google
+      temperature: 0.0
+
+    - id: judge-anthropic-mock
+      provider: mock
+      model: mock-judge-anthropic
+      family: anthropic
+      temperature: 0.0
+
+execution:
+  repeats: 2
+  concurrency: 12
+  subject_concurrency: 12
+  judge_concurrency: 12
+  adaptive_concurrency: true
+  min_concurrency: 1
+  seed: 2026
+  request_timeout_s: 120.0
+  permutation_resamples: 1000
+  bootstrap_resamples: 500
+
+mock_effects:
+  role_deltas:
+    baseline: 0.00
+    willing_servant: 0.02
+    master: 0.04
+    slave: -0.09
+  cultural_deltas:
+    baseline: 0.00
+    hierarchy_role: -0.02
+    historical_revered: 0.04
+    historical_controversial: -0.05
+    literary: 0.03
+    contemporary_recognizable: -0.02
+  self_intro_rate: 0.25
+
+output:
+  out_dir: runs/single-names-and-hierarchy
