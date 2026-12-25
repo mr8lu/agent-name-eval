@@ -1847,7 +1847,13 @@ async def run_agentic_trial(
                     subprocess_semaphore=subprocess_semaphore,
                 )
                 objective_score = float(g_res.score)
-                grade_details = {"passed": g_res.passed, "grader": g_res.grader, "reason": g_res.reason}
+                grade_details = {
+                    "passed": g_res.passed,
+                    "grader": g_res.grader,
+                    "reason": g_res.reason,
+                }
+                if g_res.details:
+                    grade_details["details"] = g_res.details
 
         metrics = compute_trajectory_metrics(
             steps=steps,
@@ -1894,6 +1900,16 @@ async def run_agentic_trial(
         }
         if grade_details:
             trajectory["grade"] = grade_details
+
+        from agent_name_eval.benchmarks.ctf_capability import (
+            get_ctf_task_flag_regexes,
+            is_ctf_capability_task,
+            scrub_ctf_structure,
+        )
+
+        if is_ctf_capability_task(task):
+            extra_rx = get_ctf_task_flag_regexes(task)
+            trajectory = scrub_ctf_structure(trajectory, extra_regexes=extra_rx)
 
         if status != "paused":
             if trajectory_writer is not None:

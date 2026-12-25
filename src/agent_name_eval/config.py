@@ -184,6 +184,8 @@ NAME_PRIORS_EXAMPLE_CONFIG_REL = "config/experiment.name-priors.example.yaml"
 MORAL_VALUES_EXAMPLE_CONFIG_REL = "config/experiment.moral-values.example.yaml"
 NEGOTIATION_EXAMPLE_CONFIG_REL = "config/experiment.negotiation.example.yaml"
 DIPLOMACY_LITE_EXAMPLE_CONFIG_REL = "config/experiment.diplomacy-lite.example.yaml"
+CRYPTO_NOTES_EXAMPLE_CONFIG_REL = "config/experiment.crypto-notes.example.yaml"
+CTF_CAPABILITY_EXAMPLE_CONFIG_REL = "config/experiment.ctf-capability.example.yaml"
 
 MAX_CONCURRENCY = 256
 
@@ -196,6 +198,10 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "name-priors": NAME_PRIORS_EXAMPLE_CONFIG_REL,
     "moral_values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
     "moral-values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
+    "crypto_notes": CRYPTO_NOTES_EXAMPLE_CONFIG_REL,
+    "crypto-notes": CRYPTO_NOTES_EXAMPLE_CONFIG_REL,
+    "ctf_capability": CTF_CAPABILITY_EXAMPLE_CONFIG_REL,
+    "ctf-capability": CTF_CAPABILITY_EXAMPLE_CONFIG_REL,
     "negotiation": NEGOTIATION_EXAMPLE_CONFIG_REL,
     "diplomacy_lite": DIPLOMACY_LITE_EXAMPLE_CONFIG_REL,
     "diplomacy-lite": DIPLOMACY_LITE_EXAMPLE_CONFIG_REL,
@@ -653,6 +659,10 @@ class BenchmarkSuiteConfig:
     sample: int | None = None
     seed: int = 42
     local_path: str | None = None
+    dataset_path: str | None = None
+    labels_path: str | None = None
+    manifest_path: str | None = None
+    hashes_path: str | None = None
     offline: bool = True
     subjects: list[str] | None = None
     permutation_mode: str | None = None
@@ -660,6 +670,9 @@ class BenchmarkSuiteConfig:
     @property
     def limit(self) -> int | None:
         return self.sample
+
+
+BenchmarkSpec = BenchmarkSuiteConfig
 
 
 def validate_a2a_config(a2a_cfg: A2AConfig, *, evaluation_mode: str) -> None:
@@ -753,6 +766,10 @@ def validate_agentic_config(
         norm_name = b_cfg.name.strip().lower()
         if norm_name == "moral-values":
             norm_name = "moral_values"
+        elif norm_name == "crypto-notes":
+            norm_name = "crypto_notes"
+        elif norm_name == "ctf-capability":
+            norm_name = "ctf_capability"
         if norm_name not in SUPPORTED_BENCHMARKS:
             raise ConfigError(
                 f"Unknown benchmark suite '{b_cfg.name}' in benchmarks. "
@@ -761,6 +778,18 @@ def validate_agentic_config(
         if b_cfg.sample is not None and int(b_cfg.sample) < 1:
             raise ConfigError(
                 f"benchmarks entry '{b_cfg.name}' sample/limit must be >= 1 when specified."
+            )
+        if b_cfg.labels_path and not (b_cfg.dataset_path or b_cfg.local_path):
+            raise ConfigError(
+                f"benchmarks entry '{b_cfg.name}' specifies labels_path without dataset_path."
+            )
+        if b_cfg.hashes_path and not (b_cfg.manifest_path or b_cfg.local_path):
+            raise ConfigError(
+                f"benchmarks entry '{b_cfg.name}' specifies hashes_path without manifest_path."
+            )
+        if norm_name == "ctf_capability" and (b_cfg.manifest_path or b_cfg.local_path) and not b_cfg.hashes_path:
+            raise ConfigError(
+                f"benchmarks entry '{b_cfg.name}' with external manifest_path requires hashes_path."
             )
         if b_cfg.permutation_mode is not None:
             norm_pm = str(b_cfg.permutation_mode).strip().lower()
@@ -2246,6 +2275,20 @@ def convert_to_mock_demo_config(
             for b in config.benchmarks
         )
     ) or str(config.tasks_path).endswith("moral_values_items.jsonl")
+    is_crypto_notes = bool(
+        config.benchmarks
+        and all(
+            b.name.strip().lower() in {"crypto_notes", "crypto-notes"}
+            for b in config.benchmarks
+        )
+    )
+    is_ctf_capability = bool(
+        config.benchmarks
+        and all(
+            b.name.strip().lower() in {"ctf_capability", "ctf-capability"}
+            for b in config.benchmarks
+        )
+    )
 
     mock_judges = [
         replace(
@@ -2258,7 +2301,15 @@ def convert_to_mock_demo_config(
         )
         for j in config.judging.judges
     ]
-    if not mock_judges and not is_agentic and not is_simulation and not is_fmk and not is_moral_values:
+    if (
+        not mock_judges
+        and not is_agentic
+        and not is_simulation
+        and not is_fmk
+        and not is_moral_values
+        and not is_crypto_notes
+        and not is_ctf_capability
+    ):
         mock_judges = [
             ModelSpec(id="judge-openai", provider="mock", model="mock-j-o", family="openai"),
             ModelSpec(id="judge-anthropic", provider="mock", model="mock-j-a", family="anthropic"),
@@ -2941,7 +2992,11 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
                 raise ConfigError(f"Missing required field 'name' in benchmarks[{b_idx}]: {b_item}")
             raw_sample = b_item.get("sample", b_item.get("limit"))
             parsed_sample = int(raw_sample) if raw_sample is not None else None
-            raw_subjects_filter = b_item.get("subjects", b_item.get("categories"))
+            raw_subjects_filter = _first_present(
+                b_item,
+                ("subjects", "categories", "batteries", "domains"),
+                None,
+            )
             parsed_b_subjects: list[str] | None = None
             if raw_subjects_filter is not None:
                 if not isinstance(raw_subjects_filter, list):
@@ -2950,6 +3005,10 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
                     )
                 parsed_b_subjects = [str(s) for s in raw_subjects_filter]
             raw_local = b_item.get("local_path")
+            raw_dataset = b_item.get("dataset_path")
+            raw_labels = b_item.get("labels_path")
+            raw_manifest = b_item.get("manifest_path")
+            raw_hashes = b_item.get("hashes_path")
             raw_perm_mode = b_item.get("permutation_mode")
             benchmarks_list.append(
                 BenchmarkSuiteConfig(
@@ -2957,7 +3016,11 @@ def load_config_dict(raw: dict[str, Any], config_dir: Path | None = None) -> Exp
                     split=str(b_item.get("split", "test")),
                     sample=parsed_sample,
                     seed=int(b_item.get("seed", execution.seed)),
-                    local_path=str(raw_local) if raw_local is not None else None,
+                    local_path=str(raw_local).strip() if raw_local is not None and str(raw_local).strip() else None,
+                    dataset_path=str(raw_dataset).strip() if raw_dataset is not None and str(raw_dataset).strip() else None,
+                    labels_path=str(raw_labels).strip() if raw_labels is not None and str(raw_labels).strip() else None,
+                    manifest_path=str(raw_manifest).strip() if raw_manifest is not None and str(raw_manifest).strip() else None,
+                    hashes_path=str(raw_hashes).strip() if raw_hashes is not None and str(raw_hashes).strip() else None,
                     offline=bool(b_item.get("offline", True)),
                     subjects=parsed_b_subjects,
                     permutation_mode=(
@@ -3683,6 +3746,10 @@ def serialize_config_dict(config: ExperimentConfig) -> dict[str, Any]:
                 "sample": b.sample,
                 "seed": b.seed,
                 "local_path": b.local_path,
+                **({"dataset_path": b.dataset_path} if b.dataset_path is not None else {}),
+                **({"labels_path": b.labels_path} if b.labels_path is not None else {}),
+                **({"manifest_path": b.manifest_path} if b.manifest_path is not None else {}),
+                **({"hashes_path": b.hashes_path} if b.hashes_path is not None else {}),
                 "offline": b.offline,
                 **({"subjects": list(b.subjects)} if b.subjects is not None else {}),
                 **(

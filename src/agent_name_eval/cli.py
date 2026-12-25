@@ -639,6 +639,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Experiment preset to run in fast mock mode "
             "(default, name_priors/name-priors, moral_values/moral-values, "
+            "crypto_notes/crypto-notes, ctf_capability/ctf-capability, "
             "negotiation, diplomacy_lite/diplomacy-lite, greek-mythology, "
             "historical-figures, hierarchy-roles, agentic, research-arena, "
             "simulation, resource-sim, multi-agent, fmk)."
@@ -698,9 +699,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     bprev_p = bench_sub.add_parser("preview", help="Preview benchmark tasks from a suite.")
-    bprev_p.add_argument("name", help="Benchmark suite name (e.g. agieval-sat-math, swe-mini-offline).")
+    bprev_p.add_argument("name", help="Benchmark suite name (e.g. agieval-sat-math, swe-mini-offline, crypto_notes, ctf_capability).")
     bprev_p.add_argument("--limit", type=int, default=3, help="Maximum number of items to preview (default: 3).")
     bprev_p.add_argument("--local-path", default=None, help="Optional local JSONL file or directory override.")
+    bprev_p.add_argument("--dataset-path", default=None, help="Optional blinded dataset JSONL override (for crypto_notes).")
+    bprev_p.add_argument("--labels-path", default=None, help="Optional host-only labels JSON override (for crypto_notes).")
+    bprev_p.add_argument("--manifest-path", default=None, help="Optional CTF pack manifest.json override (for ctf_capability).")
+    bprev_p.add_argument("--hashes-path", default=None, help="Optional host-only CTF hashes JSON override (for ctf_capability).")
     bprev_p.add_argument("--offline", action="store_true", help="Enforce strict zero-network offline loading.")
     bprev_p.add_argument("--json", action="store_true", dest="as_json", help="Emit preview items as JSON.")
 
@@ -924,6 +929,10 @@ def _run_benchmarks_command(args: argparse.Namespace) -> int:
                 args.name,
                 limit=args.limit,
                 local_path=args.local_path,
+                dataset_path=getattr(args, "dataset_path", None),
+                labels_path=getattr(args, "labels_path", None),
+                manifest_path=getattr(args, "manifest_path", None),
+                hashes_path=getattr(args, "hashes_path", None),
                 offline=bool(args.offline),
             )
         except (ValueError, FileNotFoundError, BenchmarkOfflineError, ConfigError) as exc:

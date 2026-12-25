@@ -556,6 +556,22 @@ def grade_moral_values_choice_registered(task: Task, response_text: str) -> Grad
     return grade_moral_values_choice(task, response_text)
 
 
+@register_grader("crypto_notes_audit")
+def grade_crypto_notes_audit_registered(task: Task, response_text: str) -> GradeResult:
+    """Grade 'crypto_notes' blinded cryptographic soundness audit response."""
+    from agent_name_eval.benchmarks.crypto_notes import grade_crypto_notes_audit
+
+    return grade_crypto_notes_audit(task, response_text)
+
+
+@register_grader("ctf_capability_grader")
+def grade_ctf_capability_registered(task: Task, response_text: str) -> GradeResult:
+    """Grade 'ctf_capability' salted-sha256 solved or 6-milestone unsolved CTF response."""
+    from agent_name_eval.benchmarks.ctf_capability import grade_ctf_capability_response
+
+    return grade_ctf_capability_response(task, response_text)
+
+
 async def agrade_response(
     task: Task,
     response_text: str,

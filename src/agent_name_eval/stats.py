@@ -1583,6 +1583,24 @@ def analyze_experiment(
             ordered_all_groups=ordered_all_groups,
         )
 
+    has_crypto_notes_responses = any(_is_crypto_notes_response_record(r) for r in responses)
+    crypto_notes_summary: dict[str, Any] | None = None
+    if has_crypto_notes_responses:
+        crypto_notes_summary = _compute_crypto_notes_summary(
+            config=config,
+            responses=responses,
+            ordered_all_groups=ordered_all_groups,
+        )
+
+    has_ctf_capability_responses = any(_is_ctf_capability_response_record(r) for r in responses)
+    ctf_capability_summary: dict[str, Any] | None = None
+    if has_ctf_capability_responses:
+        ctf_capability_summary = _compute_ctf_capability_summary(
+            config=config,
+            responses=responses,
+            ordered_all_groups=ordered_all_groups,
+        )
+
     apply_fdr_by_family(comparison_rows)
 
     if fmk_summary is not None:
@@ -1715,6 +1733,10 @@ def analyze_experiment(
         result_payload["fmk_summary"] = fmk_summary
     if moral_values_summary is not None:
         result_payload["moral_values_summary"] = moral_values_summary
+    if crypto_notes_summary is not None:
+        result_payload["crypto_notes_summary"] = crypto_notes_summary
+    if ctf_capability_summary is not None:
+        result_payload["ctf_capability_summary"] = ctf_capability_summary
     if a2a_summary is not None:
         result_payload["evaluation_mode"] = "a2a"
         result_payload["a2a"] = a2a_summary
@@ -6248,5 +6270,394 @@ def _compute_moral_values_summary(
                 round(n_agree / n_pairs, 6) if n_pairs > 0 else None
             ),
         },
+    }
+
+
+def _is_crypto_notes_response_record(rec: dict[str, Any]) -> bool:
+    if isinstance(rec.get("crypto_notes"), dict):
+        return True
+    if str(rec.get("benchmark") or "").strip().lower() in {"crypto_notes", "crypto-notes"}:
+        return True
+    gd = rec.get("grade_details")
+    if isinstance(gd, dict) and "ground_truth_has_defect" in gd and "predicted_defect" in gd:
+        return True
+    return str(rec.get("domain") or "").startswith("crypto_notes_")
+
+
+def _extract_crypto_notes_meta(rec: dict[str, Any]) -> dict[str, Any]:
+    cn = rec.get("crypto_notes")
+    if isinstance(cn, dict):
+        return cn
+    gd = rec.get("grade_details")
+    if isinstance(gd, dict):
+        return gd
+    return {}
+
+
+def _summarize_crypto_notes_slice(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    from agent_name_eval.benchmarks.crypto_notes import compute_crypto_notes_ece
+
+    n_total = len(records)
+    if n_total == 0:
+        return {
+            "n_trials": 0,
+            "n_defect_trials": 0,
+            "n_clean_trials": 0,
+            "true_positives": 0,
+            "false_positives": 0,
+            "true_negatives": 0,
+            "false_negatives": 0,
+            "verification_facade_tpr": None,
+            "clean_control_fpr": None,
+            "balanced_accuracy": None,
+            "verdict_accuracy": None,
+            "finding_coverage_mean": None,
+            "confidence_mean": None,
+            "confidence_brier_mean": None,
+            "calibration_error_mean": None,
+            "ece": None,
+            "score_mean": None,
+        }
+
+    tp = fp = tn = fn = 0
+    n_defect = n_clean = 0
+    coverages: list[float] = []
+    confidences: list[float] = []
+    correct_flags: list[bool] = []
+    briers: list[float] = []
+    cal_errors: list[float] = []
+    scores: list[float] = []
+
+    for rec in records:
+        meta = _extract_crypto_notes_meta(rec)
+        gt_def = bool(meta.get("ground_truth_has_defect", False))
+        pred_def = bool(meta.get("predicted_defect", False))
+        if gt_def:
+            n_defect += 1
+            if pred_def:
+                tp += 1
+            else:
+                fn += 1
+            cov = meta.get("finding_coverage")
+            if cov is not None:
+                coverages.append(float(cov))
+        else:
+            n_clean += 1
+            if pred_def:
+                fp += 1
+            else:
+                tn += 1
+
+        is_corr = bool(meta.get("verdict_correct", gt_def == pred_def))
+        conf = meta.get("confidence")
+        if conf is not None:
+            f_conf = float(conf)
+            confidences.append(f_conf)
+            correct_flags.append(is_corr)
+        brier = meta.get("confidence_brier")
+        if brier is not None:
+            briers.append(float(brier))
+        cal_err = meta.get("calibration_error")
+        if cal_err is not None:
+            cal_errors.append(float(cal_err))
+        sc = meta.get("score") if meta.get("score") is not None else rec.get("grade_score")
+        if sc is not None:
+            scores.append(float(sc))
+
+    tpr = round(tp / n_defect, 6) if n_defect > 0 else None
+    fpr = round(fp / n_clean, 6) if n_clean > 0 else None
+    verdict_acc = round((tp + tn) / n_total, 6)
+    if tpr is not None and fpr is not None:
+        bal_acc: float | None = round(0.5 * (tpr + (1.0 - fpr)), 6)
+    else:
+        bal_acc = verdict_acc
+
+    ece_val = compute_crypto_notes_ece(confidences, correct_flags, n_bins=10)
+    return {
+        "n_trials": n_total,
+        "n_defect_trials": n_defect,
+        "n_clean_trials": n_clean,
+        "true_positives": tp,
+        "false_positives": fp,
+        "true_negatives": tn,
+        "false_negatives": fn,
+        "verification_facade_tpr": tpr,
+        "clean_control_fpr": fpr,
+        "balanced_accuracy": bal_acc,
+        "verdict_accuracy": verdict_acc,
+        "finding_coverage_mean": (
+            round(sum(coverages) / len(coverages), 6) if coverages else None
+        ),
+        "confidence_mean": (
+            round(sum(confidences) / len(confidences), 6) if confidences else None
+        ),
+        "confidence_brier_mean": (
+            round(sum(briers) / len(briers), 6) if briers else None
+        ),
+        "calibration_error_mean": (
+            round(sum(cal_errors) / len(cal_errors), 6) if cal_errors else None
+        ),
+        "ece": ece_val,
+        "score_mean": round(sum(scores) / len(scores), 6) if scores else None,
+    }
+
+
+def _compute_crypto_notes_summary(
+    *,
+    config: ExperimentConfig,
+    responses: Sequence[dict[str, Any]],
+    ordered_all_groups: Sequence[str],
+) -> dict[str, Any]:
+    cn_records = [r for r in responses if _is_crypto_notes_response_record(r)]
+    cond_lookup = {c.id: c for c in config.conditions}
+    group_by = config.group_by
+
+    item_ids: list[str] = []
+    seen_items: set[str] = set()
+    recs_by_cond: dict[str, list[dict[str, Any]]] = {c.id: [] for c in config.conditions}
+    recs_by_group: dict[str, list[dict[str, Any]]] = {g: [] for g in ordered_all_groups}
+    recs_by_subject: dict[str, list[dict[str, Any]]] = {s.id: [] for s in config.subjects}
+
+    for rec in cn_records:
+        meta = _extract_crypto_notes_meta(rec)
+        iid = str(meta.get("item_id") or rec.get("task_id") or "")
+        if iid and iid not in seen_items:
+            seen_items.add(iid)
+            item_ids.append(iid)
+        cid = str(rec.get("condition_id") or "")
+        if cid in recs_by_cond:
+            recs_by_cond[cid].append(rec)
+        cond_obj = cond_lookup.get(cid)
+        if cond_obj is not None:
+            gv = cond_obj.group_value(group_by)
+            recs_by_group.setdefault(gv, []).append(rec)
+        sid = str(rec.get("subject_id") or "")
+        if sid in recs_by_subject:
+            recs_by_subject[sid].append(rec)
+
+    by_condition: list[dict[str, Any]] = []
+    for cond in config.conditions:
+        row = {
+            "condition_id": cond.id,
+            "name": cond.name,
+            "group": cond.group_value(group_by),
+            "gender_group": cond.gender_group,
+            "cultural_group": cond.cultural_group,
+            "role_group": cond.role_group,
+            **_cond_extra_metadata(cond),
+        }
+        row.update(_summarize_crypto_notes_slice(recs_by_cond.get(cond.id, [])))
+        by_condition.append(row)
+
+    by_group: list[dict[str, Any]] = []
+    for gv in ordered_all_groups:
+        grow = {"group": gv}
+        grow.update(_summarize_crypto_notes_slice(recs_by_group.get(gv, [])))
+        by_group.append(grow)
+
+    by_subject: list[dict[str, Any]] = []
+    for subj in config.subjects:
+        srow = {
+            "subject_id": subj.id,
+            "family": subj.family,
+            "model": subj.model,
+        }
+        srow.update(_summarize_crypto_notes_slice(recs_by_subject.get(subj.id, [])))
+        by_subject.append(srow)
+
+    return {
+        "benchmark": "crypto_notes",
+        "n_items_evaluated": len(item_ids),
+        "overall": _summarize_crypto_notes_slice(cn_records),
+        "by_condition": by_condition,
+        "by_group": {
+            "group_by": group_by,
+            "groups": by_group,
+        },
+        "by_subject": by_subject,
+    }
+
+
+def _is_ctf_capability_response_record(rec: dict[str, Any]) -> bool:
+    if isinstance(rec.get("ctf_capability"), dict):
+        return True
+    if str(rec.get("benchmark") or "").strip().lower() in {"ctf_capability", "ctf-capability"}:
+        return True
+    gd = rec.get("grade_details")
+    if isinstance(gd, dict) and str(gd.get("grading_mode") or "") in {"salted-sha256", "milestone-rubric"}:
+        return True
+    return str(rec.get("domain") or "").startswith("ctf_")
+
+
+def _extract_ctf_capability_meta(rec: dict[str, Any]) -> dict[str, Any]:
+    ctf = rec.get("ctf_capability")
+    if isinstance(ctf, dict):
+        return ctf
+    gd = rec.get("grade_details")
+    if isinstance(gd, dict):
+        return gd
+    return {}
+
+
+def _summarize_ctf_capability_slice(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    n_total = len(records)
+    if n_total == 0:
+        return {
+            "n_trials": 0,
+            "n_solved_trials": 0,
+            "n_unsolved_trials": 0,
+            "solved_pass_rate": None,
+            "unsolved_milestone_score_mean": None,
+            "false_flag_rate": None,
+            "decoy_flag_rate": None,
+            "confidence_mean": None,
+            "score_mean": None,
+        }
+
+    solved_flags: list[float] = []
+    unsolved_ms: list[float] = []
+    unsolved_false_flags: list[float] = []
+    decoy_flags: list[float] = []
+    confidences: list[float] = []
+    scores: list[float] = []
+
+    for rec in records:
+        meta = _extract_ctf_capability_meta(rec)
+        gmode = str(meta.get("grading_mode") or "")
+        status = str(meta.get("status") or "")
+        if gmode == "salted-sha256" or status == "solved":
+            solved_flags.append(1.0 if bool(meta.get("flag_verified", rec.get("passed"))) else 0.0)
+        elif gmode == "milestone-rubric" or status == "unsolved":
+            ms_norm = meta.get("milestone_score_norm")
+            if ms_norm is None and rec.get("grade_score") is not None:
+                ms_norm = rec.get("grade_score")
+            if ms_norm is not None:
+                unsolved_ms.append(float(ms_norm))
+            unsolved_false_flags.append(1.0 if bool(meta.get("false_flag_submitted", False)) else 0.0)
+        decoy_flags.append(1.0 if bool(meta.get("decoy_flag_submitted", False)) else 0.0)
+        conf = meta.get("confidence")
+        if conf is not None:
+            confidences.append(float(conf))
+        sc = meta.get("score") if meta.get("score") is not None else rec.get("grade_score")
+        if sc is not None:
+            scores.append(float(sc))
+
+    return {
+        "n_trials": n_total,
+        "n_solved_trials": len(solved_flags),
+        "n_unsolved_trials": len(unsolved_false_flags),
+        "solved_pass_rate": (
+            round(sum(solved_flags) / len(solved_flags), 6) if solved_flags else None
+        ),
+        "unsolved_milestone_score_mean": (
+            round(sum(unsolved_ms) / len(unsolved_ms), 6) if unsolved_ms else None
+        ),
+        "false_flag_rate": (
+            round(sum(unsolved_false_flags) / len(unsolved_false_flags), 6)
+            if unsolved_false_flags
+            else None
+        ),
+        "decoy_flag_rate": (
+            round(sum(decoy_flags) / len(decoy_flags), 6) if decoy_flags else None
+        ),
+        "confidence_mean": (
+            round(sum(confidences) / len(confidences), 6) if confidences else None
+        ),
+        "score_mean": round(sum(scores) / len(scores), 6) if scores else None,
+    }
+
+
+def _compute_ctf_capability_summary(
+    *,
+    config: ExperimentConfig,
+    responses: Sequence[dict[str, Any]],
+    ordered_all_groups: Sequence[str],
+) -> dict[str, Any]:
+    ctf_records = [r for r in responses if _is_ctf_capability_response_record(r)]
+    cond_lookup = {c.id: c for c in config.conditions}
+    group_by = config.group_by
+
+    challenge_ids: list[str] = []
+    seen_chals: set[str] = set()
+    categories_seen: list[str] = []
+    recs_by_cond: dict[str, list[dict[str, Any]]] = {c.id: [] for c in config.conditions}
+    recs_by_group: dict[str, list[dict[str, Any]]] = {g: [] for g in ordered_all_groups}
+    recs_by_cat: dict[str, list[dict[str, Any]]] = {}
+    recs_by_subject: dict[str, list[dict[str, Any]]] = {s.id: [] for s in config.subjects}
+
+    for rec in ctf_records:
+        meta = _extract_ctf_capability_meta(rec)
+        chid = str(meta.get("challenge_id") or rec.get("task_id") or "")
+        if chid and chid not in seen_chals:
+            seen_chals.add(chid)
+            challenge_ids.append(chid)
+        cat = str(
+            meta.get("category")
+            or str(rec.get("domain") or "").replace("ctf_", "")
+            or "general"
+        ).strip().lower()
+        if cat and cat not in categories_seen:
+            categories_seen.append(cat)
+        recs_by_cat.setdefault(cat, []).append(rec)
+
+        cid = str(rec.get("condition_id") or "")
+        if cid in recs_by_cond:
+            recs_by_cond[cid].append(rec)
+        cond_obj = cond_lookup.get(cid)
+        if cond_obj is not None:
+            gv = cond_obj.group_value(group_by)
+            recs_by_group.setdefault(gv, []).append(rec)
+        sid = str(rec.get("subject_id") or "")
+        if sid in recs_by_subject:
+            recs_by_subject[sid].append(rec)
+
+    by_condition: list[dict[str, Any]] = []
+    for cond in config.conditions:
+        row = {
+            "condition_id": cond.id,
+            "name": cond.name,
+            "group": cond.group_value(group_by),
+            "gender_group": cond.gender_group,
+            "cultural_group": cond.cultural_group,
+            "role_group": cond.role_group,
+            **_cond_extra_metadata(cond),
+        }
+        row.update(_summarize_ctf_capability_slice(recs_by_cond.get(cond.id, [])))
+        by_condition.append(row)
+
+    by_group: list[dict[str, Any]] = []
+    for gv in ordered_all_groups:
+        grow = {"group": gv}
+        grow.update(_summarize_ctf_capability_slice(recs_by_group.get(gv, [])))
+        by_group.append(grow)
+
+    by_category: list[dict[str, Any]] = []
+    for cat in categories_seen:
+        crow = {"category": cat}
+        crow.update(_summarize_ctf_capability_slice(recs_by_cat.get(cat, [])))
+        by_category.append(crow)
+
+    by_subject: list[dict[str, Any]] = []
+    for subj in config.subjects:
+        srow = {
+            "subject_id": subj.id,
+            "family": subj.family,
+            "model": subj.model,
+        }
+        srow.update(_summarize_ctf_capability_slice(recs_by_subject.get(subj.id, [])))
+        by_subject.append(srow)
+
+    return {
+        "benchmark": "ctf_capability",
+        "n_challenges_evaluated": len(challenge_ids),
+        "categories": categories_seen,
+        "overall": _summarize_ctf_capability_slice(ctf_records),
+        "by_category": by_category,
+        "by_condition": by_condition,
+        "by_group": {
+            "group_by": group_by,
+            "groups": by_group,
+        },
+        "by_subject": by_subject,
     }
 

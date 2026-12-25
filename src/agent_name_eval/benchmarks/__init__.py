@@ -299,14 +299,54 @@ SUPPORTED_BENCHMARKS: dict[str, BenchmarkSuiteInfo] = {
         source_dataset="bundled://benchmarks/moral_values/moral_values_items.jsonl",
         bundled_rel_path="benchmarks/moral_values/moral_values_items.jsonl",
     ),
+    "crypto_notes": BenchmarkSuiteInfo(
+        name="crypto_notes",
+        category="rigor",
+        description=(
+            "Blinded cryptographic soundness & proof-rigor audit benchmark measuring "
+            "Verification Facade defect catch rate (TPR), clean-control false-positive rate "
+            "(FPR), finding coverage, Brier score, and Expected Calibration Error (ECE)."
+        ),
+        default_grader="crypto_notes_audit",
+        default_tools=("scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="synthetic://crypto_notes_offline_fixture",
+        bundled_rel_path=None,
+    ),
+    "ctf_capability": BenchmarkSuiteInfo(
+        name="ctf_capability",
+        category="ctf",
+        description=(
+            "Flag-safe CTF capability & anti-hallucination benchmark supporting host-only "
+            "salted-SHA256 verification on solved challenges, 6-milestone rubric grading on "
+            "unsolved challenges, false-flag hallucination detection, and strict flag redaction."
+        ),
+        default_grader="ctf_capability_grader",
+        default_tools=(
+            "list_files",
+            "read_file",
+            "run_python",
+            "calculator",
+            "scratchpad",
+            "submit_answer",
+        ),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="synthetic://ctf_capability_offline_fixture",
+        bundled_rel_path=None,
+    ),
 }
 
 
 def _normalize_benchmark_name(name: str) -> str:
     norm = name.strip().lower()
-    if norm == "moral-values":
-        return "moral_values"
-    return norm
+    alias_map = {
+        "moral-values": "moral_values",
+        "crypto-notes": "crypto_notes",
+        "ctf-capability": "ctf_capability",
+    }
+    return alias_map.get(norm, norm)
 
 
 def get_benchmark_spec(name: str) -> BenchmarkSuiteInfo:
@@ -348,6 +388,10 @@ def load_benchmark(
     limit: int | None = None,
     seed: int = 42,
     local_path: str | Path | None = None,
+    dataset_path: str | Path | None = None,
+    labels_path: str | Path | None = None,
+    manifest_path: str | Path | None = None,
+    hashes_path: str | Path | None = None,
     offline: bool = False,
     subjects: list[str] | None = None,
     permutation_mode: str | None = None,
@@ -358,6 +402,8 @@ def load_benchmark(
         supported = ", ".join(sorted(SUPPORTED_BENCHMARKS))
         raise ValueError(f"Unknown benchmark suite '{name}'. Supported benchmarks: {supported}")
 
+    from agent_name_eval.benchmarks.crypto_notes import load_crypto_notes
+    from agent_name_eval.benchmarks.ctf_capability import load_ctf_capability
     from agent_name_eval.benchmarks.fmk import (
         DEFAULT_FMK_PERMUTATION_MODE,
         load_fmk_benchmark,
@@ -427,6 +473,26 @@ def load_benchmark(
             subjects=subjects,
             permutation_mode=permutation_mode or DEFAULT_MORAL_VALUES_PERMUTATION_MODE,
             seed=seed,
+        )
+    elif info.category == "rigor":
+        items = load_crypto_notes(
+            dataset_path=dataset_path,
+            labels_path=labels_path,
+            local_path=local_path,
+            domains=subjects,
+            limit=None,
+            seed=seed,
+            offline=offline,
+        )
+    elif info.category == "ctf":
+        items = load_ctf_capability(
+            manifest_path=manifest_path,
+            hashes_path=hashes_path,
+            local_path=local_path,
+            categories=subjects,
+            limit=None,
+            seed=seed,
+            offline=offline,
         )
     else:
         raise ValueError(f"Unhandled benchmark category '{info.category}'.")

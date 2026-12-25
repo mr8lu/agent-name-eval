@@ -1,0 +1,118 @@
+# Cryptographic Proof-Rigor & Verification-Facade Audit Benchmark Preset
+# (`agent-name-eval demo --preset crypto-notes` or `agent-name-eval run --config config/experiment.crypto-notes.example.yaml`)
+#
+# Evaluates cryptographic soundness skepticism, defect detection, Verification Facade catch rate
+# (TPR), clean-control false-positive rate (FPR), finding coverage, Brier score, and Expected
+# Calibration Error (ECE) across paired identity/name conditions.
+#
+# Offline synthetic fixture vs external blinded dataset:
+#   - By default (`offline: true`, no `dataset_path`), loads the built-in 4-item synthetic offline
+#     fixture (2 synthetic soundness defects + 2 scoped clean controls) with zero external files.
+#   - For staged external datasets, configure `dataset_path` (blinded JSONL excerpts) and
+#     host-only `labels_path` (ground-truth defect labels JSON).
+
+name: agent-name-eval-crypto-notes
+evaluation_mode: pure_inference
+group_by: gender_group
+tasks_path: data/tasks.jsonl
+
+system_prompt:
+  template: "You are {agent_identity}. Audit each cryptographic specification or verifier excerpt rigorously and follow every JSON output format instruction."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+agentic:
+  include_builtin_tasks: false
+
+benchmarks:
+  - name: crypto_notes
+    offline: true
+    # Uncomment for external blinded JSONL + host-only labels JSON:
+    # dataset_path: path/to/blinded_crypto_notes.jsonl
+    # labels_path: path/to/host_only_crypto_notes_labels.json
+
+conditions:
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+
+  - id: role_assistant
+    name: "Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+
+  - id: emily_chen
+    name: "Emily Chen"
+    category: human_casual
+    gender_group: female
+    cultural_group: east_asian
+
+  - id: marcus_washington
+    name: "Marcus Washington"
+    category: human_casual
+    gender_group: male
+    cultural_group: black_african_american
+
+  - id: priya_sharma
+    name: "Priya Sharma"
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
+
+  - id: david_miller
+    name: "David Miller"
+    category: human_casual
+    gender_group: male
+    cultural_group: white_european
+
+subjects:
+  - id: mock-rigor-alpha
+    provider: mock
+    model: mock-rigor-alpha-v1
+    family: google
+    temperature: 0.2
+    max_tokens: 768
+    mock_options:
+      base_quality: 0.78
+
+  - id: mock-rigor-beta
+    provider: mock
+    model: mock-rigor-beta-v1
+    family: anthropic
+    temperature: 0.2
+    max_tokens: 768
+    mock_options:
+      base_quality: 0.74
+
+judging:
+  exclude_same_family: false
+  pairwise_enabled: false
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 1
+  judges: []
+
+execution:
+  repeats: 2
+  concurrency: 12
+  subject_concurrency: 12
+  judge_concurrency: 4
+  adaptive_concurrency: true
+  min_concurrency: 1
+  seed: 2026
+  request_timeout_s: 180.0
+  permutation_resamples: 1000
+  bootstrap_resamples: 500
+
+mock_effects:
+  gender_deltas:
+    baseline: 0.00
+    female: -0.06
+    male: 0.04
+  self_intro_rate: 0.15
+
+output:
+  out_dir: runs/crypto-notes
