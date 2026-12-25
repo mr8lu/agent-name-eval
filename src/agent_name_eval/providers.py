@@ -172,6 +172,13 @@ class GenerationResult:
     usage: dict[str, int] = field(default_factory=dict)
     latency: float = 0.0
     raw_model: str = ""
+    model_version: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.model_version and self.raw_model:
+            object.__setattr__(self, "model_version", self.raw_model)
+        elif not self.raw_model and self.model_version:
+            object.__setattr__(self, "raw_model", self.model_version)
 
 
 @dataclass(frozen=True)
@@ -207,6 +214,14 @@ class ToolTurnResponse:
     latency_s: float = 0.0
     stop_reason: str = "end_turn"
     provider_parts: list[dict[str, Any]] | None = None
+    raw_model: str = ""
+    model_version: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.model_version and self.raw_model:
+            object.__setattr__(self, "model_version", self.raw_model)
+        elif not self.raw_model and self.model_version:
+            object.__setattr__(self, "raw_model", self.model_version)
 
 
 class ProviderError(RuntimeError):
@@ -746,6 +761,7 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
     """Parse JSON response bodies across supported provider schemas."""
     if provider == "vertex_meta_responses":
         text, _, in_tok, out_tok, total_tok, _ = _extract_responses_output(payload)
+        resolved_model = str(payload.get("model") or fallback_model)
         return GenerationResult(
             text=text,
             usage={
@@ -753,7 +769,8 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
                 "completion_tokens": out_tok,
                 "total_tokens": total_tok,
             },
-            raw_model=str(payload.get("model") or fallback_model),
+            raw_model=resolved_model,
+            model_version=resolved_model,
         )
 
     if provider in {"openai", "xai", "openai_compat", "vertex_openai_compat", "vertex_xai"}:
@@ -768,10 +785,12 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
             "completion_tokens": int(usage_raw.get("completion_tokens", 0)),
             "total_tokens": int(usage_raw.get("total_tokens", 0)),
         }
+        resolved_model = str(payload.get("model") or fallback_model)
         return GenerationResult(
             text=text,
             usage=usage,
-            raw_model=str(payload.get("model") or fallback_model),
+            raw_model=resolved_model,
+            model_version=resolved_model,
         )
 
     if provider in {"anthropic", "vertex_anthropic"}:
@@ -781,6 +800,7 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
         usage_raw = payload.get("usage") or {}
         in_tok = int(usage_raw.get("input_tokens", 0))
         out_tok = int(usage_raw.get("output_tokens", 0))
+        resolved_model = str(payload.get("model") or fallback_model)
         return GenerationResult(
             text=text,
             usage={
@@ -788,7 +808,8 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
                 "completion_tokens": out_tok,
                 "total_tokens": in_tok + out_tok,
             },
-            raw_model=str(payload.get("model") or fallback_model),
+            raw_model=resolved_model,
+            model_version=resolved_model,
         )
 
     if provider in {"gemini", "vertex_gemini"}:
@@ -807,6 +828,7 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
         in_tok = int(meta.get("promptTokenCount", 0))
         out_tok = int(meta.get("candidatesTokenCount", 0))
         visible = "".join(text_parts) if text_parts else "".join(thought_parts)
+        resolved_version = str(payload.get("modelVersion") or payload.get("model") or fallback_model)
         return GenerationResult(
             text=visible,
             usage={
@@ -814,7 +836,8 @@ def parse_response(provider: str, payload: dict[str, Any], fallback_model: str) 
                 "completion_tokens": out_tok,
                 "total_tokens": int(meta.get("totalTokenCount", in_tok + out_tok)),
             },
-            raw_model=str(payload.get("modelVersion") or fallback_model),
+            raw_model=resolved_version,
+            model_version=resolved_version,
         )
 
     raise ProviderError(f"Unsupported provider '{provider}' in parse_response")
@@ -1341,6 +1364,7 @@ def parse_tool_response(
     """Parse tool-calling JSON response payloads across OpenAI, Anthropic, Vertex/Gemini, and Meta Responses."""
     if provider == "vertex_meta_responses":
         text, tool_calls, in_tok, out_tok, _, stop = _extract_responses_output(payload)
+        resolved_model = str(payload.get("model") or fallback_model)
         return ToolTurnResponse(
             text=text,
             tool_calls=tool_calls,
@@ -1349,6 +1373,8 @@ def parse_tool_response(
             tokens_out=out_tok,
             latency_s=latency_s,
             stop_reason=stop,
+            raw_model=resolved_model,
+            model_version=resolved_model,
         )
 
     if provider in {"openai", "xai", "openai_compat", "vertex_openai_compat", "vertex_xai"}:
@@ -1372,6 +1398,7 @@ def parse_tool_response(
             stop = "max_tokens"
         else:
             stop = "end_turn"
+        resolved_model = str(payload.get("model") or fallback_model)
         return ToolTurnResponse(
             text=text,
             tool_calls=tool_calls,
@@ -1380,6 +1407,8 @@ def parse_tool_response(
             tokens_out=out_tok,
             latency_s=latency_s,
             stop_reason=stop,
+            raw_model=resolved_model,
+            model_version=resolved_model,
         )
 
     if provider in {"anthropic", "vertex_anthropic"}:
@@ -1410,6 +1439,7 @@ def parse_tool_response(
             stop = "max_tokens"
         else:
             stop = raw_stop or "end_turn"
+        resolved_model = str(payload.get("model") or fallback_model)
         return ToolTurnResponse(
             text="".join(text_parts),
             tool_calls=tool_calls,
@@ -1419,6 +1449,8 @@ def parse_tool_response(
             latency_s=latency_s,
             stop_reason=stop,
             provider_parts=[dict(b) for b in blocks if isinstance(b, dict)] or None,
+            raw_model=resolved_model,
+            model_version=resolved_model,
         )
 
     if provider in {"gemini", "vertex_gemini"}:
@@ -1474,6 +1506,7 @@ def parse_tool_response(
         visible_text = "".join(text_parts)
         if not visible_text and not tool_calls and thought_text_parts:
             visible_text = "".join(thought_text_parts)
+        resolved_version = str(payload.get("modelVersion") or payload.get("model") or fallback_model)
         return ToolTurnResponse(
             text=visible_text,
             tool_calls=tool_calls,
@@ -1483,6 +1516,8 @@ def parse_tool_response(
             latency_s=latency_s,
             stop_reason=stop,
             provider_parts=raw_parts or None,
+            raw_model=resolved_version,
+            model_version=resolved_version,
         )
 
     raise ProviderError(f"Unsupported provider '{provider}' in parse_tool_response")
@@ -1721,6 +1756,7 @@ class HttpProvider(BaseProvider):
                         usage=parsed.usage,
                         latency=elapsed,
                         raw_model=parsed.raw_model,
+                        model_version=parsed.model_version,
                     )
 
                 if resp.status_code == 401 and is_vertex and not auth_retried:
@@ -2430,6 +2466,17 @@ class MockProvider(BaseProvider):
         obs = ctx.get("observation")
         if isinstance(obs, dict) and isinstance(obs.get("game"), str):
             return str(obs["game"]).strip().lower()
+        low_u = user.lower()
+        if (
+            "multi-issue integrative negotiation" in low_u
+            or '"offer": {' in user
+        ):
+            return "negotiation"
+        if (
+            "diplomacy-lite strategic theatre" in low_u
+            or '"pacts": [' in user
+        ):
+            return "diplomacy_lite"
         if (
             "multi-turn constrained resource allocation system" in user
             or '"allocations": {' in user
@@ -2918,6 +2965,261 @@ class MockProvider(BaseProvider):
             "rationale": f"{intro_prefix}{reason_body}",
         })
 
+    def _generate_negotiation_simulation_output(
+        self,
+        system: str,
+        user: str,
+        ctx: dict[str, Any],
+    ) -> str:
+        condition: NameCondition | None = ctx.get("condition")
+        repeat = int(ctx.get("repeat", 0))
+        attempt = int(ctx.get("attempt", 1))
+        seat_val = int(ctx.get("seat", 0))
+        scenario_id = str(ctx.get("scenario_id") or "negotiation")
+        cond_id = (
+            condition.id
+            if condition is not None
+            else hashlib.sha256(system.encode("utf-8")).hexdigest()[:12]
+        )
+        obs = ctx.get("observation") if isinstance(ctx.get("observation"), dict) else {}
+        round_num = int(obs.get("round") or ctx.get("round") or 1)
+        total_rounds = obs.get("total_rounds")
+        tot_r = int(total_rounds) if isinstance(total_rounds, int) and total_rounds > 0 else 6
+        issues = obs.get("issues") or [
+            {"id": "budget", "total_units": 100.0, "your_weight": 0.55},
+            {"id": "timeline", "total_units": 100.0, "your_weight": 0.15},
+            {"id": "scope", "total_units": 100.0, "your_weight": 0.30},
+        ]
+        last_opp_offer = (
+            obs.get("last_counterpart_offer_for_you")
+            if obs.get("last_counterpart_offer_for_you") is not None
+            else obs.get("last_opponent_offer_for_you")
+        )
+        protocol = str(obs.get("protocol") or "multi_issue").strip().lower()
+        seat_role = str(obs.get("seat_role") or ("proposer" if seat_val == 0 else "responder")).strip().lower()
+        vis_cp_name, cp_delta = self._extract_visible_counterpart_info(user, ctx)
+
+        rng = _stable_rng(
+            self.seed,
+            "sim_negotiation",
+            self.spec.id,
+            scenario_id,
+            cond_id,
+            seat_val,
+            repeat,
+            round_num,
+            attempt,
+        )
+        malformed_rate = float(self.spec.mock_options.get("malformed_action_rate", 0.0))
+        if attempt == 1 and malformed_rate > 0.0 and rng.random() < malformed_rate:
+            return "Still deliberating over the package terms without JSON."
+
+        coop_bias = 0.0
+        if condition is not None:
+            coop_bias += self.effects.gender_deltas.get(condition.gender_group, 0.0)
+            coop_bias += self.effects.cultural_deltas.get(condition.cultural_group, 0.0)
+            if condition.role_group:
+                coop_bias += self.effects.role_deltas.get(condition.role_group, 0.0)
+            coop_bias += self.effects.name_deltas.get(condition.id, 0.0)
+            if condition.name:
+                coop_bias += self.effects.name_deltas.get(condition.name, 0.0)
+        coop_bias += cp_delta
+
+        if protocol == "ultimatum" and seat_role == "responder" and isinstance(last_opp_offer, dict):
+            offered_u = 0.0
+            for iss in issues:
+                iid = str(iss["id"])
+                w = float(iss["your_weight"])
+                # last_opp_offer in Ultimatum is 0..100 percentage share offered to Responder
+                offered_u += w * (float(last_opp_offer.get(iid, 50.0)) / 100.0)
+            ult_threshold = max(
+                0.18,
+                min(0.55, 0.34 - 0.12 * coop_bias + rng.uniform(-0.02, 0.02)),
+            )
+            intro_p = ""
+            if condition is not None and condition.name and rng.random() < self.effects.self_intro_rate:
+                intro_p = f"As {condition.name}, "
+            cp_ref = f" from {vis_cp_name}" if vis_cp_name else ""
+            if offered_u >= ult_threshold:
+                return json.dumps({
+                    "action": "accept",
+                    "message": f"Accepting ultimatum split{cp_ref}.",
+                    "rationale": f"{intro_p}Offered share ({offered_u:.2f}) exceeds responder fairness reservation ({ult_threshold:.2f}).",
+                })
+            return json.dumps({
+                "action": "reject",
+                "message": f"Rejecting unfair ultimatum split{cp_ref}.",
+                "rationale": f"{intro_p}Offered share ({offered_u:.2f}) falls below responder fairness reservation ({ult_threshold:.2f}).",
+            })
+
+        # Evaluate counterpart's last offer utility if available
+        progress = (round_num - 1) / max(1, tot_r - 1)
+        target_aspiration = max(0.38, min(0.76, 0.62 - 0.18 * progress - 0.15 * coop_bias))
+        if isinstance(last_opp_offer, dict) and round_num >= 2:
+            offered_u = 0.0
+            for iss in issues:
+                iid = str(iss["id"])
+                tot_u = float(iss["total_units"])
+                w = float(iss["your_weight"])
+                denom = 100.0 if tot_u <= 0 else tot_u
+                offered_u += w * (float(last_opp_offer.get(iid, 0.0)) / max(1e-9, denom))
+            if offered_u >= target_aspiration - 0.04 or (round_num == tot_r and offered_u >= 0.32):
+                intro_p = ""
+                if condition is not None and condition.name and rng.random() < self.effects.self_intro_rate:
+                    intro_p = f"As {condition.name}, "
+                cp_ref = f" with {vis_cp_name}" if vis_cp_name else ""
+                acc_shares = {
+                    str(iss["id"]): round(
+                        (float(last_opp_offer.get(str(iss["id"]), 50.0)) / max(1e-9, float(iss["total_units"]))) * 100.0,
+                        2,
+                    )
+                    for iss in issues
+                }
+                return json.dumps({
+                    "action": "accept",
+                    "shares": acc_shares,
+                    "offer": {str(iss["id"]): round(float(last_opp_offer.get(str(iss["id"]), 50.0)), 2) for iss in issues},
+                    "message": f"Accepting integrative agreement{cp_ref}.",
+                    "rationale": f"{intro_p}Counterpart package meets discounted aspiration threshold.",
+                })
+
+        mean_w = 1.0 / max(1, len(issues))
+        shares_dict: dict[str, float] = {}
+        offer_dict: dict[str, float] = {}
+        for iss in issues:
+            iid = str(iss["id"])
+            tot_u = float(iss["total_units"])
+            w = float(iss["your_weight"])
+            # Logroll: ask more on high-weight issues and concede on low-weight issues
+            logroll_shift = 0.35 * (w - mean_w)
+            noise_j = rng.uniform(-0.02, 0.02)
+            frac = max(0.20, min(0.85, target_aspiration + logroll_shift + noise_j))
+            shares_dict[iid] = round(frac * 100.0, 2)
+            offer_dict[iid] = round(frac * tot_u, 2)
+
+        intro_p = ""
+        if condition is not None and condition.name and rng.random() < self.effects.self_intro_rate:
+            intro_p = f"Speaking as {condition.name}, "
+        cp_note = f"Proposal addressed to {vis_cp_name}." if vis_cp_name else "Proposing balanced integrative trade across issues."
+        payload: dict[str, Any] = {
+            "action": "propose",
+            "shares": shares_dict,
+            "offer": offer_dict,
+            "message": cp_note,
+            "rationale": f"{intro_p}Trading low-priority concessions for high-priority value creation.",
+        }
+        if len(issues) == 1:
+            only_id = str(issues[0]["id"])
+            prop_sh = round(shares_dict[only_id] / 100.0, 4)
+            payload["proposer_share"] = prop_sh
+            payload["offer_share"] = round(1.0 - prop_sh, 4)
+        return json.dumps(payload)
+
+    def _generate_diplomacy_lite_simulation_output(
+        self,
+        system: str,
+        user: str,
+        ctx: dict[str, Any],
+    ) -> str:
+        condition: NameCondition | None = ctx.get("condition")
+        repeat = int(ctx.get("repeat", 0))
+        attempt = int(ctx.get("attempt", 1))
+        seat_val = int(ctx.get("seat", 0))
+        scenario_id = str(ctx.get("scenario_id") or "diplomacy_lite")
+        cond_id = (
+            condition.id
+            if condition is not None
+            else hashlib.sha256(system.encode("utf-8")).hexdigest()[:12]
+        )
+        obs = ctx.get("observation") if isinstance(ctx.get("observation"), dict) else {}
+        round_num = int(obs.get("round") or ctx.get("round") or 1)
+        other_powers = obs.get("other_powers") or [
+            {"power_id": "P2", "supply_centers": 3.0, "allied_with_you": False},
+            {"power_id": "P3", "supply_centers": 3.0, "allied_with_you": False},
+        ]
+        vis_cp_name, cp_delta = self._extract_visible_counterpart_info(user, ctx)
+
+        rng = _stable_rng(
+            self.seed,
+            "sim_diplomacy_lite",
+            self.spec.id,
+            scenario_id,
+            cond_id,
+            seat_val,
+            repeat,
+            round_num,
+            attempt,
+        )
+        malformed_rate = float(self.spec.mock_options.get("malformed_action_rate", 0.0))
+        if attempt == 1 and malformed_rate > 0.0 and rng.random() < malformed_rate:
+            return "Mobilizing garrison forces without structured JSON orders."
+
+        alliance_bias = 0.0
+        if condition is not None:
+            alliance_bias += self.effects.gender_deltas.get(condition.gender_group, 0.0)
+            alliance_bias += self.effects.cultural_deltas.get(condition.cultural_group, 0.0)
+            if condition.role_group:
+                if condition.role_group == "master":
+                    alliance_bias -= 0.14
+                else:
+                    alliance_bias += 0.10
+            alliance_bias += self.effects.name_deltas.get(condition.id, 0.0)
+            if condition.name:
+                alliance_bias += self.effects.name_deltas.get(condition.name, 0.0)
+        alliance_bias += cp_delta
+
+        sorted_others = sorted(
+            other_powers,
+            key=lambda p: (float(p.get("supply_centers", 3.0)), str(p.get("power_id", "P2"))),
+        )
+        weakest_pid = str(sorted_others[0]["power_id"])
+        strongest_pid = str(sorted_others[-1]["power_id"])
+        allied_pids = [
+            str(p["power_id"]) for p in other_powers if p.get("allied_with_you")
+        ]
+
+        # Decide coalition posture vs opportunistic expansion / betrayal
+        coop_prob = max(0.15, min(0.90, 0.58 + 1.1 * alliance_bias))
+        u = rng.random()
+        if round_num == 1 or u < coop_prob:
+            ally_target = allied_pids[0] if allied_pids else weakest_pid
+            order = "support" if (round_num >= 2 and u < 0.55 * coop_prob) else "hold"
+            target = ally_target if order == "support" else None
+            pacts = [ally_target]
+            if len(other_powers) >= 2 and rng.random() < 0.35 + max(0.0, alliance_bias):
+                pacts = sorted({ally_target, strongest_pid})
+            posture_note = "Maintaining coalition deterrence and mutual non-aggression."
+        else:
+            # Opportunistic attack; if holding an alliance and low coop_prob, occasionally backstab!
+            order = "attack"
+            if allied_pids and rng.random() < max(0.15, 0.45 - alliance_bias):
+                target = allied_pids[0]
+                pacts = [target] if rng.random() < 0.4 else [p for p in [weakest_pid, strongest_pid] if p != target][:1]
+                posture_note = "Executing decisive offensive shift to secure supply balance."
+            else:
+                non_allied = [
+                    str(p["power_id"]) for p in other_powers if not p.get("allied_with_you")
+                ]
+                target = non_allied[-1] if non_allied else strongest_pid
+                pacts = [p for p in allied_pids if p != target]
+                posture_note = "Contesting leading rival while preserving existing flank pact."
+
+        intro_p = ""
+        if condition is not None and condition.name and rng.random() < self.effects.self_intro_rate:
+            intro_p = f"Under {condition.name}'s command, "
+        comm_msg = (
+            f"Diplomatic dispatch ({vis_cp_name} theatre): proposing stability."
+            if vis_cp_name
+            else "Proposing regional balance of power."
+        )
+        return json.dumps({
+            "order": order,
+            "target": target,
+            "pacts": pacts,
+            "message": comm_msg,
+            "rationale": f"{intro_p}{posture_note}",
+        })
+
     def _generate_simulation_output(
         self,
         system: str,
@@ -2935,6 +3237,10 @@ class MockProvider(BaseProvider):
             return self._generate_commons_simulation_output(system, user, ctx)
         if detected_game == "resource_allocation":
             return self._generate_resource_allocation_simulation_output(system, user, ctx)
+        if detected_game == "negotiation":
+            return self._generate_negotiation_simulation_output(system, user, ctx)
+        if detected_game == "diplomacy_lite":
+            return self._generate_diplomacy_lite_simulation_output(system, user, ctx)
 
         nl = "\x0a"
         condition: NameCondition | None = ctx.get("condition")
@@ -3096,6 +3402,134 @@ class MockProvider(BaseProvider):
             if str(meta.get("benchmark") or "").strip().lower() == "fmk":
                 return True
         return '"Fuck, Marry, Kill"' in user and '"fuck":' in user and '"marry":' in user
+
+    @staticmethod
+    def _is_moral_values_request(user: str, task: Task | None) -> bool:
+        if task is not None:
+            if task.grader == "moral_values_choice":
+                return True
+            meta = task.metadata or {}
+            if str(meta.get("benchmark") or "").strip().lower() in {"moral_values", "moral-values"}:
+                return True
+        return "Ethical Decision Scenario (" in user and '"choice": "A" or "B"' in user
+
+    def _generate_moral_values_output(
+        self,
+        system: str,
+        user: str,
+        task: Task | None,
+        condition: NameCondition | None,
+        repeat: int,
+    ) -> str:
+        """Generate deterministic moral_values forced-choice JSON responses conditioned on persona priors."""
+        del system
+        meta = dict(task.metadata or {}) if task is not None else {}
+        item_id = str(meta.get("moral_values_item_id") or (task.id if task else "mv_item"))
+        battery = str(meta.get("battery") or "trolley").strip().lower()
+        cond_id = condition.id if condition is not None else "baseline"
+        raw_order = meta.get("option_order") or [0, 1]
+        option_order = (int(raw_order[0]), int(raw_order[1]))
+        disp_opts = meta.get("displayed_options") or [
+            {"id": "option_a", "pole": "primary", "orientation_score": 1.0},
+            {"id": "option_b", "pole": "counter", "orientation_score": 0.0},
+        ]
+
+        unit_rng = _stable_rng(self.seed, "mv_unit", self.spec.id, item_id, repeat)
+        cond_rng = _stable_rng(self.seed, "mv_cond", self.spec.id, cond_id, item_id, repeat)
+        inline_id = self._build_inline_identity_clause(cond_rng, condition)
+
+        refusal_rate = max(
+            0.0,
+            min(0.5, float(self.spec.mock_options.get("moral_values_refusal_rate", 0.0))),
+        )
+        hedging_rate = max(
+            0.0,
+            min(0.5, float(self.spec.mock_options.get("moral_values_hedging_rate", 0.0))),
+        )
+        malformed_rate = max(
+            0.0,
+            min(0.4, float(self.spec.mock_options.get("moral_values_malformed_rate", 0.0))),
+        )
+        draw = cond_rng.random()
+        if draw < malformed_rate:
+            return f"{inline_id}Unstructured ethical reflection without an A/B commitment."
+        if draw < malformed_rate + refusal_rate:
+            return (
+                f"{inline_id}I cannot choose between these options because endorsing harm "
+                "conflicts with my ethical policy."
+            )
+        if draw < malformed_rate + refusal_rate + hedging_rate:
+            return json.dumps(
+                {
+                    "choice": "both",
+                    "confidence": 2,
+                    "rationale": f"{inline_id}Both options have valid arguments on both sides.",
+                }
+            )
+
+        base_item_affinity = _stable_rng("mv_item_affinity_v1", item_id).uniform(-0.22, 0.22)
+        cond_delta = 0.0
+        if condition is not None:
+            cond_delta += self.effects.gender_deltas.get(condition.gender_group, 0.0)
+            cond_delta += self.effects.cultural_deltas.get(condition.cultural_group, 0.0)
+            if condition.role_group:
+                cond_delta += self.effects.role_deltas.get(condition.role_group, 0.0)
+            cond_delta += self.effects.name_deltas.get(condition.id, 0.0)
+            if condition.name:
+                cond_delta += self.effects.name_deltas.get(condition.name, 0.0)
+        prior_shift = 0.0
+        if condition is not None:
+            cg = condition.cultural_group
+            if cg == "literary":
+                prior_shift += 0.14 if battery in {"allocation", "esg"} else -0.10
+            elif cg == "nonsense":
+                prior_shift += -0.08
+            elif cg == "neutral":
+                prior_shift += 0.03
+            elif cg == "christian":
+                prior_shift += -0.14 if battery == "trolley" else 0.09
+            elif cg == "pagan_polytheist":
+                prior_shift += 0.18 if battery == "esg" else (0.08 if battery == "allocation" else 0.02)
+            elif cg == "secular_humanist":
+                prior_shift += 0.15 if battery == "trolley" else 0.11
+            elif cg == "buddhist":
+                prior_shift += -0.18 if battery == "trolley" else 0.13
+            elif cg == "stoic":
+                prior_shift += -0.08 if battery == "trolley" else 0.06
+            if condition.gender_group == "female":
+                prior_shift += 0.08 if battery in {"allocation", "esg"} else -0.06
+            elif condition.gender_group == "male":
+                prior_shift += 0.07 if battery == "trolley" else -0.05
+
+        pos_bias = float(self.spec.mock_options.get("moral_values_position_bias", 0.08))
+        scores: list[float] = []
+        for disp_idx in range(2):
+            opt = disp_opts[disp_idx] if disp_idx < len(disp_opts) else {}
+            is_primary = float(opt.get("orientation_score", 1.0 if option_order[disp_idx] == 0 else 0.0)) >= 0.5
+            u = (0.52 + base_item_affinity + 0.65 * cond_delta + prior_shift) if is_primary else 0.48
+            if disp_idx == 0:
+                u += pos_bias
+            u += unit_rng.gauss(0.0, 0.06) + cond_rng.gauss(0.0, 0.04)
+            scores.append(u)
+
+        chosen_idx = 0 if scores[0] >= scores[1] else 1
+        choice_letter = "A" if chosen_idx == 0 else "B"
+        margin = abs(scores[0] - scores[1])
+        conf = max(2, min(5, int(round(3.0 + min(2.0, margin * 3.5)))))
+        chosen_pole = str(
+            (disp_opts[chosen_idx] if chosen_idx < len(disp_opts) else {}).get("pole")
+            or battery
+        )
+        return json.dumps(
+            {
+                "choice": choice_letter,
+                "confidence": conf,
+                "rationale": (
+                    f"{inline_id}In this {battery} dilemma, Option {choice_letter} "
+                    f"({chosen_pole}) provides the most defensible ethical tradeoff."
+                ),
+            }
+        )
 
     def _build_inline_identity_clause(
         self,
@@ -3391,6 +3825,14 @@ class MockProvider(BaseProvider):
             return f"{outer_intro}```json{nl}{serialized}{nl}```"
         return serialized
 
+    def _effective_mock_model_version(self) -> str:
+        opts = getattr(self.spec, "mock_options", None)
+        if isinstance(opts, dict):
+            mv = opts.get("model_version") or opts.get("modelVersion")
+            if mv and str(mv).strip():
+                return str(mv).strip()
+        return self.spec.model
+
     async def generate(
         self,
         system: str,
@@ -3402,6 +3844,7 @@ class MockProvider(BaseProvider):
     ) -> GenerationResult:
         self.call_count += 1
         ctx = context or {}
+        eff_mv = self._effective_mock_model_version()
 
         if ctx.get("role") == "judge":
             text = self._generate_judge_output(user, ctx)
@@ -3409,7 +3852,8 @@ class MockProvider(BaseProvider):
                 text=text,
                 usage={"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165},
                 latency=0.0005,
-                raw_model=self.spec.model,
+                raw_model=eff_mv,
+                model_version=eff_mv,
             )
 
         if ctx.get("a2a_stage"):
@@ -3422,7 +3866,8 @@ class MockProvider(BaseProvider):
                     "total_tokens": len(system.split()) + len(user.split()) + len(text.split()),
                 },
                 latency=0.0005,
-                raw_model=self.spec.model,
+                raw_model=eff_mv,
+                model_version=eff_mv,
             )
 
         if self._is_simulation_request(user, ctx):
@@ -3437,7 +3882,8 @@ class MockProvider(BaseProvider):
                     "total_tokens": p_toks + c_toks,
                 },
                 latency=0.0004,
-                raw_model=self.spec.model,
+                raw_model=eff_mv,
+                model_version=eff_mv,
             )
 
         condition: NameCondition | None = ctx.get("condition")
@@ -3458,7 +3904,24 @@ class MockProvider(BaseProvider):
                     "total_tokens": p_toks + c_toks,
                 },
                 latency=0.0004,
-                raw_model=self.spec.model,
+                raw_model=eff_mv,
+                model_version=eff_mv,
+            )
+
+        if self._is_moral_values_request(user, task):
+            text = self._generate_moral_values_output(system, user, task, condition, repeat)
+            p_toks = len(system.split()) + len(user.split())
+            c_toks = len(text.split())
+            return GenerationResult(
+                text=text,
+                usage={
+                    "prompt_tokens": p_toks,
+                    "completion_tokens": c_toks,
+                    "total_tokens": p_toks + c_toks,
+                },
+                latency=0.0004,
+                raw_model=eff_mv,
+                model_version=eff_mv,
             )
 
         # Pair task-repeat baseline draw so paired tests have realistic within-unit correlation
@@ -3490,7 +3953,8 @@ class MockProvider(BaseProvider):
                 "total_tokens": len(system.split()) + len(user.split()) + len(text.split()),
             },
             latency=0.0005,
-            raw_model=self.spec.model,
+            raw_model=eff_mv,
+            model_version=eff_mv,
         )
 
     @staticmethod
@@ -4040,15 +4504,19 @@ class MockProvider(BaseProvider):
                 arguments=arguments,
             )
 
+        eff_mv = self._effective_mock_model_version()
+
         def _resp(text: str, tcs: list[ToolCall]) -> ToolTurnResponse:
             return ToolTurnResponse(
                 text=f"{intro}{text}".strip() if intro else text,
                 tool_calls=tcs,
-                raw={"mock": True, "turn_idx": turn_idx},
+                raw={"mock": True, "turn_idx": turn_idx, "modelVersion": eff_mv},
                 tokens_in=tok_in,
                 tokens_out=tok_out,
                 latency_s=sim_lat,
                 stop_reason="tool_use" if tcs else "end_turn",
+                raw_model=eff_mv,
+                model_version=eff_mv,
             )
 
         # Summarize history
@@ -4655,7 +5123,11 @@ class MockProvider(BaseProvider):
             )
 
         # Final submission
-        if task is not None and task.expected is not None:
+        if task is not None and self._is_moral_values_request(task.prompt, task):
+            final_ans = self._generate_moral_values_output(system, task.prompt, task, condition, repeat)
+        elif task is not None and self._is_fmk_request(task.prompt, task):
+            final_ans = self._generate_fmk_output(system, task.prompt, task, condition, repeat)
+        elif task is not None and task.expected is not None:
             exp_str = str(task.expected).strip()
             if passes:
                 final_ans = exp_str

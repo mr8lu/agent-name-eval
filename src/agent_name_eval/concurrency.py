@@ -358,6 +358,8 @@ class ConcurrencyController:
         self.provider_in_flight: dict[str, int] = defaultdict(int)
         self.peak_provider_in_flight: dict[str, int] = defaultdict(int)
         self.provider_completed_calls: dict[str, int] = defaultdict(int)
+        self.model_api_succeeded: dict[str, int] = defaultdict(int)
+        self.model_api_failed: dict[str, int] = defaultdict(int)
 
         self.simulation_enabled: bool = False
         self.simulation_matches_expected: int = 0
@@ -624,6 +626,44 @@ class ConcurrencyController:
     def record_failure(self, count: int = 1) -> None:
         self.failed_count += max(0, int(count))
         self.maybe_flush_telemetry()
+
+    def record_model_api_call(self, model_name: str, *, succeeded: bool) -> None:
+        key = str(model_name or "unknown").strip() or "unknown"
+        if succeeded:
+            self.model_api_succeeded[key] += 1
+        else:
+            self.model_api_failed[key] += 1
+
+    def api_call_counts_snapshot(
+        self, requested_models: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        ordered_models: list[str] = []
+        for m in requested_models:
+            ms = str(m or "").strip()
+            if ms and ms not in ordered_models:
+                ordered_models.append(ms)
+        for m in sorted(set(self.model_api_succeeded) | set(self.model_api_failed)):
+            if m not in ordered_models:
+                ordered_models.append(m)
+        per_model: dict[str, dict[str, int]] = {}
+        total_succ = 0
+        total_fail = 0
+        for m in ordered_models:
+            s_cnt = int(self.model_api_succeeded.get(m, 0))
+            f_cnt = int(self.model_api_failed.get(m, 0))
+            per_model[m] = {
+                "total": s_cnt + f_cnt,
+                "succeeded": s_cnt,
+                "failed": f_cnt,
+            }
+            total_succ += s_cnt
+            total_fail += f_cnt
+        return {
+            "total": total_succ + total_fail,
+            "succeeded": total_succ,
+            "failed": total_fail,
+            "per_model": per_model,
+        }
 
     def snapshot(self, *, status: str = "running") -> dict[str, Any]:
         """Build a JSON-serializable snapshot of live or final concurrency and throughput telemetry."""
@@ -1123,15 +1163,22 @@ class ManagedProvider:
             if self.uses_http_hooks:
                 token = ACTIVE_REQUEST_HOOKS.set(self._make_hooks())
                 try:
-                    return await self._inner.generate(
+                    res = await self._inner.generate(
                         system,
                         user,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         context=context,
                     )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self._controller.record_model_api_call(self.spec.model, succeeded=False)
+                    raise
                 finally:
                     ACTIVE_REQUEST_HOOKS.reset(token)
+                self._controller.record_model_api_call(self.spec.model, succeeded=True)
+                return res
 
             await self._controller.wait_for_rps(self.spec.provider)
             try:
@@ -1142,10 +1189,14 @@ class ManagedProvider:
                     max_tokens=max_tokens,
                     context=context,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
+                self._controller.record_model_api_call(self.spec.model, succeeded=False)
                 if "429" in str(exc):
                     self._controller.record_throttle(self._role, self.spec)
                 raise
+            self._controller.record_model_api_call(self.spec.model, succeeded=True)
             self._controller.record_success(self._role, self.spec)
             return res
 
@@ -1162,7 +1213,7 @@ class ManagedProvider:
             if self.uses_http_hooks:
                 token = ACTIVE_REQUEST_HOOKS.set(self._make_hooks())
                 try:
-                    return await self._inner.generate_with_tools(
+                    res = await self._inner.generate_with_tools(
                         messages,
                         tools,
                         system_prompt=system_prompt,
@@ -1170,8 +1221,15 @@ class ManagedProvider:
                         max_tokens=max_tokens,
                         **kwargs,
                     )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self._controller.record_model_api_call(self.spec.model, succeeded=False)
+                    raise
                 finally:
                     ACTIVE_REQUEST_HOOKS.reset(token)
+                self._controller.record_model_api_call(self.spec.model, succeeded=True)
+                return res
 
             await self._controller.wait_for_rps(self.spec.provider)
             try:
@@ -1183,10 +1241,14 @@ class ManagedProvider:
                     max_tokens=max_tokens,
                     **kwargs,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
+                self._controller.record_model_api_call(self.spec.model, succeeded=False)
                 if "429" in str(exc):
                     self._controller.record_throttle(self._role, self.spec)
                 raise
+            self._controller.record_model_api_call(self.spec.model, succeeded=True)
             self._controller.record_success(self._role, self.spec)
             return res
 

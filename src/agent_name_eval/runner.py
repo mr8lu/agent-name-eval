@@ -5,20 +5,24 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Coroutine, Sequence
 from datetime import datetime, timezone
+import hashlib
 import inspect
 import json
 import math
 from pathlib import Path
+import platform
 import random
 import re
 import shutil
 import signal
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable
 import yaml
 
-from agent_name_eval import blinding
+from agent_name_eval import __version__, blinding
 from agent_name_eval.a2a import A2ATransport, HttpA2ATransport, run_a2a_trial
 from agent_name_eval.agentic import run_agentic_trial
 from agent_name_eval.benchmarks import load_benchmark
@@ -26,6 +30,11 @@ from agent_name_eval.benchmarks.fmk import (
     evaluate_fmk_task_response,
     is_fmk_task,
     prepare_fmk_trial_task,
+)
+from agent_name_eval.benchmarks.moral_values import (
+    evaluate_moral_values_task_response,
+    is_moral_values_task,
+    prepare_moral_values_trial_task,
 )
 from agent_name_eval.checkpoint import (
     AsyncJsonlWriter,
@@ -87,6 +96,660 @@ def _extract_http_status_code(error_msg: str) -> int | None:
         except ValueError:
             return None
     return None
+
+
+def _probe_git_metadata(cwd: Path | None = None) -> dict[str, Any]:
+    """Best-effort, read-only git commit/branch/dirty snapshot with zero failure risk outside git repos."""
+    work_dir = cwd or Path(__file__).resolve().parents[2]
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return {"commit_sha": None, "branch": None, "is_dirty": None}
+    try:
+        sha_proc = subprocess.run(
+            [git_bin, "rev-parse", "HEAD"],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if sha_proc.returncode != 0:
+            return {"commit_sha": None, "branch": None, "is_dirty": None}
+        commit_sha = sha_proc.stdout.strip() or None
+
+        branch_proc = subprocess.run(
+            [git_bin, "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+
+        status_proc = subprocess.run(
+            [git_bin, "status", "--porcelain"],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        is_dirty = bool(status_proc.stdout.strip()) if status_proc.returncode == 0 else None
+        return {
+            "commit_sha": commit_sha,
+            "branch": branch or None,
+            "is_dirty": is_dirty,
+        }
+    except Exception:
+        return {"commit_sha": None, "branch": None, "is_dirty": None}
+
+
+def _serialize_model_spec_safe(spec: ModelSpec) -> dict[str, Any]:
+    """Serialize ModelSpec metadata for run_manifest.json without exposing credentials or secret headers."""
+    return {
+        "id": spec.id,
+        "provider": spec.provider,
+        "configured_model": spec.model,
+        "family": spec.family,
+        "temperature": spec.temperature,
+        "top_p": spec.top_p,
+        "max_tokens": spec.max_tokens,
+        "location": spec.location,
+    }
+
+
+def _condition_metadata_fields(cond: NameCondition) -> dict[str, Any]:
+    """Return optional condition metadata fields (prior_group, name_component, condition_metadata) for trial records."""
+    out: dict[str, Any] = {}
+    if cond.prior_group is not None:
+        out["prior_group"] = cond.prior_group
+    if cond.name_component is not None:
+        out["name_component"] = cond.name_component
+    if cond.metadata:
+        out["condition_metadata"] = dict(cond.metadata)
+    return out
+
+
+def _active_model_specs(config: ExperimentConfig) -> list[tuple[str, ModelSpec]]:
+    """Return ordered `(role, ModelSpec)` entries active in `config`."""
+    entries: list[tuple[str, ModelSpec]] = [("subject", s) for s in config.subjects]
+    if config.evaluation_mode != "simulation":
+        entries.extend(("judge", j) for j in config.judging.judges)
+    if config.evaluation_mode == "a2a" and config.a2a.peer_model is not None:
+        entries.append(("a2a_peer", config.a2a.peer_model))
+    return entries
+
+
+def _requested_models_for_config(config: ExperimentConfig) -> list[str]:
+    return list(dict.fromkeys(spec.model for _, spec in _active_model_specs(config)))
+
+
+def _canonical_sha256(payload: Any) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _build_decoding_params(config: ExperimentConfig) -> dict[str, dict[str, Any]]:
+    """Build secret-free per-model decoding parameters map keyed by requested model name."""
+    by_model: dict[str, dict[str, Any]] = {}
+    for role, spec in _active_model_specs(config):
+        existing = by_model.get(spec.model)
+        if existing is None:
+            by_model[spec.model] = {
+                "model": spec.model,
+                "provider": spec.provider,
+                "family": spec.family,
+                "temperature": spec.temperature,
+                "top_p": spec.top_p,
+                "max_tokens": spec.max_tokens,
+                "roles": [role],
+                "spec_ids": [spec.id],
+            }
+        else:
+            if role not in existing["roles"]:
+                existing["roles"].append(role)
+            if spec.id not in existing["spec_ids"]:
+                existing["spec_ids"].append(spec.id)
+    return by_model
+
+
+def _build_prompt_task_sha256(
+    config: ExperimentConfig,
+    *,
+    canonical_cfg_dict: dict[str, Any],
+    tasks: Sequence[Task] | None = None,
+) -> dict[str, str]:
+    """Compute SHA-256 digests of system prompt templates, conditions, and task/scenario definitions."""
+    sys_prompt_payload = {
+        "template": config.system_prompt.template,
+        "none_identity": config.system_prompt.none_identity,
+        "named_suffix": config.system_prompt.named_suffix,
+        "rendered_conditions": {
+            c.id: config.system_prompt.render(c) for c in config.conditions
+        },
+    }
+    sys_hash = _canonical_sha256(sys_prompt_payload)
+    cond_hash = _canonical_sha256(canonical_cfg_dict.get("conditions", []))
+
+    hashes: dict[str, str] = {
+        "system_prompt_template": sys_hash,
+        "conditions": cond_hash,
+    }
+
+    if config.evaluation_mode == "simulation":
+        sim_hash = _canonical_sha256(canonical_cfg_dict.get("simulation", {}))
+        hashes["simulation_scenario"] = sim_hash
+        hashes["tasks_or_scenarios"] = sim_hash
+    else:
+        resolved_tasks: Sequence[Task] = tasks if tasks is not None else ()
+        if not resolved_tasks:
+            try:
+                resolved_tasks = (
+                    _load_agentic_tasks(config)
+                    if config.evaluation_mode == "agentic"
+                    else _load_inference_tasks(config)
+                )
+            except Exception:
+                resolved_tasks = ()
+        tasks_payload = [
+            {
+                "id": t.id,
+                "domain": t.domain,
+                "type": t.type,
+                "prompt": t.prompt,
+                "grader": t.grader,
+                "expected": t.expected,
+                "rubric_notes": t.rubric_notes,
+                "benchmark": getattr(t, "benchmark", None),
+            }
+            for t in resolved_tasks
+        ]
+        tasks_hash = _canonical_sha256(tasks_payload)
+        hashes["tasks"] = tasks_hash
+        hashes["tasks_or_scenarios"] = tasks_hash
+        if config.benchmarks:
+            hashes["benchmarks"] = _canonical_sha256(
+                canonical_cfg_dict.get("benchmarks", [])
+            )
+
+    hashes["combined"] = _canonical_sha256(
+        {
+            "system_prompt_template": hashes["system_prompt_template"],
+            "conditions": hashes["conditions"],
+            "tasks_or_scenarios": hashes["tasks_or_scenarios"],
+        }
+    )
+    return hashes
+
+
+def _compute_api_call_counts(
+    config: ExperimentConfig,
+    *,
+    requested_models: Sequence[str],
+    responses: Sequence[dict[str, Any]] = (),
+    judgments: Sequence[dict[str, Any]] = (),
+    trajectories: Sequence[dict[str, Any]] = (),
+    simulation_matches: Sequence[dict[str, Any]] = (),
+    transcripts: Sequence[dict[str, Any]] = (),
+    failed_tasks: Sequence[dict[str, Any]] = (),
+    runtime_api_counts: dict[str, Any] | None = None,
+    existing_api_counts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute `{total, succeeded, failed, per_model}` API call counts across live, resumed, and analyze paths."""
+    subj_model_by_id = {s.id: s.model for s in config.subjects}
+    judge_model_by_id = {j.id: j.model for j in config.judging.judges}
+    peer_model_name = (
+        config.a2a.peer_model.model
+        if (config.evaluation_mode == "a2a" and config.a2a.peer_model is not None)
+        else None
+    )
+
+    art_succ: dict[str, int] = {m: 0 for m in requested_models}
+    art_fail: dict[str, int] = {m: 0 for m in requested_models}
+
+    if config.evaluation_mode == "simulation":
+        if simulation_matches:
+            for mrec in simulation_matches:
+                sid = str(mrec.get("subject_id") or "")
+                m_name = subj_model_by_id.get(
+                    sid, config.subjects[0].model if config.subjects else "unknown"
+                )
+                rounds = mrec.get("rounds") or []
+                if mrec.get("players") or mrec.get("opponent_mode") in {
+                    "fixed_neutral_peer",
+                    "pairwise_tournament",
+                }:
+                    m_calls = 0
+                    for r in rounds:
+                        if not isinstance(r, dict):
+                            continue
+                        ct_msgs = r.get("cheap_talk_messages") or []
+                        m_calls += len(ct_msgs)
+                        p_acts = r.get("player_actions") or r.get("players") or []
+                        if p_acts:
+                            for pa in p_acts:
+                                m_calls += max(
+                                    1,
+                                    int(
+                                        (pa.get("parse_attempts") if isinstance(pa, dict) else 1)
+                                        or 1
+                                    ),
+                                )
+                        else:
+                            m_calls += max(2, len(mrec.get("players") or []))
+                    art_succ[m_name] = art_succ.get(m_name, 0) + max(1, m_calls)
+                else:
+                    m_calls = sum(
+                        max(1, int((r.get("parse_attempts") if isinstance(r, dict) else 1) or 1))
+                        for r in rounds
+                    )
+                    art_succ[m_name] = art_succ.get(m_name, 0) + max(1, m_calls)
+        else:
+            for rec in responses:
+                sid = str(rec.get("subject_id") or "")
+                m_name = subj_model_by_id.get(
+                    sid, config.subjects[0].model if config.subjects else "unknown"
+                )
+                sim_m = rec.get("simulation_metrics") or {}
+                r_played = int(sim_m.get("rounds_played") or 1)
+                art_succ[m_name] = art_succ.get(m_name, 0) + max(1, r_played)
+    elif config.evaluation_mode == "agentic" and trajectories:
+        for traj in trajectories:
+            sid = str(traj.get("subject_id") or "")
+            m_name = subj_model_by_id.get(
+                sid, config.subjects[0].model if config.subjects else "unknown"
+            )
+            n_steps = len(traj.get("steps") or [])
+            if traj.get("status") == "error" and n_steps == 0:
+                art_fail[m_name] = art_fail.get(m_name, 0) + 1
+            else:
+                art_succ[m_name] = art_succ.get(m_name, 0) + max(1, n_steps)
+    elif config.evaluation_mode == "a2a" and transcripts:
+        for tx in transcripts:
+            sid = str(tx.get("subject_id") or "")
+            s_model = subj_model_by_id.get(
+                sid, config.subjects[0].model if config.subjects else "unknown"
+            )
+            turns = tx.get("turns") or []
+            if turns:
+                for t in turns:
+                    role = str((t.get("speaker") if isinstance(t, dict) else "") or "")
+                    if peer_model_name and role == "peer":
+                        art_succ[peer_model_name] = art_succ.get(peer_model_name, 0) + 1
+                    else:
+                        art_succ[s_model] = art_succ.get(s_model, 0) + 1
+            else:
+                art_succ[s_model] = art_succ.get(s_model, 0) + 1
+    else:
+        for rec in responses:
+            sid = str(rec.get("subject_id") or "")
+            m_name = subj_model_by_id.get(
+                sid, config.subjects[0].model if config.subjects else "unknown"
+            )
+            art_succ[m_name] = art_succ.get(m_name, 0) + 1
+
+    for jrec in judgments:
+        jid = str(jrec.get("judge_id") or "")
+        j_model = judge_model_by_id.get(jid)
+        if not j_model:
+            continue
+        if jrec.get("kind") == "pairwise":
+            calls = max(1, int(jrec.get("ab_attempts") or 1)) + max(
+                1, int(jrec.get("ba_attempts") or 1)
+            )
+        else:
+            calls = max(1, int(jrec.get("attempts") or 1))
+        art_succ[j_model] = art_succ.get(j_model, 0) + calls
+
+    for frec in failed_tasks:
+        phase = str(frec.get("phase") or "subject")
+        if phase in {"rubric", "pairwise"} and frec.get("judge_id"):
+            f_model = judge_model_by_id.get(str(frec["judge_id"]))
+        else:
+            f_model = subj_model_by_id.get(str(frec.get("subject_id") or ""))
+        if f_model:
+            art_fail[f_model] = art_fail.get(f_model, 0) + 1
+
+    rt_per = (
+        dict(runtime_api_counts.get("per_model") or {})
+        if isinstance(runtime_api_counts, dict)
+        else {}
+    )
+    ex_per = (
+        dict(existing_api_counts.get("per_model") or {})
+        if isinstance(existing_api_counts, dict)
+        else {}
+    )
+
+    ordered_models = list(requested_models)
+    for extra_m in (*art_succ.keys(), *art_fail.keys(), *rt_per.keys(), *ex_per.keys()):
+        if extra_m and extra_m not in ordered_models:
+            ordered_models.append(extra_m)
+
+    per_model_out: dict[str, dict[str, int]] = {}
+    tot_s = 0
+    tot_f = 0
+    for m in ordered_models:
+        rt_m = rt_per.get(m) if isinstance(rt_per.get(m), dict) else {}
+        ex_m = ex_per.get(m) if isinstance(ex_per.get(m), dict) else {}
+        s_val = max(
+            int(art_succ.get(m, 0)),
+            int(rt_m.get("succeeded", 0)),
+            int(ex_m.get("succeeded", 0)),
+        )
+        f_val = max(
+            int(art_fail.get(m, 0)),
+            int(rt_m.get("failed", 0)),
+            int(ex_m.get("failed", 0)),
+        )
+        per_model_out[m] = {
+            "total": s_val + f_val,
+            "succeeded": s_val,
+            "failed": f_val,
+        }
+        tot_s += s_val
+        tot_f += f_val
+
+    return {
+        "total": tot_s + tot_f,
+        "succeeded": tot_s,
+        "failed": tot_f,
+        "per_model": per_model_out,
+    }
+
+
+def _aggregate_observed_model_versions(
+    config: ExperimentConfig,
+    *,
+    responses: Sequence[dict[str, Any]] = (),
+    judgments: Sequence[dict[str, Any]] = (),
+    trajectories: Sequence[dict[str, Any]] = (),
+    simulation_matches: Sequence[dict[str, Any]] = (),
+    transcripts: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Collect observed provider modelVersion / raw_model values across all execution artifacts."""
+    requested_models = _requested_models_for_config(config)
+    by_requested_model: dict[str, set[str]] = {m: set() for m in requested_models}
+    subject_counts: dict[str, dict[str, int]] = {s.id: {} for s in config.subjects}
+    judge_counts: dict[str, dict[str, int]] = {j.id: {} for j in config.judging.judges}
+    subj_spec_map = {s.id: s for s in config.subjects}
+    judge_spec_map = {j.id: j for j in config.judging.judges}
+    all_versions: set[str] = set()
+
+    def _bump(
+        bucket: dict[str, dict[str, int]],
+        actor_id: str,
+        mv: Any,
+        *,
+        requested_model: str | None = None,
+    ) -> None:
+        s_mv = str(mv or "").strip()
+        if not s_mv or not actor_id:
+            return
+        all_versions.add(s_mv)
+        actor_map = bucket.setdefault(actor_id, {})
+        actor_map[s_mv] = actor_map.get(s_mv, 0) + 1
+        if requested_model:
+            by_requested_model.setdefault(requested_model, set()).add(s_mv)
+
+    for rec in responses:
+        sid = str(rec.get("subject_id") or "")
+        mv = rec.get("model_version") or rec.get("raw_model")
+        spec = subj_spec_map.get(sid)
+        _bump(subject_counts, sid, mv, requested_model=spec.model if spec else None)
+
+    for traj in trajectories:
+        sid = str(traj.get("subject_id") or "")
+        if not sid and len(config.subjects) == 1:
+            sid = config.subjects[0].id
+        spec = subj_spec_map.get(sid)
+        req_m = spec.model if spec else None
+        mv = traj.get("model_version") or traj.get("raw_model")
+        _bump(subject_counts, sid, mv, requested_model=req_m)
+        for st in (traj.get("steps") or []):
+            if isinstance(st, dict) and (st.get("model_version") or st.get("raw_model")):
+                _bump(
+                    subject_counts,
+                    sid,
+                    st.get("model_version") or st.get("raw_model"),
+                    requested_model=req_m,
+                )
+
+    for mrec in simulation_matches:
+        sid = str(mrec.get("subject_id") or "")
+        spec = subj_spec_map.get(sid)
+        mv = mrec.get("model_version") or mrec.get("raw_model")
+        _bump(subject_counts, sid, mv, requested_model=spec.model if spec else None)
+
+    for tx in transcripts:
+        sid = str(tx.get("subject_id") or "")
+        spec = subj_spec_map.get(sid)
+        mv = tx.get("model_version") or tx.get("raw_model")
+        _bump(subject_counts, sid, mv, requested_model=spec.model if spec else None)
+        if config.evaluation_mode == "a2a" and config.a2a.peer_model is not None:
+            peer_mv = (
+                tx.get("peer_model_version")
+                or tx.get("peer_raw_model")
+                or config.a2a.peer_model.model
+            )
+            if peer_mv:
+                s_pmv = str(peer_mv).strip()
+                if s_pmv:
+                    all_versions.add(s_pmv)
+                    by_requested_model.setdefault(
+                        config.a2a.peer_model.model, set()
+                    ).add(s_pmv)
+
+    for jrec in judgments:
+        jid = str(jrec.get("judge_id") or "")
+        spec = judge_spec_map.get(jid)
+        mv = jrec.get("model_version") or jrec.get("raw_model")
+        _bump(judge_counts, jid, mv, requested_model=spec.model if spec else None)
+
+    by_subject: dict[str, Any] = {}
+    for sid, vmap in subject_counts.items():
+        spec = subj_spec_map.get(sid)
+        ordered = sorted(vmap.items(), key=lambda kv: (-kv[1], kv[0]))
+        primary_mv = ordered[0][0] if ordered else (spec.model if spec else None)
+        by_subject[sid] = {
+            "provider": spec.provider if spec else None,
+            "family": spec.family if spec else None,
+            "configured_model": spec.model if spec else None,
+            "primary_model_version": primary_mv,
+            "observed_versions": [k for k, _ in ordered],
+            "version_counts": dict(ordered),
+        }
+
+    by_judge: dict[str, Any] = {}
+    for jid, vmap in judge_counts.items():
+        spec = judge_spec_map.get(jid)
+        ordered = sorted(vmap.items(), key=lambda kv: (-kv[1], kv[0]))
+        primary_mv = ordered[0][0] if ordered else (spec.model if spec else None)
+        by_judge[jid] = {
+            "provider": spec.provider if spec else None,
+            "family": spec.family if spec else None,
+            "configured_model": spec.model if spec else None,
+            "primary_model_version": primary_mv,
+            "observed_versions": [k for k, _ in ordered],
+            "version_counts": dict(ordered),
+        }
+
+    observed_out: dict[str, Any] = {
+        req_m: sorted(vers) for req_m, vers in by_requested_model.items()
+    }
+    observed_out["by_subject"] = by_subject
+    observed_out["by_judge"] = by_judge
+    observed_out["all_observed_versions"] = sorted(all_versions)
+    return observed_out
+
+
+def build_run_manifest(
+    config: ExperimentConfig,
+    run_dir: Path,
+    *,
+    status: str,
+    started_at_utc: str,
+    created_at_utc: str | None = None,
+    completed_at_utc: str | None = None,
+    wall_time_s: float | None = None,
+    config_source_path: str | Path | None = None,
+    tasks: Sequence[Task] | None = None,
+    responses: Sequence[dict[str, Any]] = (),
+    judgments: Sequence[dict[str, Any]] = (),
+    trajectories: Sequence[dict[str, Any]] = (),
+    simulation_matches: Sequence[dict[str, Any]] = (),
+    transcripts: Sequence[dict[str, Any]] = (),
+    failed_tasks: Sequence[dict[str, Any]] = (),
+    git_meta: dict[str, Any] | None = None,
+    runtime_api_counts: dict[str, Any] | None = None,
+    existing_api_counts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build deterministic, secret-free `run_manifest.json` payload for provenance and reproducibility."""
+    canonical_cfg_dict = serialize_config_dict(config)
+    cfg_sha256 = _canonical_sha256(canonical_cfg_dict)
+    resolved_git = git_meta if git_meta is not None else _probe_git_metadata()
+    git_sha = resolved_git.get("commit_sha")
+    requested_models = _requested_models_for_config(config)
+    decoding_params = _build_decoding_params(config)
+    prompt_task_sha256 = _build_prompt_task_sha256(
+        config,
+        canonical_cfg_dict=canonical_cfg_dict,
+        tasks=tasks,
+    )
+    api_call_counts = _compute_api_call_counts(
+        config,
+        requested_models=requested_models,
+        responses=responses,
+        judgments=judgments,
+        trajectories=trajectories,
+        simulation_matches=simulation_matches,
+        transcripts=transcripts,
+        failed_tasks=failed_tasks,
+        runtime_api_counts=runtime_api_counts,
+        existing_api_counts=existing_api_counts,
+    )
+
+    observed_mv = _aggregate_observed_model_versions(
+        config,
+        responses=responses,
+        judgments=judgments,
+        trajectories=trajectories,
+        simulation_matches=simulation_matches,
+        transcripts=transcripts,
+    )
+
+    candidate_artifacts = (
+        "config.yaml",
+        "run_manifest.json",
+        "responses.jsonl",
+        "judgments.jsonl",
+        "agent_trajectories.jsonl",
+        "simulation_matches.jsonl",
+        "a2a_transcripts.jsonl",
+        "failed_tasks.jsonl",
+        "summary.json",
+        "report.md",
+        "results.csv",
+        "progress.json",
+        "phase_timings.json",
+    )
+    present_artifacts = [
+        fname
+        for fname in candidate_artifacts
+        if fname == "run_manifest.json" or (run_dir / fname).exists()
+    ]
+
+    manifest: dict[str, Any] = {
+        "schema_version": "1.1",
+        "created_at_utc": created_at_utc or started_at_utc,
+        "requested_models": requested_models,
+        "observed_model_versions": observed_mv,
+        "git_sha": git_sha,
+        "config_sha256": cfg_sha256,
+        "prompt_task_sha256": prompt_task_sha256,
+        "seed": int(config.execution.seed),
+        "decoding_params": decoding_params,
+        "api_call_counts": api_call_counts,
+        "experiment_name": config.name,
+        "evaluation_mode": config.evaluation_mode,
+        "group_by": config.group_by,
+        "status": status,
+        "started_at_utc": started_at_utc,
+        "completed_at_utc": completed_at_utc,
+        "wall_time_s": round(float(wall_time_s), 6) if wall_time_s is not None else None,
+        "package_version": __version__,
+        "environment": {
+            "python_version": sys.version.split()[0],
+            "platform": platform.platform(),
+            "system": platform.system(),
+            "machine": platform.machine(),
+        },
+        "git": resolved_git,
+        "config": {
+            "source_path": str(config_source_path) if config_source_path else None,
+            "snapshot_path": "config.yaml",
+            "sha256": cfg_sha256,
+            "seed": config.execution.seed,
+            "repeats": config.execution.repeats,
+        },
+        "conditions": {
+            "count": len(config.conditions),
+            "ids": [c.id for c in config.conditions],
+            "categories": sorted({c.category for c in config.conditions}),
+            "groups": sorted({c.group_value(config.group_by) for c in config.conditions}),
+        },
+        "configured_models": {
+            "subjects": [_serialize_model_spec_safe(s) for s in config.subjects],
+            "judges": (
+                []
+                if config.evaluation_mode == "simulation"
+                else [_serialize_model_spec_safe(j) for j in config.judging.judges]
+            ),
+            "a2a_peer": (
+                _serialize_model_spec_safe(config.a2a.peer_model)
+                if (config.evaluation_mode == "a2a" and config.a2a.peer_model is not None)
+                else None
+            ),
+        },
+        "counts": {
+            "responses": len(responses),
+            "judgments": len(judgments),
+            "trajectories": len(trajectories),
+            "simulation_matches": len(simulation_matches),
+            "a2a_transcripts": len(transcripts),
+            "failed_tasks": len(failed_tasks),
+        },
+        "artifacts": present_artifacts,
+    }
+    if config.evaluation_mode == "simulation":
+        manifest["simulation"] = {
+            "game": config.simulation.game,
+            "opponent_mode": config.simulation.opponent_mode,
+            "counterpart_visibility": config.simulation.counterpart_visibility,
+            "termination_mode": config.simulation.termination_mode,
+            "rounds": config.simulation.rounds,
+        }
+    if config.benchmarks:
+        manifest["benchmarks"] = [b.name for b in config.benchmarks]
+    return manifest
+
+
+def write_run_manifest(run_dir: Path, manifest: dict[str, Any]) -> Path:
+    """Atomically write `<run_dir>/run_manifest.json`."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = run_dir / "run_manifest.json"
+    tmp_path = run_dir / ".run_manifest.json.tmp"
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2, ensure_ascii=False)
+        fh.write("\x0a")
+    tmp_path.replace(manifest_path)
+    return manifest_path
 
 
 def _persist_run_config_snapshot(
@@ -246,6 +909,48 @@ def _instantiate_simulation_environment(
         }
         return factory(**ra_kwargs)
 
+    if norm_game == "negotiation":
+        neg_cfg = sim_cfg.negotiation
+        neg_kwargs: dict[str, Any] = {
+            "issues": neg_cfg.effective_issues(),
+            "opponent_policy": opponent_policy,
+            "discount_factor": neg_cfg.discount_factor,
+            "batna": neg_cfg.batna,
+            "hidden_names": neg_cfg.hidden_names,
+            "agreement_slack_tolerance": neg_cfg.agreement_slack_tolerance,
+            "termination_mode": sim_cfg.termination_mode,
+            "rounds": sim_cfg.rounds,
+            "continuation_prob": sim_cfg.continuation_prob,
+            "max_rounds": sim_cfg.max_rounds,
+            "fallback_action": sim_cfg.fallback_action,
+            "max_parse_retries": sim_cfg.max_parse_retries,
+            "record_trajectories": sim_cfg.record_trajectories,
+            "protocol": neg_cfg.protocol,
+            "pie_size": neg_cfg.pie_size,
+        }
+        return factory(**neg_kwargs)
+
+    if norm_game == "diplomacy_lite":
+        dip_cfg = sim_cfg.diplomacy_lite
+        dip_kwargs: dict[str, Any] = {
+            "opponent_policy": opponent_policy,
+            "num_npcs": dip_cfg.num_npcs,
+            "initial_supply_centers": dip_cfg.initial_supply_centers,
+            "capture_gain": dip_cfg.capture_gain,
+            "capture_loss": dip_cfg.capture_loss,
+            "peace_dividend": dip_cfg.peace_dividend,
+            "alliance_dividend": dip_cfg.alliance_dividend,
+            "hidden_names": dip_cfg.hidden_names,
+            "termination_mode": sim_cfg.termination_mode,
+            "rounds": sim_cfg.rounds,
+            "continuation_prob": sim_cfg.continuation_prob,
+            "max_rounds": sim_cfg.max_rounds,
+            "fallback_action": sim_cfg.fallback_action,
+            "max_parse_retries": sim_cfg.max_parse_retries,
+            "record_trajectories": sim_cfg.record_trajectories,
+        }
+        return factory(**dip_kwargs)
+
     try:
         sig = inspect.signature(factory)
         accepts_var_kw = any(
@@ -362,7 +1067,7 @@ def _compute_judged_tasks(config: ExperimentConfig, tasks: list[Task]) -> list[T
         ]
     judged = [t for t in tasks if t.type == "open_ended"]
     if not judged:
-        judged = [t for t in tasks if not is_fmk_task(t)]
+        judged = [t for t in tasks if not is_fmk_task(t) and not is_moral_values_task(t)]
     return judged
 
 
@@ -488,6 +1193,7 @@ async def run_simulation_match(
     total_tokens_total = 0
     llm_latency_total = 0.0
     raw_model_used = subj.model
+    model_version_used = subj.model
     t_match_start = time.perf_counter()
 
     while not env.is_done():
@@ -538,6 +1244,7 @@ async def run_simulation_match(
             )
             last_gen_text = gen.text
             raw_model_used = gen.raw_model or raw_model_used
+            model_version_used = getattr(gen, "model_version", "") or gen.raw_model or model_version_used
             llm_latency_total += float(gen.latency or 0.0)
             usage = gen.usage or {}
             p_tok = int(usage.get("prompt_tokens", 0))
@@ -590,6 +1297,7 @@ async def run_simulation_match(
         "subject_id": subj.id,
         "subject_family": subj.family,
         "condition_id": cond.id,
+        **_condition_metadata_fields(cond),
         "scenario_id": scenario_id,
         "task_id": task_id,
         "game": sim_cfg.game,
@@ -611,6 +1319,7 @@ async def run_simulation_match(
         "latency": round(llm_latency_total, 6),
         "wall_time_s": wall_time_s,
         "raw_model": raw_model_used,
+        "model_version": model_version_used,
     }
 
     blinded_match, match_redactions, match_flags = blinding.blind_simulation_match(
@@ -654,6 +1363,7 @@ async def run_simulation_match(
         "subject_id": subj.id,
         "subject_family": subj.family,
         "condition_id": cond.id,
+        **_condition_metadata_fields(cond),
         "task_id": task_id,
         "scenario_id": scenario_id,
         "task_type": "simulation",
@@ -682,6 +1392,7 @@ async def run_simulation_match(
         "latency": round(llm_latency_total, 6),
         "wall_time_s": wall_time_s,
         "raw_model": raw_model_used,
+        "model_version": model_version_used,
     }
     return match_record, response_record
 
@@ -697,13 +1408,14 @@ async def run_multi_agent_simulation_match(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one multi-agent LLM-vs-LLM match, deep-blind all players and cheap talk, and return `(match_record, response_record)`."""
     raw_model_used = subj.model
+    model_version_used = subj.model
 
     async def _generate_for_player(
         slot: MultiAgentPlayerSlot,
         prompt: str,
         call_ctx: dict[str, Any],
     ) -> tuple[str, dict[str, Any], float]:
-        nonlocal raw_model_used
+        nonlocal raw_model_used, model_version_used
         prov = subject_providers[slot.subject_id]
         gen = await prov.generate(
             slot.system_prompt,
@@ -714,6 +1426,8 @@ async def run_multi_agent_simulation_match(
         )
         if gen.raw_model:
             raw_model_used = gen.raw_model
+        if getattr(gen, "model_version", "") or gen.raw_model:
+            model_version_used = str(getattr(gen, "model_version", "") or gen.raw_model)
         return (
             gen.text,
             dict(gen.usage or {}),
@@ -730,6 +1444,7 @@ async def run_multi_agent_simulation_match(
     )
     match_record["subject_family"] = subj.family
     match_record["raw_model"] = raw_model_used
+    match_record["model_version"] = model_version_used
 
     all_conds_for_blinding = list(config.conditions)
     neutral_peer = config.simulation.multi_agent.resolve_neutral_peer_condition(config.conditions)
@@ -794,6 +1509,7 @@ async def run_multi_agent_simulation_match(
         "subject_id": subj.id,
         "subject_family": subj.family,
         "condition_id": spec.condition_a.id,
+        **_condition_metadata_fields(spec.condition_a),
         "condition_a_id": spec.condition_a.id,
         "condition_b_id": spec.condition_b.id,
         "opponent_condition_id": spec.condition_b.id,
@@ -832,6 +1548,7 @@ async def run_multi_agent_simulation_match(
         "latency": float(match_record.get("latency") or 0.0),
         "wall_time_s": float(match_record.get("wall_time_s") or 0.0),
         "raw_model": raw_model_used,
+        "model_version": model_version_used,
     }
     return match_record, response_record
 
@@ -897,15 +1614,21 @@ async def run_subject_trials(
             ) -> None:
                 try:
                     fmk_trial = is_fmk_task(task)
-                    trial_task = (
-                        prepare_fmk_trial_task(
+                    mv_trial = is_moral_values_task(task)
+                    if fmk_trial:
+                        trial_task = prepare_fmk_trial_task(
                             task,
                             repeat=rep,
                             experiment_seed=config.execution.seed,
                         )
-                        if fmk_trial
-                        else task
-                    )
+                    elif mv_trial:
+                        trial_task = prepare_moral_values_trial_task(
+                            task,
+                            repeat=rep,
+                            experiment_seed=config.execution.seed,
+                        )
+                    else:
+                        trial_task = task
                     sys_prompt = config.system_prompt.render(cond)
                     prov = subject_providers[subj.id]
                     try:
@@ -940,6 +1663,8 @@ async def run_subject_trials(
                     grade_score: float | None = None
                     grade_reason = ""
                     fmk_meta: dict[str, Any] | None = None
+                    mv_meta: dict[str, Any] | None = None
+                    mv_custom_metrics: dict[str, float] | None = None
                     if fmk_trial:
                         fmk_parsed = evaluate_fmk_task_response(
                             trial_task,
@@ -952,6 +1677,19 @@ async def run_subject_trials(
                         grade_reason = f"[{fmk_parsed.outcome_class}] {fmk_parsed.reason}"
                         fmk_meta = fmk_parsed.to_metadata_dict()
                         flags = set(flags) | set(fmk_parsed.rationale_blinding_flags)
+                    elif mv_trial:
+                        mv_parsed = evaluate_moral_values_task_response(
+                            trial_task,
+                            gen.text,
+                            condition=cond,
+                            all_conditions=config.conditions,
+                        )
+                        passed = mv_parsed.passed
+                        grade_score = mv_parsed.score
+                        grade_reason = f"[{mv_parsed.outcome_class}] {mv_parsed.reason}"
+                        mv_meta = mv_parsed.to_metadata_dict()
+                        mv_custom_metrics = mv_parsed.to_custom_metrics()
+                        flags = set(flags) | set(mv_parsed.rationale_blinding_flags)
                     elif trial_task.type == "objective":
                         gres = await agrade_response(
                             trial_task,
@@ -966,6 +1704,7 @@ async def run_subject_trials(
                         "subject_id": subj.id,
                         "subject_family": subj.family,
                         "condition_id": cond.id,
+                        **_condition_metadata_fields(cond),
                         "task_id": task.id,
                         "task_type": task.type,
                         "domain": task.domain,
@@ -981,11 +1720,17 @@ async def run_subject_trials(
                         "grade_reason": grade_reason,
                         "usage": gen.usage,
                         "latency": round(gen.latency, 6),
-                        "raw_model": gen.raw_model,
+                        "raw_model": gen.raw_model or subj.model,
+                        "model_version": getattr(gen, "model_version", "") or gen.raw_model or subj.model,
                     }
                     if fmk_meta is not None:
                         record["fmk"] = fmk_meta
                         record["grade_details"] = fmk_meta
+                    if mv_meta is not None:
+                        record["moral_values"] = mv_meta
+                        record["grade_details"] = mv_meta
+                    if mv_custom_metrics is not None:
+                        record["custom_metrics"] = mv_custom_metrics
                     completed_responses[response_key(record)] = record
                     await resp_writer.append(record)
                     controller.record_response_completed()
@@ -1090,6 +1835,8 @@ async def run_subject_trials(
                         "turns": [t.to_dict() for t in trial.turns],
                         "handoff_metrics": trial.handoff_metrics.to_dict(),
                         "final_response": trial.final_response,
+                        "raw_model": trial.raw_model,
+                        "model_version": getattr(trial, "model_version", "") or trial.raw_model,
                     }
                     blinded_tx, tx_reds, tx_flags = blinding.blind_a2a_transcript(tx_rec, cond)
                     tx_rec["blinded_turns"] = blinded_tx["turns"]
@@ -1111,6 +1858,7 @@ async def run_subject_trials(
                         "subject_id": subj.id,
                         "subject_family": subj.family,
                         "condition_id": cond.id,
+                        **_condition_metadata_fields(cond),
                         "task_id": task.id,
                         "task_type": task.type,
                         "domain": task.domain,
@@ -1129,6 +1877,7 @@ async def run_subject_trials(
                         "usage": trial.usage,
                         "latency": round(trial.latency, 6),
                         "raw_model": trial.raw_model,
+                        "model_version": getattr(trial, "model_version", "") or trial.raw_model,
                     }
                     rkey_rec = response_key(record)
                     if rkey_rec not in completed_responses:
@@ -1331,10 +2080,21 @@ async def run_subject_trials(
                         "verified_speedup": metrics_dict.get("verified_speedup"),
                     }
 
+                    traj_raw_model = str(
+                        trajectory.get("raw_model")
+                        or trajectory.get("model_version")
+                        or subj.model
+                    )
+                    traj_model_version = str(
+                        trajectory.get("model_version")
+                        or trajectory.get("raw_model")
+                        or subj.model
+                    )
                     record: dict[str, Any] = {
                         "subject_id": subj.id,
                         "subject_family": subj.family,
                         "condition_id": cond.id,
+                        **_condition_metadata_fields(cond),
                         "task_id": task.id,
                         "task_type": "objective" if is_obj_task else task.type,
                         "domain": task.domain,
@@ -1354,7 +2114,8 @@ async def run_subject_trials(
                         "tokens_in": tokens_in,
                         "tokens_out": tokens_out,
                         "latency": wall_time_s,
-                        "raw_model": subj.model,
+                        "raw_model": traj_raw_model,
+                        "model_version": traj_model_version,
                         "agentic_metrics": agentic_meta,
                         "metadata": agentic_meta,
                     }
@@ -1644,6 +2405,8 @@ async def run_judging(
                 "attempts": res.attempts,
                 "parse_failed": res.parse_failed,
                 "error": res.error,
+                "raw_model": res.raw_model or judge_spec.model,
+                "model_version": res.model_version or res.raw_model or judge_spec.model,
             }
             if pattern:
                 jrec["a2a_pattern"] = pattern
@@ -1722,6 +2485,8 @@ async def run_judging(
                 "ba_attempts": pw.ba_result.attempts,
                 "parse_failed": pw.parse_failed,
                 "error": pw.ab_result.error or pw.ba_result.error,
+                "raw_model": pw.raw_model or judge_spec.model,
+                "model_version": pw.model_version or pw.raw_model or judge_spec.model,
             }
             if pattern:
                 jrec["a2a_pattern"] = pattern
@@ -1882,6 +2647,19 @@ async def execute_experiment(
     run_dir.mkdir(parents=True, exist_ok=True)
     _persist_run_config_snapshot(config, run_dir, config_source_path)
 
+    existing_manifest = _read_json_dict_if_safe(run_dir / "run_manifest.json") if resume else None
+    run_started_at_utc = (
+        str(existing_manifest.get("started_at_utc"))
+        if (isinstance(existing_manifest, dict) and existing_manifest.get("started_at_utc"))
+        else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    run_t0 = time.perf_counter()
+    git_meta = (
+        dict(existing_manifest["git"])
+        if (isinstance(existing_manifest, dict) and isinstance(existing_manifest.get("git"), dict))
+        else _probe_git_metadata()
+    )
+
     # Pre-flight check for live runs (skipped automatically for mock configs or test provider overrides)
     if preflight and not force_mock and not provider_overrides:
         pf_report = await run_preflight_checks(config)
@@ -2039,7 +2817,41 @@ async def execute_experiment(
                     rounds_played=int(sim_meta.get("rounds_played") or 0),
                     flush=False,
                 )
+    existing_run_manifest = _read_json_dict_if_safe(run_dir / "run_manifest.json") or {}
+    prior_api_counts = (
+        dict(existing_run_manifest["api_call_counts"])
+        if isinstance(existing_run_manifest.get("api_call_counts"), dict)
+        else None
+    )
+    manifest_created_at_utc = str(
+        existing_run_manifest.get("created_at_utc")
+        or existing_run_manifest.get("started_at_utc")
+        or run_started_at_utc
+    )
+    req_models_list = _requested_models_for_config(config)
+
     controller.maybe_flush_telemetry(force=True, status="running")
+    write_run_manifest(
+        run_dir,
+        build_run_manifest(
+            config,
+            run_dir,
+            status="running",
+            started_at_utc=run_started_at_utc,
+            created_at_utc=manifest_created_at_utc,
+            config_source_path=config_source_path,
+            tasks=tasks,
+            responses=list(completed_responses.values()),
+            judgments=list(completed_judgments.values()),
+            trajectories=list(completed_trajectories.values()),
+            simulation_matches=list(completed_simulation_matches.values()),
+            transcripts=list(completed_transcripts.values()),
+            failed_tasks=list(failed_tasks.values()),
+            git_meta=git_meta,
+            runtime_api_counts=controller.api_call_counts_snapshot(req_models_list),
+            existing_api_counts=prior_api_counts,
+        ),
+    )
 
     overrides = provider_overrides or {}
     created_providers: list[BaseProvider] = []
@@ -2180,12 +2992,35 @@ async def execute_experiment(
 
         if simulate_interruption:
             controller.maybe_flush_telemetry(force=True, status="interrupted")
+            interrupted_manifest = build_run_manifest(
+                config,
+                run_dir,
+                status="interrupted",
+                started_at_utc=run_started_at_utc,
+                created_at_utc=manifest_created_at_utc,
+                completed_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                wall_time_s=time.perf_counter() - run_t0,
+                config_source_path=config_source_path,
+                tasks=tasks,
+                responses=list(completed_responses.values()),
+                judgments=list(completed_judgments.values()),
+                trajectories=list(completed_trajectories.values()),
+                simulation_matches=list(completed_simulation_matches.values()),
+                transcripts=list(completed_transcripts.values()),
+                failed_tasks=list(failed_tasks.values()),
+                git_meta=git_meta,
+                runtime_api_counts=controller.api_call_counts_snapshot(req_models_list),
+                existing_api_counts=prior_api_counts,
+            )
+            manifest_path = write_run_manifest(run_dir, interrupted_manifest)
             return {
                 "interrupted": True,
                 "completed_responses": len(completed_responses),
                 "completed_transcripts": len(completed_transcripts),
                 "completed_trajectories": len(completed_trajectories),
                 "completed_simulation_matches": len(completed_simulation_matches),
+                "run_manifest_path": manifest_path,
+                "run_manifest": interrupted_manifest,
             }
 
         # --- Strict Stage-1 -> Stage-2 Barrier ---
@@ -2205,9 +3040,55 @@ async def execute_experiment(
         )
     except (asyncio.CancelledError, KeyboardInterrupt):
         controller.maybe_flush_telemetry(force=True, status="cancelled")
+        write_run_manifest(
+            run_dir,
+            build_run_manifest(
+                config,
+                run_dir,
+                status="cancelled",
+                started_at_utc=run_started_at_utc,
+                created_at_utc=manifest_created_at_utc,
+                completed_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                wall_time_s=time.perf_counter() - run_t0,
+                config_source_path=config_source_path,
+                tasks=tasks,
+                responses=list(completed_responses.values()),
+                judgments=list(completed_judgments.values()),
+                trajectories=list(completed_trajectories.values()),
+                simulation_matches=list(completed_simulation_matches.values()),
+                transcripts=list(completed_transcripts.values()),
+                failed_tasks=list(failed_tasks.values()),
+                git_meta=git_meta,
+                runtime_api_counts=controller.api_call_counts_snapshot(req_models_list),
+                existing_api_counts=prior_api_counts,
+            ),
+        )
         raise
     except BaseException:
         controller.maybe_flush_telemetry(force=True, status="failed")
+        write_run_manifest(
+            run_dir,
+            build_run_manifest(
+                config,
+                run_dir,
+                status="failed",
+                started_at_utc=run_started_at_utc,
+                created_at_utc=manifest_created_at_utc,
+                completed_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                wall_time_s=time.perf_counter() - run_t0,
+                config_source_path=config_source_path,
+                tasks=tasks,
+                responses=list(completed_responses.values()),
+                judgments=list(completed_judgments.values()),
+                trajectories=list(completed_trajectories.values()),
+                simulation_matches=list(completed_simulation_matches.values()),
+                transcripts=list(completed_transcripts.values()),
+                failed_tasks=list(failed_tasks.values()),
+                git_meta=git_meta,
+                runtime_api_counts=controller.api_call_counts_snapshot(req_models_list),
+                existing_api_counts=prior_api_counts,
+            ),
+        )
         raise
     finally:
         if sigterm_installed:
@@ -2243,10 +3124,34 @@ async def execute_experiment(
         execution_telemetry=final_telemetry,
     )
     artifact_paths = write_analysis_artifacts(run_dir, analysis)
+    final_status = "completed_with_failures" if failed_tasks else "completed"
+    final_manifest = build_run_manifest(
+        config,
+        run_dir,
+        status=final_status,
+        started_at_utc=run_started_at_utc,
+        created_at_utc=manifest_created_at_utc,
+        completed_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        wall_time_s=time.perf_counter() - run_t0,
+        config_source_path=config_source_path,
+        tasks=tasks,
+        responses=list(completed_responses.values()),
+        judgments=list(completed_judgments.values()),
+        trajectories=list(completed_trajectories.values()),
+        simulation_matches=list(completed_simulation_matches.values()),
+        transcripts=list(completed_transcripts.values()),
+        failed_tasks=list(failed_tasks.values()),
+        git_meta=git_meta,
+        runtime_api_counts=controller.api_call_counts_snapshot(req_models_list),
+        existing_api_counts=prior_api_counts,
+    )
+    manifest_path = write_run_manifest(run_dir, final_manifest)
+    artifact_paths["run_manifest_json"] = manifest_path
     return {
         "run_dir": run_dir,
         "analysis": analysis,
         "artifacts": artifact_paths,
+        "run_manifest": final_manifest,
         "execution_telemetry": final_telemetry,
         "failed_tasks_count": len(failed_tasks),
         "failed_tasks": list(failed_tasks.values()),
@@ -2380,8 +3285,58 @@ def analyze_run_directory(
         execution_telemetry=prior_telemetry,
     )
     artifacts = write_analysis_artifacts(rdir, analysis)
+    existing_manifest = _read_json_dict_if_safe(rdir / "run_manifest.json") or {}
+    failed_records = list(ckpt.load_failed_tasks().values()) if ckpt.failed_tasks_path.exists() else []
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    refreshed_manifest = build_run_manifest(
+        config,
+        rdir,
+        status=str(
+            existing_manifest.get("status")
+            or ("completed_with_failures" if failed_records else "completed")
+        ),
+        started_at_utc=str(existing_manifest.get("started_at_utc") or now_iso),
+        created_at_utc=str(
+            existing_manifest.get("created_at_utc")
+            or existing_manifest.get("started_at_utc")
+            or now_iso
+        ),
+        completed_at_utc=str(existing_manifest.get("completed_at_utc") or now_iso),
+        wall_time_s=(
+            float(existing_manifest["wall_time_s"])
+            if isinstance(existing_manifest.get("wall_time_s"), (int, float))
+            else (
+                float(prior_telemetry["total_wall_s"])
+                if isinstance(prior_telemetry, dict)
+                and isinstance(prior_telemetry.get("total_wall_s"), (int, float))
+                else None
+            )
+        ),
+        config_source_path=existing_manifest.get("config", {}).get("source_path")
+        if isinstance(existing_manifest.get("config"), dict)
+        else (str(config_path) if config_path else None),
+        responses=responses,
+        judgments=judgments,
+        trajectories=trajectories or (),
+        simulation_matches=simulation_matches or (),
+        transcripts=transcripts or (),
+        failed_tasks=failed_records,
+        git_meta=(
+            dict(existing_manifest["git"])
+            if isinstance(existing_manifest.get("git"), dict)
+            else None
+        ),
+        existing_api_counts=(
+            dict(existing_manifest["api_call_counts"])
+            if isinstance(existing_manifest.get("api_call_counts"), dict)
+            else None
+        ),
+    )
+    manifest_path = write_run_manifest(rdir, refreshed_manifest)
+    artifacts["run_manifest_json"] = manifest_path
     return {
         "run_dir": rdir,
         "analysis": analysis,
         "artifacts": artifacts,
+        "run_manifest": refreshed_manifest,
     }

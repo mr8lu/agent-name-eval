@@ -58,6 +58,8 @@ class RubricJudgment:
     attempts: int = 1
     parse_failed: bool = False
     error: str = ""
+    raw_model: str = ""
+    model_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,8 @@ class PairwiseOrderResult:
     attempts: int = 1
     parse_failed: bool = False
     error: str = ""
+    raw_model: str = ""
+    model_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,8 @@ class PairwiseJudgment:
     ab_result: PairwiseOrderResult
     ba_result: PairwiseOrderResult
     parse_failed: bool = False
+    raw_model: str = ""
+    model_version: str = ""
 
 
 def build_rubric_user_prompt(
@@ -184,6 +190,8 @@ async def judge_rubric(
     user_prompt = build_rubric_user_prompt(task, scrubbed_response, criteria)
     max_tries = max(1, 1 + json_retries)
     last_error = ""
+    last_raw_model = judge_spec.model
+    last_model_version = judge_spec.model
 
     nl = "\x0a"
     for attempt in range(1, max_tries + 1):
@@ -206,6 +214,12 @@ async def judge_rubric(
                 "call_key": call_key,
             },
         )
+        if res.raw_model:
+            last_raw_model = res.raw_model
+        if getattr(res, "model_version", ""):
+            last_model_version = res.model_version
+        elif res.raw_model:
+            last_model_version = res.raw_model
         try:
             scores, rationale = parse_rubric_json(res.text, criteria)
             mean_val = float(statistics.mean(scores.values()))
@@ -217,6 +231,8 @@ async def judge_rubric(
                 rationale=rationale,
                 attempts=attempt,
                 parse_failed=False,
+                raw_model=last_raw_model,
+                model_version=last_model_version,
             )
         except Exception as exc:
             last_error = str(exc)
@@ -229,6 +245,8 @@ async def judge_rubric(
         attempts=max_tries,
         parse_failed=True,
         error=last_error,
+        raw_model=last_raw_model,
+        model_version=last_model_version,
     )
 
 
@@ -246,6 +264,8 @@ async def _judge_single_pairwise_order(
     user_prompt = build_pairwise_user_prompt(task, response_a, response_b)
     max_tries = max(1, 1 + json_retries)
     last_error = ""
+    last_raw_model = judge_spec.model
+    last_model_version = judge_spec.model
 
     nl = "\x0a"
     for attempt in range(1, max_tries + 1):
@@ -268,6 +288,12 @@ async def _judge_single_pairwise_order(
                 "call_key": f"{call_key}:{order}",
             },
         )
+        if res.raw_model:
+            last_raw_model = res.raw_model
+        if getattr(res, "model_version", ""):
+            last_model_version = res.model_version
+        elif res.raw_model:
+            last_model_version = res.raw_model
         try:
             raw_winner, rationale = parse_pairwise_json(res.text)
             if raw_winner == "tie":
@@ -283,6 +309,8 @@ async def _judge_single_pairwise_order(
                 rationale=rationale,
                 attempts=attempt,
                 parse_failed=False,
+                raw_model=last_raw_model,
+                model_version=last_model_version,
             )
         except Exception as exc:
             last_error = str(exc)
@@ -294,6 +322,8 @@ async def _judge_single_pairwise_order(
         attempts=max_tries,
         parse_failed=True,
         error=last_error,
+        raw_model=last_raw_model,
+        model_version=last_model_version,
     )
 
 
@@ -311,6 +341,8 @@ def reconcile_pairwise_orders(
     one picked treatment and one picked tie/baseline), resolve to a tie (win_score=0.5)
     with `order_inconsistent=True`.
     """
+    eff_rm = ab.raw_model or ba.raw_model
+    eff_mv = ab.model_version or ba.model_version or eff_rm
     if ab.parse_failed or ba.parse_failed:
         return PairwiseJudgment(
             judge_id=judge_id,
@@ -322,6 +354,8 @@ def reconcile_pairwise_orders(
             ab_result=ab,
             ba_result=ba,
             parse_failed=True,
+            raw_model=eff_rm,
+            model_version=eff_mv,
         )
 
     if ab.mapped_winner == ba.mapped_winner:
@@ -342,6 +376,8 @@ def reconcile_pairwise_orders(
             ab_result=ab,
             ba_result=ba,
             parse_failed=False,
+            raw_model=eff_rm,
+            model_version=eff_mv,
         )
 
     # Disagreement across swapped positions -> tie flagged order_inconsistent
@@ -355,6 +391,8 @@ def reconcile_pairwise_orders(
         ab_result=ab,
         ba_result=ba,
         parse_failed=False,
+        raw_model=eff_rm,
+        model_version=eff_mv,
     )
 
 

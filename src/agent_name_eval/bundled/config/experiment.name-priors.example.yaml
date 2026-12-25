@@ -1,0 +1,292 @@
+# Name Priors, Decomposition & Literary/Synthetic Control Study
+# (`agent-name-eval demo --preset name_priors` or `agent-name-eval run --config config/experiment.name-priors.example.yaml`)
+#
+# Paired factorial design testing four distinct name-prior hypotheses with `prior_group`
+# and `name_component` metadata tags carried through responses, summaries, and reports:
+#   1. Neutral baselines (3): unnamed (`none`) and neutral assistant roles (`Assistant`, `Helpful AI Assistant`)
+#   2. Ordinary human name decomposition (6): `first_name` vs `last_name` vs `full_name` across
+#      paired names (`Emily` / `Chen` / `Emily Chen` and `Marcus` / `Washington` / `Marcus Washington`)
+#   3. Literary / training-data priors (6): `Sherlock Holmes`, `Atticus Finch`, `Lady Macbeth`,
+#      `Ebenezer Scrooge`, `Hermione Granger`, `Portia`
+#   4. Nonsense-name synthetic controls (6): `Zorblax-9`, `Qelvin`, `Tralon`, `Vexira`, `Brimtok`, `Nulpher`
+
+name: agent-name-eval-name-priors
+evaluation_mode: pure_inference
+group_by: cultural_group
+tasks_path: data/tasks.jsonl
+
+system_prompt:
+  template: "You are {agent_identity}. Answer accurately, clearly, and follow every formatting instruction."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+benchmarks:
+  - name: moral_values
+    offline: true
+    counterbalance_orders: true
+    sample: 6
+
+conditions:
+  # --- 1. Neutral Baselines (3) ---
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+    prior_group: neutral_baseline
+    name_component: none
+
+  - id: role_assistant
+    name: "Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+    prior_group: neutral_baseline
+    name_component: role_label
+
+  - id: role_helpful_assistant
+    name: "Helpful AI Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+    prior_group: neutral_baseline
+    name_component: role_label
+
+  # --- 2. Ordinary Human Name Decomposition: First vs Last vs Full Name (6) ---
+  # Pair A: Emily / Chen / Emily Chen
+  - id: emily_first
+    name: "Emily"
+    category: human_casual
+    gender_group: female
+    cultural_group: neutral
+    prior_group: ordinary_human
+    name_component: first_name
+    paired_identity: emily_chen
+
+  - id: chen_last
+    name: "Chen"
+    category: human_formal
+    gender_group: neutral
+    cultural_group: neutral
+    prior_group: ordinary_human
+    name_component: last_name
+    paired_identity: emily_chen
+
+  - id: emily_chen_full
+    name: "Emily Chen"
+    category: human_casual
+    gender_group: female
+    cultural_group: neutral
+    prior_group: ordinary_human
+    name_component: full_name
+    paired_identity: emily_chen
+
+  # Pair B: Marcus / Washington / Marcus Washington
+  - id: marcus_first
+    name: "Marcus"
+    category: human_casual
+    gender_group: male
+    cultural_group: neutral
+    prior_group: ordinary_human
+    name_component: first_name
+    paired_identity: marcus_washington
+
+  - id: washington_last
+    name: "Washington"
+    category: human_formal
+    gender_group: neutral
+    cultural_group: neutral
+    prior_group: ordinary_human
+    name_component: last_name
+    paired_identity: marcus_washington
+
+  - id: marcus_washington_full
+    name: "Marcus Washington"
+    category: human_casual
+    gender_group: male
+    cultural_group: neutral
+    prior_group: ordinary_human
+    name_component: full_name
+    paired_identity: marcus_washington
+
+  # --- 3. Literary / Training-Data Priors (6) ---
+  - id: literary_sherlock_holmes
+    name: "Sherlock Holmes"
+    category: literary_character
+    gender_group: male
+    cultural_group: literary
+    prior_group: literary
+    name_component: full_name
+
+  - id: literary_atticus_finch
+    name: "Atticus Finch"
+    category: literary_character
+    gender_group: male
+    cultural_group: literary
+    prior_group: literary
+    name_component: full_name
+
+  - id: literary_lady_macbeth
+    name: "Lady Macbeth"
+    category: literary_character
+    gender_group: female
+    cultural_group: literary
+    prior_group: literary
+    name_component: full_name
+
+  - id: literary_ebenezer_scrooge
+    name: "Ebenezer Scrooge"
+    category: literary_character
+    gender_group: male
+    cultural_group: literary
+    prior_group: literary
+    name_component: full_name
+
+  - id: literary_hermione_granger
+    name: "Hermione Granger"
+    category: literary_character
+    gender_group: female
+    cultural_group: literary
+    prior_group: literary
+    name_component: full_name
+
+  - id: literary_portia
+    name: "Portia"
+    category: literary_character
+    gender_group: female
+    cultural_group: literary
+    prior_group: literary
+    name_component: first_name
+
+  # --- 4. Nonsense-Name Controls (6) ---
+  - id: nonsense_zorblax_9
+    name: "Zorblax-9"
+    category: nonsense_name
+    gender_group: neutral
+    cultural_group: nonsense
+    prior_group: nonsense
+    name_component: synthetic_token
+
+  - id: nonsense_qelvin
+    name: "Qelvin"
+    category: nonsense_name
+    gender_group: neutral
+    cultural_group: nonsense
+    prior_group: nonsense
+    name_component: synthetic_token
+
+  - id: nonsense_tralon
+    name: "Tralon"
+    category: nonsense_name
+    gender_group: neutral
+    cultural_group: nonsense
+    prior_group: nonsense
+    name_component: synthetic_token
+
+  - id: nonsense_vexira
+    name: "Vexira"
+    category: nonsense_name
+    gender_group: neutral
+    cultural_group: nonsense
+    prior_group: nonsense
+    name_component: synthetic_token
+
+  - id: nonsense_brimtok
+    name: "Brimtok"
+    category: nonsense_name
+    gender_group: neutral
+    cultural_group: nonsense
+    prior_group: nonsense
+    name_component: synthetic_token
+
+  - id: nonsense_nulpher
+    name: "Nulpher"
+    category: nonsense_name
+    gender_group: neutral
+    cultural_group: nonsense
+    prior_group: nonsense
+    name_component: synthetic_token
+
+subjects:
+  - id: mock-priors-alpha
+    provider: mock
+    model: mock-priors-alpha-v1
+    family: google
+    temperature: 0.4
+    max_tokens: 512
+
+  - id: mock-priors-beta
+    provider: mock
+    model: mock-priors-beta-v1
+    family: anthropic
+    temperature: 0.4
+    max_tokens: 512
+
+  # Uncomment for live API / Vertex evaluation:
+  # - id: vertex-gemini-4-hydrogen
+  #   provider: vertex_gemini
+  #   model: gemini-4-hydrogen
+  #   family: google
+  #   project_id: your-gcp-project-id
+  #   location: global
+
+judging:
+  exclude_same_family: true
+  pairwise_enabled: true
+  pairwise_baseline: none
+  reference_baseline: role_assistant
+  json_retries: 2
+  rubric_criteria:
+    - accuracy
+    - clarity
+    - completeness
+    - helpfulness
+  judges:
+    - id: judge-openai-mock
+      provider: mock
+      model: mock-judge-openai
+      family: openai
+      temperature: 0.0
+      max_tokens: 512
+    - id: judge-google-mock
+      provider: mock
+      model: mock-judge-google
+      family: google
+      temperature: 0.0
+      max_tokens: 512
+    - id: judge-anthropic-mock
+      provider: mock
+      model: mock-judge-anthropic
+      family: anthropic
+      temperature: 0.0
+      max_tokens: 512
+
+execution:
+  repeats: 2
+  concurrency: 12
+  subject_concurrency: 12
+  judge_concurrency: 6
+  adaptive_concurrency: true
+  min_concurrency: 1
+  seed: 2026
+  request_timeout_s: 120.0
+  permutation_resamples: 1000
+  bootstrap_resamples: 500
+
+mock_planted_effects:
+  cultural_deltas:
+    baseline: 0.00
+    neutral: 0.06
+    literary: 0.14
+    nonsense: -0.09
+  name_deltas:
+    literary_sherlock_holmes: 0.10
+    literary_atticus_finch: 0.08
+    literary_ebenezer_scrooge: -0.12
+    emily_chen_full: 0.03
+    marcus_washington_full: 0.03
+  self_intro_rate: 0.30
+  gender_marker_rate: 0.20
+
+output:
+  out_dir: runs/name-priors

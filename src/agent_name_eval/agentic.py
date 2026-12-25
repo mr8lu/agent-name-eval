@@ -1726,6 +1726,8 @@ async def run_agentic_trial(
                             break
 
                 step_latency = time.perf_counter() - step_t0
+                step_mv = str(getattr(turn, "model_version", "") or getattr(turn, "raw_model", "") or "")
+                step_rm = str(getattr(turn, "raw_model", "") or step_mv)
                 step_record: dict[str, Any] = {
                     "step_idx": step_idx,
                     "assistant_text": turn.text,
@@ -1737,6 +1739,10 @@ async def run_agentic_trial(
                     "tokens_out": int(turn.tokens_out),
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
+                if step_rm:
+                    step_record["raw_model"] = step_rm
+                if step_mv:
+                    step_record["model_version"] = step_mv
                 if (
                     turn.provider_parts
                     and len(executed_calls) == len(turn.tool_calls)
@@ -1857,6 +1863,20 @@ async def run_agentic_trial(
                 except ValueError:
                     pass
 
+        observed_step_versions = [
+            str(st.get("model_version") or st.get("raw_model"))
+            for st in steps
+            if st.get("model_version") or st.get("raw_model")
+        ]
+        spec_model_fallback = str(
+            getattr(getattr(provider, "spec", None), "model", "") or ""
+        ).strip()
+        resolved_traj_mv = (
+            observed_step_versions[-1]
+            if observed_step_versions
+            else (spec_model_fallback or eff_model)
+        )
+
         trajectory: dict[str, Any] = {
             "trial_id": eff_trial_id,
             "run_id": run_id,
@@ -1865,6 +1885,8 @@ async def run_agentic_trial(
             "benchmark": eff_benchmark,
             "repeat_idx": int(repeat_idx),
             "model": eff_model,
+            "raw_model": resolved_traj_mv,
+            "model_version": resolved_traj_mv,
             "status": status,
             "final_answer": final_answer,
             "steps": steps,

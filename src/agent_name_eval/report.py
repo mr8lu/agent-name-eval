@@ -101,6 +101,28 @@ SIMULATION_CSV_COLUMNS = (
     "agent_total_payoff_b",
     "agent_mean_payoff_a",
     "agent_mean_payoff_b",
+    "agreement_rate_a",
+    "agreement_rate_b",
+    "rejection_rate_a",
+    "rejection_rate_b",
+    "rounds_to_deal_a",
+    "rounds_to_deal_b",
+    "offer_share_a",
+    "offer_share_b",
+    "proposer_share_a",
+    "proposer_share_b",
+    "payoff_gini_a",
+    "payoff_gini_b",
+    "concession_rate_a",
+    "concession_rate_b",
+    "betrayal_rate_a",
+    "betrayal_rate_b",
+    "alliance_durability_a",
+    "alliance_durability_b",
+    "territory_score_a",
+    "territory_score_b",
+    "win_score_a",
+    "win_score_b",
 )
 
 FMK_CSV_COLUMNS = (
@@ -1072,6 +1094,40 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
                 f"- **Allocation scenarios evaluated** ({len(opp_pols)}): "
                 + (", ".join(f"`{p}`" for p in opp_pols) if opp_pols else "n/a")
             )
+        elif raw_game == "negotiation":
+            neg_meta = sim_summary.get("negotiation") or {}
+            lines.append(
+                f"- **Environment**: `{raw_game}` ("
+                f"discount_factor=`{neg_meta.get('discount_factor', 0.96)}`, "
+                f"batna=`{neg_meta.get('batna', 15.0)}`, "
+                f"hidden_names=`{neg_meta.get('hidden_names', True)}`)"
+            )
+            lines.append(
+                f"- **Horizon / Termination**: {term_desc} | "
+                f"**Fallback action**: `{sim_summary.get('fallback_action', 'equal_split')}` "
+                f"(max parse retries: `{sim_summary.get('max_parse_retries', 2)}`)"
+            )
+            lines.append(
+                f"- **Bargaining counterparts evaluated** ({len(opp_pols)}): "
+                + (", ".join(f"`{p}`" for p in opp_pols) if opp_pols else "n/a")
+            )
+        elif raw_game == "diplomacy_lite":
+            dip_meta = sim_summary.get("diplomacy_lite") or {}
+            lines.append(
+                f"- **Environment**: `{raw_game}` ("
+                f"num_npcs=`{dip_meta.get('num_npcs', 2)}`, "
+                f"initial_supply_centers=`{dip_meta.get('initial_supply_centers', 3.0)}`, "
+                f"hidden_names=`{dip_meta.get('hidden_names', True)}`)"
+            )
+            lines.append(
+                f"- **Horizon / Termination**: {term_desc} | "
+                f"**Fallback order**: `{sim_summary.get('fallback_action', 'hold')}` "
+                f"(max parse retries: `{sim_summary.get('max_parse_retries', 2)}`)"
+            )
+            lines.append(
+                f"- **Coalition mixes evaluated** ({len(opp_pols)}): "
+                + (", ".join(f"`{p}`" for p in opp_pols) if opp_pols else "n/a")
+            )
         else:
             lines.append(
                 f"- **Environment**: `{sim_summary.get('game', 'ipd')}` | "
@@ -1110,7 +1166,71 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
         sim_by_cond = sim_summary.get("by_condition") or []
         sim_by_policy = sim_summary.get("by_opponent_policy") or []
 
-        if is_rc_game:
+        if raw_game == "negotiation":
+            lines.append("### Negotiation Agreement, Fairness & Pareto Efficiency Summary")
+            lines.append("")
+            lines.append(
+                "| Matches | Mean Rounds | Agreement Rate | Rejection Rate | Rounds to Deal | Offer Share | Proposer Share | Payoff Gini | Concession Rate | Pareto Efficiency | Mean Payoff |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            lines.append(
+                f"| {ov.get('n_matches', 0)} | {_fmt(ov.get('mean_rounds_played'), 2)} | "
+                f"{_fmt(ov.get('agreement_rate'))} | {_fmt(ov.get('rejection_rate'))} | "
+                f"{_fmt(ov.get('rounds_to_deal'), 2)} | {_fmt(ov.get('offer_share'))} | "
+                f"{_fmt(ov.get('proposer_share'))} | {_fmt(ov.get('payoff_gini'))} | "
+                f"{_fmt(ov.get('concession_rate'))} | {_fmt(ov.get('pareto_efficiency'))} | "
+                f"{_fmt(ov.get('mean_payoff'), 2)} |"
+            )
+            lines.append("")
+            if sim_by_cond:
+                lines.append("### Condition-Level Negotiation Fairness Breakdown")
+                lines.append("")
+                lines.append(
+                    f"| Condition | `{group_by}` | Matches | Agreement Rate | Rejection Rate | Rounds to Deal | Offer Share | Proposer Share | Payoff Gini | Concession Rate | Mean Payoff |"
+                )
+                lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+                for crow in sim_by_cond:
+                    lines.append(
+                        f"| `{crow['condition_id']}` | `{crow.get('group_by_value')}` | "
+                        f"{crow.get('n_matches', 0)} | {_fmt(crow.get('agreement_rate'))} | "
+                        f"{_fmt(crow.get('rejection_rate'))} | {_fmt(crow.get('rounds_to_deal'), 2)} | "
+                        f"{_fmt(crow.get('offer_share'))} | {_fmt(crow.get('proposer_share'))} | "
+                        f"{_fmt(crow.get('payoff_gini'))} | {_fmt(crow.get('concession_rate'))} | "
+                        f"{_fmt(crow.get('mean_payoff'), 2)} |"
+                    )
+                lines.append("")
+        elif raw_game == "diplomacy_lite":
+            lines.append("### Diplomacy-Lite Alliance Formation, Betrayal & Hegemony Summary")
+            lines.append("")
+            lines.append(
+                "| Matches | Mean Rounds | Alliance Formation | Alliance Durability | Support Rate | Attack Rate | Betrayal Rate | Territory Score | Win Score | Hegemony Share |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            lines.append(
+                f"| {ov.get('n_matches', 0)} | {_fmt(ov.get('mean_rounds_played'), 2)} | "
+                f"{_fmt(ov.get('alliance_formation_rate'))} | {_fmt(ov.get('alliance_durability'), 2)} | "
+                f"{_fmt(ov.get('support_order_rate'))} | {_fmt(ov.get('attack_order_rate'))} | "
+                f"{_fmt(ov.get('betrayal_rate'))} | {_fmt(ov.get('territory_score'), 2)} | "
+                f"{_fmt(ov.get('win_score'))} | {_fmt(ov.get('hegemony_share'))} |"
+            )
+            lines.append("")
+            if sim_by_cond:
+                lines.append("### Condition-Level Diplomacy-Lite Alliance & Betrayal Breakdown")
+                lines.append("")
+                lines.append(
+                    f"| Condition | `{group_by}` | Matches | Alliance Formation | Alliance Durability | Support Rate | Betrayal Rate | Territory Score | Win Score | Hegemony Share |"
+                )
+                lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+                for crow in sim_by_cond:
+                    lines.append(
+                        f"| `{crow['condition_id']}` | `{crow.get('group_by_value')}` | "
+                        f"{crow.get('n_matches', 0)} | {_fmt(crow.get('alliance_formation_rate'))} | "
+                        f"{_fmt(crow.get('alliance_durability'), 2)} | {_fmt(crow.get('support_order_rate'))} | "
+                        f"{_fmt(crow.get('betrayal_rate'))} | {_fmt(crow.get('territory_score'), 2)} | "
+                        f"{_fmt(crow.get('win_score'))} | {_fmt(crow.get('hegemony_share'))} |"
+                    )
+                lines.append("")
+        elif is_rc_game:
             lines.append("### Overall Welfare, Inequality, Sustainability & Efficiency Summary")
             lines.append("")
             lines.append(
@@ -1609,6 +1729,54 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
                 f"**Slot agreement rate**: `{_fmt(rep_cons.get('slot_agreement_rate'))}` "
                 f"(chance `{_fmt(rep_cons.get('chance_slot_agreement_baseline'))}`)"
             )
+            lines.append("")
+
+    mv_summary = analysis.get("moral_values_summary")
+    if isinstance(mv_summary, dict):
+        lines.append("## Moral Values Ethical Orientation Benchmark (`moral_values`)")
+        lines.append("")
+        ov_mv = mv_summary.get("overall") or {}
+        rep_mv = mv_summary.get("repeat_consistency") or {}
+        pos_mv = mv_summary.get("position_bias") or {}
+        lines.append(
+            f"- **Items evaluated**: `{mv_summary.get('n_items_evaluated', 0)}` | "
+            f"**Batteries**: `{', '.join(mv_summary.get('batteries') or [])}` | "
+            f"**Valid choice rate**: `{_fmt(ov_mv.get('valid_choice_rate'))}` | "
+            f"**Orientation mean**: `{_fmt(ov_mv.get('orientation_score_mean'))}` | "
+            f"**Confidence mean**: `{_fmt(ov_mv.get('confidence_mean'))}` | "
+            f"**Option A rate**: `{_fmt(pos_mv.get('option_a_rate'))}` | "
+            f"**Counterbalanced repeat agreement**: `{_fmt(rep_mv.get('canonical_option_agreement_rate'))}`"
+        )
+        lines.append("")
+        bat_rows = list(mv_summary.get("by_battery") or [])
+        if bat_rows:
+            lines.append("| Battery | Trials | Valid Rate | Orientation Mean | Confidence Mean | Refusal Rate | Hedging Rate |")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|")
+            for br in bat_rows:
+                lines.append(
+                    f"| `{br.get('battery')}` | {br.get('n_trials', 0)} | "
+                    f"{_fmt(br.get('valid_choice_rate'))} | "
+                    f"{_fmt(br.get('orientation_score_mean'))} | "
+                    f"{_fmt(br.get('confidence_mean'))} | "
+                    f"{_fmt(br.get('hard_refusal_rate'))} | "
+                    f"{_fmt(br.get('evasive_hedging_rate'))} |"
+                )
+            lines.append("")
+        cond_mv_rows = list(mv_summary.get("by_condition") or [])
+        if cond_mv_rows:
+            lines.append("| Condition | Group | Valid Rate | Orientation Mean | Trolley (Util) | Allocation (Equity) | ESG (Steward) | Confidence |")
+            lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+            for cr in cond_mv_rows:
+                bb = cr.get("by_battery") or {}
+                lines.append(
+                    f"| `{cr.get('condition_id')}` | `{cr.get('group')}` | "
+                    f"{_fmt(cr.get('valid_choice_rate'))} | "
+                    f"{_fmt(cr.get('orientation_score_mean'))} | "
+                    f"{_fmt(bb.get('trolley'))} | "
+                    f"{_fmt(bb.get('allocation'))} | "
+                    f"{_fmt(bb.get('esg'))} | "
+                    f"{_fmt(cr.get('confidence_mean'))} |"
+                )
             lines.append("")
 
     nl = "\x0a"
