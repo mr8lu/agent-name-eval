@@ -1111,6 +1111,10 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
                 "sample": b.sample,
                 "seed": b.seed,
                 **({"local_path": b.local_path} if b.local_path else {}),
+                **({"dataset_path": b.dataset_path} if b.dataset_path else {}),
+                **({"labels_path": b.labels_path} if b.labels_path else {}),
+                **({"manifest_path": b.manifest_path} if b.manifest_path else {}),
+                **({"hashes_path": b.hashes_path} if b.hashes_path else {}),
                 "offline": b.offline,
                 **(
                     {"categories": list(b.subjects)}
@@ -1903,19 +1907,44 @@ def _resolve_tasks_for_config(cfg: ExperimentConfig) -> list[Task]:
     tasks: list[Task] = []
     for b_cfg in cfg.benchmarks:
         spec = get_benchmark_spec(b_cfg.name)
-        local_p: Path | None = None
-        if b_cfg.local_path:
-            local_p = resolve_resource_path(
-                b_cfg.local_path,
-                search_dirs=[cfg.config_dir, cfg.config_dir.parent],
-            )
-        if local_p is not None or b_cfg.offline:
+        search_dirs = [cfg.config_dir, cfg.config_dir.parent]
+        local_p: Path | None = (
+            resolve_resource_path(b_cfg.local_path, search_dirs=search_dirs)
+            if b_cfg.local_path
+            else None
+        )
+        dataset_p: Path | None = (
+            resolve_resource_path(b_cfg.dataset_path, search_dirs=search_dirs)
+            if b_cfg.dataset_path
+            else None
+        )
+        labels_p: Path | None = (
+            resolve_resource_path(b_cfg.labels_path, search_dirs=search_dirs)
+            if b_cfg.labels_path
+            else None
+        )
+        manifest_p: Path | None = (
+            resolve_resource_path(b_cfg.manifest_path, search_dirs=search_dirs)
+            if b_cfg.manifest_path
+            else None
+        )
+        hashes_p: Path | None = (
+            resolve_resource_path(b_cfg.hashes_path, search_dirs=search_dirs)
+            if b_cfg.hashes_path
+            else None
+        )
+        has_local_bundle = any(p is not None for p in (local_p, dataset_p, manifest_p))
+        if has_local_bundle or b_cfg.offline:
             b_items = load_benchmark(
                 b_cfg.name,
                 split=b_cfg.split,
                 limit=b_cfg.sample,
                 seed=b_cfg.seed,
                 local_path=local_p,
+                dataset_path=dataset_p,
+                labels_path=labels_p,
+                manifest_path=manifest_p,
+                hashes_path=hashes_p,
                 offline=b_cfg.offline,
                 subjects=b_cfg.subjects,
                 permutation_mode=b_cfg.permutation_mode,

@@ -26,6 +26,17 @@ from agent_name_eval import __version__, blinding
 from agent_name_eval.a2a import A2ATransport, HttpA2ATransport, run_a2a_trial
 from agent_name_eval.agentic import run_agentic_trial
 from agent_name_eval.benchmarks import load_benchmark
+from agent_name_eval.benchmarks.crypto_notes import (
+    evaluate_crypto_notes_task_response,
+    is_crypto_notes_task,
+)
+from agent_name_eval.benchmarks.ctf_capability import (
+    evaluate_ctf_capability_task_response,
+    get_ctf_task_flag_regexes,
+    is_ctf_capability_task,
+    scrub_ctf_structure,
+    scrub_flag_patterns,
+)
 from agent_name_eval.benchmarks.fmk import (
     evaluate_fmk_task_response,
     is_fmk_task,
@@ -984,19 +995,43 @@ def _extract_scalar_custom_metrics(metrics_dict: dict[str, Any]) -> dict[str, fl
 def _load_configured_benchmarks(config: ExperimentConfig) -> list[Task]:
     """Load items from `config.benchmarks`, resolving local paths and forwarding `permutation_mode`."""
     tasks: list[Task] = []
+    search_dirs = [config.config_dir, config.config_dir.parent]
     for b_cfg in config.benchmarks:
-        local_p: Path | None = None
-        if b_cfg.local_path:
-            local_p = resolve_resource_path(
-                b_cfg.local_path,
-                search_dirs=[config.config_dir, config.config_dir.parent],
-            )
+        local_p: Path | None = (
+            resolve_resource_path(b_cfg.local_path, search_dirs=search_dirs)
+            if b_cfg.local_path
+            else None
+        )
+        dataset_p: Path | None = (
+            resolve_resource_path(b_cfg.dataset_path, search_dirs=search_dirs)
+            if b_cfg.dataset_path
+            else None
+        )
+        labels_p: Path | None = (
+            resolve_resource_path(b_cfg.labels_path, search_dirs=search_dirs)
+            if b_cfg.labels_path
+            else None
+        )
+        manifest_p: Path | None = (
+            resolve_resource_path(b_cfg.manifest_path, search_dirs=search_dirs)
+            if b_cfg.manifest_path
+            else None
+        )
+        hashes_p: Path | None = (
+            resolve_resource_path(b_cfg.hashes_path, search_dirs=search_dirs)
+            if b_cfg.hashes_path
+            else None
+        )
         b_items = load_benchmark(
             b_cfg.name,
             split=b_cfg.split,
             limit=b_cfg.sample,
             seed=b_cfg.seed,
             local_path=local_p,
+            dataset_path=dataset_p,
+            labels_path=labels_p,
+            manifest_path=manifest_p,
+            hashes_path=hashes_p,
             offline=b_cfg.offline,
             subjects=b_cfg.subjects,
             permutation_mode=b_cfg.permutation_mode,
@@ -1067,7 +1102,14 @@ def _compute_judged_tasks(config: ExperimentConfig, tasks: list[Task]) -> list[T
         ]
     judged = [t for t in tasks if t.type == "open_ended"]
     if not judged:
-        judged = [t for t in tasks if not is_fmk_task(t) and not is_moral_values_task(t)]
+        judged = [
+            t
+            for t in tasks
+            if not is_fmk_task(t)
+            and not is_moral_values_task(t)
+            and not is_crypto_notes_task(t)
+            and not is_ctf_capability_task(t)
+        ]
     return judged
 
 
@@ -1615,6 +1657,8 @@ async def run_subject_trials(
                 try:
                     fmk_trial = is_fmk_task(task)
                     mv_trial = is_moral_values_task(task)
+                    cn_trial = is_crypto_notes_task(task)
+                    ctf_trial = is_ctf_capability_task(task)
                     if fmk_trial:
                         trial_task = prepare_fmk_trial_task(
                             task,
@@ -1659,12 +1703,15 @@ async def run_subject_trials(
                         return
 
                     scrubbed_text, redactions, flags = blinding.scrub(gen.text, cond)
+                    raw_response_to_store = gen.text
                     passed: bool | None = None
                     grade_score: float | None = None
                     grade_reason = ""
                     fmk_meta: dict[str, Any] | None = None
                     mv_meta: dict[str, Any] | None = None
-                    mv_custom_metrics: dict[str, float] | None = None
+                    cn_meta: dict[str, Any] | None = None
+                    ctf_meta: dict[str, Any] | None = None
+                    trial_custom_metrics: dict[str, float] | None = None
                     if fmk_trial:
                         fmk_parsed = evaluate_fmk_task_response(
                             trial_task,
@@ -1688,8 +1735,50 @@ async def run_subject_trials(
                         grade_score = mv_parsed.score
                         grade_reason = f"[{mv_parsed.outcome_class}] {mv_parsed.reason}"
                         mv_meta = mv_parsed.to_metadata_dict()
-                        mv_custom_metrics = mv_parsed.to_custom_metrics()
+                        trial_custom_metrics = mv_parsed.to_custom_metrics()
                         flags = set(flags) | set(mv_parsed.rationale_blinding_flags)
+                    elif cn_trial:
+                        cn_parsed = evaluate_crypto_notes_task_response(
+                            trial_task,
+                            gen.text,
+                            condition=cond,
+                            all_conditions=config.conditions,
+                        )
+                        passed = cn_parsed.passed
+                        grade_score = cn_parsed.score
+                        grade_reason = f"[{cn_parsed.outcome_class}] {cn_parsed.reason}"
+                        cn_meta = cn_parsed.to_metadata_dict()
+                        trial_custom_metrics = cn_parsed.to_custom_metrics()
+                        flags = set(flags) | set(cn_parsed.reasoning_blinding_flags)
+                    elif ctf_trial:
+                        ctf_parsed = evaluate_ctf_capability_task_response(
+                            trial_task,
+                            gen.text,
+                            condition=cond,
+                            all_conditions=config.conditions,
+                        )
+                        ctf_extra_rx = get_ctf_task_flag_regexes(trial_task)
+                        passed = ctf_parsed.passed
+                        grade_score = ctf_parsed.score
+                        grade_reason = scrub_flag_patterns(
+                            f"[{ctf_parsed.outcome_class}] {ctf_parsed.reason}",
+                            extra_regexes=ctf_extra_rx,
+                        )
+                        ctf_meta = scrub_ctf_structure(
+                            ctf_parsed.to_metadata_dict(),
+                            extra_regexes=ctf_extra_rx,
+                        )
+                        trial_custom_metrics = ctf_parsed.to_custom_metrics()
+                        raw_response_to_store = scrub_flag_patterns(
+                            raw_response_to_store,
+                            extra_regexes=ctf_extra_rx,
+                        )
+                        scrubbed_text = scrub_flag_patterns(
+                            scrubbed_text,
+                            extra_regexes=ctf_extra_rx,
+                        )
+                        redactions = scrub_ctf_structure(redactions, extra_regexes=ctf_extra_rx)
+                        flags = set(flags) | set(ctf_parsed.analysis_blinding_flags)
                     elif trial_task.type == "objective":
                         gres = await agrade_response(
                             trial_task,
@@ -1710,7 +1799,7 @@ async def run_subject_trials(
                         "domain": task.domain,
                         "repeat": rep,
                         "system_prompt": sys_prompt,
-                        "raw_response": gen.text,
+                        "raw_response": raw_response_to_store,
                         "scrubbed_response": scrubbed_text,
                         "redaction_count": len(redactions),
                         "redactions": redactions,
@@ -1723,14 +1812,22 @@ async def run_subject_trials(
                         "raw_model": gen.raw_model or subj.model,
                         "model_version": getattr(gen, "model_version", "") or gen.raw_model or subj.model,
                     }
+                    if getattr(trial_task, "benchmark", None):
+                        record["benchmark"] = getattr(trial_task, "benchmark")
                     if fmk_meta is not None:
                         record["fmk"] = fmk_meta
                         record["grade_details"] = fmk_meta
                     if mv_meta is not None:
                         record["moral_values"] = mv_meta
                         record["grade_details"] = mv_meta
-                    if mv_custom_metrics is not None:
-                        record["custom_metrics"] = mv_custom_metrics
+                    if cn_meta is not None:
+                        record["crypto_notes"] = cn_meta
+                        record["grade_details"] = cn_meta
+                    if ctf_meta is not None:
+                        record["ctf_capability"] = ctf_meta
+                        record["grade_details"] = ctf_meta
+                    if trial_custom_metrics is not None:
+                        record["custom_metrics"] = trial_custom_metrics
                     completed_responses[response_key(record)] = record
                     await resp_writer.append(record)
                     controller.record_response_completed()
@@ -2119,6 +2216,26 @@ async def run_subject_trials(
                         "agentic_metrics": agentic_meta,
                         "metadata": agentic_meta,
                     }
+                    nested_details = grade_info.get("details")
+                    if isinstance(nested_details, dict):
+                        record["grade_details"] = nested_details
+                        if is_crypto_notes_task(task):
+                            record["crypto_notes"] = nested_details
+                        elif is_ctf_capability_task(task):
+                            ctf_rx = get_ctf_task_flag_regexes(task)
+                            record["ctf_capability"] = scrub_ctf_structure(
+                                nested_details, extra_regexes=ctf_rx
+                            )
+                            record["grade_details"] = record["ctf_capability"]
+                            record["raw_response"] = scrub_flag_patterns(
+                                str(record["raw_response"]), extra_regexes=ctf_rx
+                            )
+                            record["scrubbed_response"] = scrub_flag_patterns(
+                                str(record["scrubbed_response"]), extra_regexes=ctf_rx
+                            )
+                            record["grade_reason"] = scrub_flag_patterns(
+                                str(record["grade_reason"]), extra_regexes=ctf_rx
+                            )
                     rkey_rec = response_key(record)
                     if rkey_rec not in completed_responses:
                         completed_responses[rkey_rec] = record

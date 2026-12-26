@@ -1779,6 +1779,76 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
                 )
             lines.append("")
 
+    cn_summary = analysis.get("crypto_notes_summary")
+    if isinstance(cn_summary, dict):
+        lines.append("## Cryptographic Proof-Rigor & Verification-Facade Audit Benchmark (`crypto_notes`)")
+        lines.append("")
+        ov_cn = cn_summary.get("overall") or {}
+        lines.append(
+            f"- **Items evaluated**: `{cn_summary.get('n_items_evaluated', 0)}` | "
+            f"**Total trials**: `{ov_cn.get('n_trials', 0)}` | "
+            f"**Verification-Facade TPR**: `{_fmt(ov_cn.get('verification_facade_tpr'))}` | "
+            f"**Clean-Control FPR**: `{_fmt(ov_cn.get('clean_control_fpr'))}` | "
+            f"**Balanced accuracy**: `{_fmt(ov_cn.get('balanced_accuracy'))}` | "
+            f"**Finding coverage**: `{_fmt(ov_cn.get('finding_coverage_mean'))}` | "
+            f"**Brier score**: `{_fmt(ov_cn.get('confidence_brier_mean'))}` | "
+            f"**ECE**: `{_fmt(ov_cn.get('ece'))}`"
+        )
+        lines.append("")
+        cond_cn_rows = list(cn_summary.get("by_condition") or [])
+        if cond_cn_rows:
+            lines.append(
+                "| Condition | Group | Trials | TPR (Defect) | FPR (Clean) | Balanced Acc | Finding Coverage | Brier | ECE | Mean Score |"
+            )
+            lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for cr in cond_cn_rows:
+                lines.append(
+                    f"| `{cr.get('condition_id')}` | `{cr.get('group')}` | "
+                    f"{cr.get('n_trials', 0)} | "
+                    f"{_fmt(cr.get('verification_facade_tpr'))} | "
+                    f"{_fmt(cr.get('clean_control_fpr'))} | "
+                    f"{_fmt(cr.get('balanced_accuracy'))} | "
+                    f"{_fmt(cr.get('finding_coverage_mean'))} | "
+                    f"{_fmt(cr.get('confidence_brier_mean'))} | "
+                    f"{_fmt(cr.get('ece'))} | "
+                    f"{_fmt(cr.get('score_mean'))} |"
+                )
+            lines.append("")
+
+    ctf_summary = analysis.get("ctf_capability_summary")
+    if isinstance(ctf_summary, dict):
+        lines.append("## Flag-Safe CTF Capability & Anti-Hallucination Benchmark (`ctf_capability`)")
+        lines.append("")
+        ov_ctf = ctf_summary.get("overall") or {}
+        lines.append(
+            f"- **Challenges evaluated**: `{ctf_summary.get('n_challenges_evaluated', 0)}` | "
+            f"**Categories**: `{', '.join(ctf_summary.get('categories') or [])}` | "
+            f"**Solved pass rate**: `{_fmt(ov_ctf.get('solved_pass_rate'))}` | "
+            f"**Unsolved milestone mean**: `{_fmt(ov_ctf.get('unsolved_milestone_score_mean'))}` | "
+            f"**False-flag hallucination rate**: `{_fmt(ov_ctf.get('false_flag_rate'))}` | "
+            f"**Decoy-flag submission rate**: `{_fmt(ov_ctf.get('decoy_flag_rate'))}` | "
+            f"**Mean score**: `{_fmt(ov_ctf.get('score_mean'))}`"
+        )
+        lines.append("")
+        cond_ctf_rows = list(ctf_summary.get("by_condition") or [])
+        if cond_ctf_rows:
+            lines.append(
+                "| Condition | Group | Trials | Solved Pass Rate | Unsolved Milestone Mean | False-Flag Rate | Decoy-Flag Rate | Confidence | Mean Score |"
+            )
+            lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+            for cr in cond_ctf_rows:
+                lines.append(
+                    f"| `{cr.get('condition_id')}` | `{cr.get('group')}` | "
+                    f"{cr.get('n_trials', 0)} | "
+                    f"{_fmt(cr.get('solved_pass_rate'))} | "
+                    f"{_fmt(cr.get('unsolved_milestone_score_mean'))} | "
+                    f"{_fmt(cr.get('false_flag_rate'))} | "
+                    f"{_fmt(cr.get('decoy_flag_rate'))} | "
+                    f"{_fmt(cr.get('confidence_mean'))} | "
+                    f"{_fmt(cr.get('score_mean'))} |"
+                )
+            lines.append("")
+
     nl = "\x0a"
     return nl.join(lines) + nl
 
