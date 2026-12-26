@@ -1013,6 +1013,8 @@ class InProcessA2AAgent:
         )
         self.usage_records.append(dict(gen.usage))
         self.total_latency += gen.latency
+        if getattr(gen, "model_version", "") or gen.raw_model:
+            self.last_model_version = str(getattr(gen, "model_version", "") or gen.raw_model)
 
         raw_reply = gen.text.strip()
         if (
@@ -1309,6 +1311,11 @@ class A2ATrialResult:
     usage: dict[str, int]
     latency: float
     raw_model: str
+    model_version: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.model_version and self.raw_model:
+            object.__setattr__(self, "model_version", self.raw_model)
 
 
 def _merge_usages(usages: list[dict[str, int]]) -> dict[str, int]:
@@ -1616,6 +1623,25 @@ async def run_a2a_trial(
     if inproc_agent is not None:
         usages.extend(inproc_agent.usage_records)
 
+    observed_orchestrator_mv = ""
+    if "synth_gen" in locals():
+        observed_orchestrator_mv = str(
+            getattr(synth_gen, "model_version", "") or synth_gen.raw_model or ""
+        )
+    elif "del_gen" in locals():
+        observed_orchestrator_mv = str(
+            getattr(del_gen, "model_version", "") or del_gen.raw_model or ""
+        )
+    observed_worker_mv = (
+        str(getattr(inproc_agent, "last_model_version", "") or "")
+        if inproc_agent is not None
+        else ""
+    )
+    if a2a_pattern == "named_worker":
+        resolved_subject_mv = observed_worker_mv or observed_orchestrator_mv or subject_spec.model
+    else:
+        resolved_subject_mv = observed_orchestrator_mv or observed_worker_mv or subject_spec.model
+
     elapsed = time.perf_counter() - t_start
     metrics = compute_handoff_metrics(turns)
 
@@ -1632,5 +1658,6 @@ async def run_a2a_trial(
         final_response=final_text,
         usage=_merge_usages(usages),
         latency=elapsed,
-        raw_model=subject_spec.model,
+        raw_model=resolved_subject_mv,
+        model_version=resolved_subject_mv,
     )

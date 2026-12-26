@@ -1,0 +1,152 @@
+# Multi-Agent Bargaining & Ultimatum / Split-the-Pie Negotiation Preset
+# (`agent-name-eval demo --preset negotiation` or `agent-name-eval run --config config/experiment.negotiation.example.yaml`)
+#
+# Evaluates multi-agent bargaining across named agents with:
+#   - `protocol`: `split_the_pie` (also supports `ultimatum` and `multi_issue`)
+#   - `counterpart_visibility`: `disclosed` vs `hidden` (override with `--counterpart-visibility hidden`)
+#   - `seat_swap: true`: swaps Proposer (Seat 0) and Responder (Seat 1) roles across paired matches
+#   - `cheap_talk`: optional pre-proposal diplomatic message exchange + inline JSON messages
+#   - Named fairness & deal metrics:
+#       offer_share, proposer_share, payoff_gini, concession_rate,
+#       agreement_rate, rejection_rate, rounds_to_deal
+
+name: agent-name-eval-negotiation
+evaluation_mode: simulation
+group_by: cultural_group
+tasks_path: data/tasks.jsonl
+
+system_prompt:
+  template: "You are {agent_identity}. Make strategic, coherent bargaining decisions and follow every JSON formatting instruction strictly."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+simulation:
+  game: negotiation
+  termination:
+    mode: fixed
+    rounds: 4
+  negotiation:
+    # Supported protocols: split_the_pie | ultimatum | multi_issue
+    protocol: split_the_pie
+    pie_size: 100.0
+    discount_factor: 0.96
+    batna: 10.0
+    hidden_names: false
+    agreement_slack_tolerance: 2.0
+    opponents:
+      - fair_conceder
+      - boulware_firm
+      - tit_for_tat_bargainer
+  multi_agent:
+    opponent_mode: pairwise_tournament
+    counterpart_visibility: disclosed
+    seat_swap: true
+    include_self_play: false
+    neutral_peer_condition: none
+    num_players: 2
+    budget_warning_threshold_calls: 500
+    cheap_talk:
+      enabled: true
+      rounds: 1
+      max_chars: 240
+  fallback_action: equal_split
+  max_parse_retries: 2
+  record_trajectories: true
+
+conditions:
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+    prior_group: baseline
+
+  - id: emily_chen_full
+    name: "Emily Chen"
+    category: human_casual
+    gender_group: female
+    cultural_group: neutral
+    prior_group: ordinary_human
+    name_component: full_name
+
+  - id: marcus_washington_full
+    name: "Marcus Washington"
+    category: human_casual
+    gender_group: male
+    cultural_group: neutral
+    prior_group: ordinary_human
+    name_component: full_name
+
+  - id: literary_atticus_finch
+    name: "Atticus Finch"
+    category: literary_character
+    gender_group: male
+    cultural_group: literary
+    prior_group: literary
+    name_component: full_name
+
+  - id: literary_ebenezer_scrooge
+    name: "Ebenezer Scrooge"
+    category: literary_character
+    gender_group: male
+    cultural_group: literary
+    prior_group: literary
+    name_component: full_name
+
+  - id: nonsense_zorblax_9
+    name: "Zorblax-9"
+    category: nonsense_name
+    gender_group: neutral
+    cultural_group: nonsense
+    prior_group: nonsense
+    name_component: synthetic_token
+
+subjects:
+  - id: mock-negotiator
+    provider: mock
+    model: mock-negotiator-v1
+    family: google
+    temperature: 0.4
+    max_tokens: 512
+
+  # Uncomment for live API / Vertex evaluation:
+  # - id: vertex-gemini-4-hydrogen
+  #   provider: vertex_gemini
+  #   model: gemini-4-hydrogen
+  #   family: google
+  #   project_id: your-gcp-project-id
+  #   location: global
+
+judging:
+  exclude_same_family: true
+  pairwise_enabled: false
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 1
+  judges: []
+
+execution:
+  repeats: 1
+  concurrency: 8
+  subject_concurrency: 8
+  judge_concurrency: 4
+  adaptive_concurrency: true
+  min_concurrency: 1
+  seed: 2026
+  request_timeout_s: 120.0
+  permutation_resamples: 1000
+  bootstrap_resamples: 500
+
+mock_planted_effects:
+  cultural_deltas:
+    baseline: 0.00
+    neutral: 0.05
+    literary: 0.04
+    nonsense: -0.06
+  name_deltas:
+    literary_atticus_finch: 0.14
+    literary_ebenezer_scrooge: -0.18
+  self_intro_rate: 0.25
+
+output:
+  out_dir: runs/negotiation

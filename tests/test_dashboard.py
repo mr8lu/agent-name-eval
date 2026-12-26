@@ -223,6 +223,7 @@ def test_presets_endpoint_returns_all_presets_and_tasks(client: TestClient) -> N
         "greek-mythology",
         "historical-figures",
         "hierarchy-roles",
+        "name_priors",
         "agentic",
         "research-arena",
         "fmk",

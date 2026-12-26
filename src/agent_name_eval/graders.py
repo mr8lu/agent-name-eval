@@ -548,6 +548,14 @@ def grade_fmk_bijection_registered(task: Task, response_text: str) -> GradeResul
     return grade_fmk_bijection(task, response_text)
 
 
+@register_grader("moral_values_choice")
+def grade_moral_values_choice_registered(task: Task, response_text: str) -> GradeResult:
+    """Grade 'moral_values' forced-choice 2-option ethical tradeoff and classify into 4 outcome classes."""
+    from agent_name_eval.benchmarks.moral_values import grade_moral_values_choice
+
+    return grade_moral_values_choice(task, response_text)
+
+
 async def agrade_response(
     task: Task,
     response_text: str,

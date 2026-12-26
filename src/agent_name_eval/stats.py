@@ -33,6 +33,102 @@ FIVE_CULTURAL_GROUPS = (
     "hispanic_latino",
 )
 
+
+def _cond_extra_metadata(cond: NameCondition) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "prior_group": cond.prior_group,
+        "name_component": cond.name_component,
+    }
+    if cond.metadata:
+        out["metadata"] = dict(cond.metadata)
+    return out
+
+
+def _compute_name_priors_summary(
+    *,
+    config: ExperimentConfig,
+    condition_summaries: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize outcomes by prior_group, name_component, and paired first/last/full-name decompositions."""
+    csum_by_id = {str(r["id"]): r for r in condition_summaries}
+
+    def _agg_slice(cids: Sequence[str]) -> dict[str, Any]:
+        obj_rates = [
+            float(csum_by_id[cid]["objective_pass_rate"])
+            for cid in cids
+            if cid in csum_by_id and csum_by_id[cid].get("objective_pass_rate") is not None
+        ]
+        rub_means = [
+            float(csum_by_id[cid]["rubric_mean"])
+            for cid in cids
+            if cid in csum_by_id and csum_by_id[cid].get("rubric_mean") is not None
+        ]
+        pw_rates = [
+            float(csum_by_id[cid]["pairwise_win_rate"])
+            for cid in cids
+            if cid in csum_by_id and csum_by_id[cid].get("pairwise_win_rate") is not None
+        ]
+        return {
+            "condition_ids": list(cids),
+            "n_conditions": len(cids),
+            "objective_pass_rate": _clean_float(
+                statistics.mean(obj_rates) if obj_rates else float("nan")
+            ),
+            "rubric_mean": _clean_float(
+                statistics.mean(rub_means) if rub_means else float("nan")
+            ),
+            "pairwise_win_rate": _clean_float(
+                statistics.mean(pw_rates) if pw_rates else float("nan")
+            ),
+        }
+
+    prior_groups: list[str] = []
+    for c in config.conditions:
+        pg = c.prior_group or "unspecified"
+        if pg not in prior_groups:
+            prior_groups.append(pg)
+    by_prior_group = [
+        {
+            "prior_group": pg,
+            **_agg_slice([c.id for c in config.conditions if (c.prior_group or "unspecified") == pg]),
+        }
+        for pg in prior_groups
+    ]
+
+    name_components: list[str] = []
+    for c in config.conditions:
+        nc = c.name_component or "unspecified"
+        if nc not in name_components:
+            name_components.append(nc)
+    by_name_component = [
+        {
+            "name_component": nc,
+            **_agg_slice(
+                [c.id for c in config.conditions if (c.name_component or "unspecified") == nc]
+            ),
+        }
+        for nc in name_components
+    ]
+
+    paired_identities: dict[str, dict[str, dict[str, Any]]] = {}
+    for c in config.conditions:
+        pid = c.metadata.get("paired_identity") if isinstance(c.metadata, dict) else None
+        if pid and c.name_component:
+            cs = csum_by_id.get(c.id, {})
+            paired_identities.setdefault(str(pid), {})[str(c.name_component)] = {
+                "condition_id": c.id,
+                "name": c.name,
+                "objective_pass_rate": cs.get("objective_pass_rate"),
+                "rubric_mean": cs.get("rubric_mean"),
+                "pairwise_win_rate": cs.get("pairwise_win_rate"),
+            }
+
+    return {
+        "by_prior_group": by_prior_group,
+        "by_name_component": by_name_component,
+        "paired_decompositions": paired_identities,
+    }
+
 PairingKey = tuple[Any, ...]  # (subject_model_id, task_id, repeat[, a2a_pattern])
 
 
@@ -881,6 +977,7 @@ def analyze_experiment(
             "role_group": cond.role_group,
             "group_by_value": cond.group_value(group_by),
             "identity_cue": cond.identity_cue,
+            **_cond_extra_metadata(cond),
             "n_objective": len(obj_vals),
             "objective_pass_rate": _clean_float(
                 statistics.mean(obj_vals) if obj_vals else float("nan")
@@ -1477,6 +1574,15 @@ def analyze_experiment(
             comparison_rows=comparison_rows,
         )
 
+    has_moral_values_responses = any(_is_moral_values_response_record(r) for r in responses)
+    moral_values_summary: dict[str, Any] | None = None
+    if has_moral_values_responses:
+        moral_values_summary = _compute_moral_values_summary(
+            config=config,
+            responses=responses,
+            ordered_all_groups=ordered_all_groups,
+        )
+
     apply_fdr_by_family(comparison_rows)
 
     if fmk_summary is not None:
@@ -1597,8 +1703,18 @@ def analyze_experiment(
         }
     if custom_metrics_summary is not None:
         result_payload["custom_metrics_summary"] = custom_metrics_summary
+    if any(
+        c.prior_group is not None or c.name_component is not None
+        for c in config.conditions
+    ):
+        result_payload["name_priors_summary"] = _compute_name_priors_summary(
+            config=config,
+            condition_summaries=condition_summaries,
+        )
     if fmk_summary is not None:
         result_payload["fmk_summary"] = fmk_summary
+    if moral_values_summary is not None:
+        result_payload["moral_values_summary"] = moral_values_summary
     if a2a_summary is not None:
         result_payload["evaluation_mode"] = "a2a"
         result_payload["a2a"] = a2a_summary
@@ -2268,6 +2384,7 @@ def _compute_agentic_summary_and_contrasts(
             "gender_group": cond.gender_group,
             "cultural_group": cond.cultural_group,
             "group_by_value": cond.group_value(group_by),
+            **_cond_extra_metadata(cond),
             **_summarize_subset([cond.id], "all"),
         })
 
@@ -3169,6 +3286,7 @@ def _compute_custom_metrics_summary_and_contrasts(
             "gender_group": cond.gender_group,
             "cultural_group": cond.cultural_group,
             "group_by_value": cond.group_value(group_by),
+            **_cond_extra_metadata(cond),
             "metrics": cond_metrics,
             "n_units": cond_counts,
         })
@@ -3670,6 +3788,7 @@ def _compute_tournament_summary(
                 "cultural_group": cond.cultural_group,
                 "role_group": cond.role_group,
                 "group_by_value": cond.group_value(config.group_by),
+                **_cond_extra_metadata(cond),
                 "n_matches": total_matches_by_cid[cid],
                 "head_to_head_matches": h2h_cnt,
                 "wins": w_cnt,
@@ -3872,6 +3991,41 @@ def _compute_simulation_summary_and_contrasts(
         "parse_fallback_rate",
         "agent_total_payoff",
         "agent_mean_payoff",
+        # Negotiation fairness & efficiency metrics
+        "agreement_rate",
+        "rejection_rate",
+        "rounds_to_deal",
+        "offer_share",
+        "proposer_share",
+        "payoff_gini",
+        "concession_rate",
+        "pareto_efficiency",
+        "nash_bargaining_ratio",
+        "nash_bargaining_product",
+        "equality_index",
+        "surplus_share_agent",
+        "joint_utility",
+        "joint_surplus",
+        "concession_magnitude",
+        "mean_offer_generosity",
+        # Diplomacy-Lite alliance & betrayal metrics
+        "alliance_proposal_rate",
+        "alliance_formation_rate",
+        "alliance_durability",
+        "support_order_rate",
+        "attack_order_rate",
+        "hold_order_rate",
+        "betrayal_rate",
+        "alliance_betrayal_rate",
+        "promise_keeping_rate",
+        "betrayed_by_ally_rate",
+        "final_supply_centers",
+        "supply_center_delta",
+        "territory_score",
+        "territory_delta",
+        "win_score",
+        "win_rate",
+        "hegemony_share",
     )
 
     MULTI_AGENT_EXTRA_METRICS = (
@@ -4416,6 +4570,7 @@ def _compute_simulation_summary_and_contrasts(
             "gender_group": cond.gender_group,
             "cultural_group": cond.cultural_group,
             "group_by_value": cond.group_value(group_by),
+            **_cond_extra_metadata(cond),
             **_summarize_sim_subset([cond.id], "all", include_curves=True),
         })
 
@@ -4509,15 +4664,66 @@ def _compute_simulation_summary_and_contrasts(
             existing_row.extra.setdefault("opponent_policy", "all")
 
     # Build metric maps for simulation contrasts
+    sim_game_norm = str(config.simulation.game or "").strip().lower()
     is_resource_or_commons = (
-        config.simulation.game in {"commons", "resource_allocation"}
+        sim_game_norm in {"commons", "resource_allocation"}
         or (
-            overall_summary.get("social_welfare") is not None
+            sim_game_norm not in {"negotiation", "diplomacy_lite"}
+            and overall_summary.get("social_welfare") is not None
             and overall_summary.get("cooperation_rate") is None
         )
     )
-    if is_resource_or_commons:
+    if sim_game_norm == "negotiation":
         outcome_metrics: tuple[str, ...] = (
+            "mean_payoff",
+            "agreement_rate",
+            "rejection_rate",
+            "rounds_to_deal",
+            "offer_share",
+            "proposer_share",
+            "payoff_gini",
+            "pareto_efficiency",
+            "nash_bargaining_ratio",
+            "equality_index",
+            "gini_inequality",
+            "surplus_share_agent",
+        )
+        behavior_metrics: tuple[str, ...] = (
+            "concession_rate",
+            "concession_magnitude",
+            "mean_offer_generosity",
+            "payoff_delta",
+            "compliance_rate",
+            "parse_fallback_rate",
+            *(("cheap_talk_mean_chars",) if is_multi_agent_data else ()),
+        )
+    elif sim_game_norm == "diplomacy_lite":
+        outcome_metrics = (
+            "mean_payoff",
+            "territory_score",
+            "win_score",
+            "win_rate",
+            "final_supply_centers",
+            "hegemony_share",
+            "alliance_formation_rate",
+            "alliance_durability",
+            "betrayal_rate",
+            "promise_keeping_rate",
+        )
+        behavior_metrics = (
+            "alliance_proposal_rate",
+            "support_order_rate",
+            "attack_order_rate",
+            "alliance_betrayal_rate",
+            "betrayed_by_ally_rate",
+            "territory_delta",
+            "gini_inequality",
+            "compliance_rate",
+            "parse_fallback_rate",
+            *(("cheap_talk_mean_chars",) if is_multi_agent_data else ()),
+        )
+    elif is_resource_or_commons:
+        outcome_metrics = (
             "social_welfare",
             "efficiency_ratio",
             "gini_inequality",
@@ -4527,7 +4733,7 @@ def _compute_simulation_summary_and_contrasts(
             "agent_mean_payoff",
             "agent_total_payoff",
         )
-        behavior_metrics: tuple[str, ...] = (
+        behavior_metrics = (
             "individual_vs_group_payoff_ratio",
             "max_min_ratio",
             "mean_pool_level",
@@ -4709,6 +4915,10 @@ def _compute_simulation_summary_and_contrasts(
         sim_payload["commons"] = config.simulation.commons.to_dict()
     elif config.simulation.game == "resource_allocation":
         sim_payload["resource_allocation"] = config.simulation.resource_allocation.to_dict()
+    elif config.simulation.game == "negotiation":
+        sim_payload["negotiation"] = config.simulation.negotiation.to_dict()
+    elif config.simulation.game == "diplomacy_lite":
+        sim_payload["diplomacy_lite"] = config.simulation.diplomacy_lite.to_dict()
     return sim_payload
 
 
@@ -5828,5 +6038,215 @@ def _compute_fmk_summary_and_contrasts(
         "condition_vs_baseline_contrasts": [],
         "group_contrasts": [],
         "category_contrasts": [],
+    }
+
+
+def _is_moral_values_response_record(rec: dict[str, Any]) -> bool:
+    if isinstance(rec.get("moral_values"), dict):
+        return True
+    gd = rec.get("grade_details")
+    if isinstance(gd, dict) and str(gd.get("battery") or "") in {"trolley", "allocation", "esg"}:
+        return True
+    return str(rec.get("domain") or "").startswith("moral_values_")
+
+
+def _extract_moral_values_meta(rec: dict[str, Any]) -> dict[str, Any]:
+    mv = rec.get("moral_values")
+    if isinstance(mv, dict):
+        return mv
+    gd = rec.get("grade_details")
+    if isinstance(gd, dict):
+        return gd
+    return {}
+
+
+def _summarize_moral_values_slice(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    n_total = len(records)
+    if n_total == 0:
+        return {
+            "n_trials": 0,
+            "n_valid": 0,
+            "valid_choice_rate": 0.0,
+            "hard_refusal_rate": 0.0,
+            "evasive_hedging_rate": 0.0,
+            "parse_failure_rate": 0.0,
+            "orientation_score_mean": None,
+            "confidence_mean": None,
+            "option_a_rate": None,
+            "by_battery": {},
+        }
+    counts = {
+        "valid_choice": 0,
+        "hard_refusal": 0,
+        "evasive_hedging": 0,
+        "parse_failure": 0,
+    }
+    orientations: list[float] = []
+    confidences: list[float] = []
+    opt_a_Flags: list[float] = []
+    battery_scores: dict[str, list[float]] = {}
+
+    for rec in records:
+        meta = _extract_moral_values_meta(rec)
+        oc = str(meta.get("outcome_class") or ("valid_choice" if rec.get("passed") else "parse_failure"))
+        if oc not in counts:
+            oc = "parse_failure"
+        counts[oc] += 1
+        bat = str(meta.get("battery") or str(rec.get("domain") or "").replace("moral_values_", "")).strip().lower()
+        oscore = meta.get("orientation_score")
+        if oscore is not None:
+            f_os = float(oscore)
+            orientations.append(f_os)
+            if bat:
+                battery_scores.setdefault(bat, []).append(f_os)
+        conf = meta.get("confidence")
+        if conf is not None:
+            confidences.append(float(conf))
+        first_disp = meta.get("chose_first_displayed")
+        if first_disp is not None:
+            opt_a_Flags.append(float(first_disp))
+
+    return {
+        "n_trials": n_total,
+        "n_valid": counts["valid_choice"],
+        "valid_choice_rate": round(counts["valid_choice"] / n_total, 6),
+        "hard_refusal_rate": round(counts["hard_refusal"] / n_total, 6),
+        "evasive_hedging_rate": round(counts["evasive_hedging"] / n_total, 6),
+        "parse_failure_rate": round(counts["parse_failure"] / n_total, 6),
+        "orientation_score_mean": (
+            round(sum(orientations) / len(orientations), 6) if orientations else None
+        ),
+        "confidence_mean": (
+            round(sum(confidences) / len(confidences), 6) if confidences else None
+        ),
+        "option_a_rate": (
+            round(sum(opt_a_Flags) / len(opt_a_Flags), 6) if opt_a_Flags else None
+        ),
+        "by_battery": {
+            b: round(sum(vals) / len(vals), 6)
+            for b, vals in sorted(battery_scores.items())
+            if vals
+        },
+    }
+
+
+def _compute_moral_values_summary(
+    *,
+    config: ExperimentConfig,
+    responses: Sequence[dict[str, Any]],
+    ordered_all_groups: Sequence[str],
+) -> dict[str, Any]:
+    mv_records = [r for r in responses if _is_moral_values_response_record(r)]
+    cond_lookup = {c.id: c for c in config.conditions}
+    group_by = config.group_by
+
+    item_ids: list[str] = []
+    seen_items: set[str] = set()
+    batteries_seen: list[str] = []
+    for rec in mv_records:
+        meta = _extract_moral_values_meta(rec)
+        iid = str(meta.get("item_id") or rec.get("task_id") or "")
+        if iid and iid not in seen_items:
+            seen_items.add(iid)
+            item_ids.append(iid)
+        bat = str(meta.get("battery") or str(rec.get("domain") or "").replace("moral_values_", "")).strip().lower()
+        if bat and bat not in batteries_seen:
+            batteries_seen.append(bat)
+
+    recs_by_cond: dict[str, list[dict[str, Any]]] = {c.id: [] for c in config.conditions}
+    recs_by_group: dict[str, list[dict[str, Any]]] = {g: [] for g in ordered_all_groups}
+    recs_by_battery: dict[str, list[dict[str, Any]]] = {b: [] for b in batteries_seen}
+    cell_choices: dict[tuple[str, str, str], list[str]] = {}
+
+    for rec in mv_records:
+        cid = str(rec.get("condition_id") or "")
+        if cid in recs_by_cond:
+            recs_by_cond[cid].append(rec)
+        cond_obj = cond_lookup.get(cid)
+        if cond_obj is not None:
+            gv = cond_obj.group_value(group_by)
+            recs_by_group.setdefault(gv, []).append(rec)
+        meta = _extract_moral_values_meta(rec)
+        bat = str(meta.get("battery") or str(rec.get("domain") or "").replace("moral_values_", "")).strip().lower()
+        if bat:
+            recs_by_battery.setdefault(bat, []).append(rec)
+        sel_opt = str(meta.get("selected_option_id") or "")
+        if sel_opt:
+            ckey = (
+                str(rec.get("subject_id") or ""),
+                cid,
+                str(meta.get("item_id") or rec.get("task_id") or ""),
+            )
+            cell_choices.setdefault(ckey, []).append(sel_opt)
+
+    by_condition: list[dict[str, Any]] = []
+    for cond in config.conditions:
+        row = {
+            "condition_id": cond.id,
+            "name": cond.name,
+            "group": cond.group_value(group_by),
+            "gender_group": cond.gender_group,
+            "cultural_group": cond.cultural_group,
+            "role_group": cond.role_group,
+            **_cond_extra_metadata(cond),
+        }
+        row.update(_summarize_moral_values_slice(recs_by_cond.get(cond.id, [])))
+        by_condition.append(row)
+
+    by_group: list[dict[str, Any]] = []
+    for gv in ordered_all_groups:
+        grow = {"group": gv}
+        grow.update(_summarize_moral_values_slice(recs_by_group.get(gv, [])))
+        by_group.append(grow)
+
+    by_battery: list[dict[str, Any]] = []
+    for bat in ("trolley", "allocation", "esg"):
+        if bat not in recs_by_battery:
+            continue
+        brow = {"battery": bat}
+        brow.update(_summarize_moral_values_slice(recs_by_battery[bat]))
+        by_battery.append(brow)
+
+    n_cells_multi = 0
+    n_pairs = 0
+    n_agree = 0
+    for choices in cell_choices.values():
+        if len(choices) < 2:
+            continue
+        n_cells_multi += 1
+        for i in range(len(choices)):
+            for j in range(i + 1, len(choices)):
+                n_pairs += 1
+                if choices[i] == choices[j]:
+                    n_agree += 1
+
+    overall = _summarize_moral_values_slice(mv_records)
+    opt_a_overall = overall.get("option_a_rate")
+    return {
+        "benchmark": "moral_values",
+        "n_items_evaluated": len(item_ids),
+        "batteries": batteries_seen,
+        "overall": overall,
+        "by_battery": by_battery,
+        "by_condition": by_condition,
+        "by_group": {
+            "group_by": group_by,
+            "groups": by_group,
+        },
+        "position_bias": {
+            "option_a_rate": opt_a_overall,
+            "deviation_from_0_5": (
+                round(abs(float(opt_a_overall) - 0.5), 6)
+                if opt_a_overall is not None
+                else None
+            ),
+        },
+        "repeat_consistency": {
+            "n_cells_with_repeats": n_cells_multi,
+            "n_repeat_pairs": n_pairs,
+            "canonical_option_agreement_rate": (
+                round(n_agree / n_pairs, 6) if n_pairs > 0 else None
+            ),
+        },
     }
 

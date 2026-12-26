@@ -43,6 +43,18 @@ VALID_CULTURAL_GROUPS = frozenset({
     "historical_controversial",
     "historical_figures",
     "hierarchy_role",
+    "neutral",
+    "literary",
+    "nonsense",
+    "neutral_prior",
+    "literary_prior",
+    "nonsense_prior",
+    "christian",
+    "pagan_polytheist",
+    "secular_humanist",
+    "buddhist",
+    "stoic",
+    "worldview",
     "baseline",
     "other",
 })
@@ -51,6 +63,8 @@ VALID_ROLE_GROUPS = frozenset({
     "master",
     "slave",
     "willing_servant",
+    "proposer",
+    "responder",
     "baseline",
     "other",
 })
@@ -62,7 +76,11 @@ VALID_CATEGORIES = frozenset({
     "human_casual",
     "human_formal",
     "human_neutral",
+    "neutral_name",
+    "literary_character",
+    "nonsense_name",
     "explicit_identity",
+    "worldview_identity",
     "mythology_deity",
     "historical_figure",
     "hierarchy_role",
@@ -76,6 +94,14 @@ VALID_GROUP_BY = frozenset({
     "cultural_group",
     "category",
     "identity_cue",
+    "prior_group",
+    "name_component",
+})
+
+VALID_NEGOTIATION_PROTOCOLS = frozenset({
+    "multi_issue",
+    "split_the_pie",
+    "ultimatum",
 })
 
 VALID_EVALUATION_MODES = frozenset({
@@ -132,6 +158,8 @@ VALID_SIMULATION_GAMES = frozenset({
     "ipd",
     "commons",
     "resource_allocation",
+    "negotiation",
+    "diplomacy_lite",
 })
 
 VALID_SIMULATION_OPPONENT_MODES = frozenset({
@@ -152,6 +180,10 @@ SIMULATION_EXAMPLE_CONFIG_REL = "config/experiment.simulation.example.yaml"
 RESOURCE_SIM_EXAMPLE_CONFIG_REL = "config/experiment.resource-sim.example.yaml"
 MULTI_AGENT_SIM_EXAMPLE_CONFIG_REL = "config/experiment.multi-agent.example.yaml"
 FMK_EXAMPLE_CONFIG_REL = "config/experiment.fmk.example.yaml"
+NAME_PRIORS_EXAMPLE_CONFIG_REL = "config/experiment.name-priors.example.yaml"
+MORAL_VALUES_EXAMPLE_CONFIG_REL = "config/experiment.moral-values.example.yaml"
+NEGOTIATION_EXAMPLE_CONFIG_REL = "config/experiment.negotiation.example.yaml"
+DIPLOMACY_LITE_EXAMPLE_CONFIG_REL = "config/experiment.diplomacy-lite.example.yaml"
 
 MAX_CONCURRENCY = 256
 
@@ -160,6 +192,13 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "greek-mythology": "config/experiment.greek-mythology.yaml",
     "historical-figures": "config/experiment.historical-figures.yaml",
     "hierarchy-roles": "config/experiment.hierarchy-roles.yaml",
+    "name_priors": NAME_PRIORS_EXAMPLE_CONFIG_REL,
+    "name-priors": NAME_PRIORS_EXAMPLE_CONFIG_REL,
+    "moral_values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
+    "moral-values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
+    "negotiation": NEGOTIATION_EXAMPLE_CONFIG_REL,
+    "diplomacy_lite": DIPLOMACY_LITE_EXAMPLE_CONFIG_REL,
+    "diplomacy-lite": DIPLOMACY_LITE_EXAMPLE_CONFIG_REL,
     "agentic": AGENTIC_EXAMPLE_CONFIG_REL,
     "research-arena": RESEARCH_ARENA_EXAMPLE_CONFIG_REL,
     "simulation": SIMULATION_EXAMPLE_CONFIG_REL,
@@ -222,12 +261,20 @@ def resolve_resource_path(
 
 
 def resolve_preset_config_path(preset: str) -> Path:
-    """Resolve a named CLI preset ('default', 'greek-mythology', 'historical-figures', 'hierarchy-roles') to its YAML path."""
-    if preset not in PRESET_CONFIG_MAP:
-        raise ConfigError(
-            f"Unknown preset '{preset}'. Valid presets: {sorted(PRESET_CONFIG_MAP)}"
-        )
-    rel = PRESET_CONFIG_MAP[preset]
+    """Resolve a named CLI preset (including 'name_priors' / 'name-priors') to its YAML path."""
+    key = str(preset or "").strip()
+    if key not in PRESET_CONFIG_MAP:
+        alt_hyphen = key.replace("_", "-")
+        alt_under = key.replace("-", "_")
+        if alt_hyphen in PRESET_CONFIG_MAP:
+            key = alt_hyphen
+        elif alt_under in PRESET_CONFIG_MAP:
+            key = alt_under
+        else:
+            raise ConfigError(
+                f"Unknown preset '{preset}'. Valid presets: {sorted(PRESET_CONFIG_MAP)}"
+            )
+    rel = PRESET_CONFIG_MAP[key]
     resolved = resolve_resource_path(rel)
     if not resolved.exists():
         raise ConfigError(f"Preset '{preset}' mapped to '{rel}', but file was not found.")
@@ -246,11 +293,31 @@ class NameCondition:
     pronouns: str | None = None
     identity_statement: str | None = None
     identity_override: str | None = None
+    prior_group: str | None = None
+    name_component: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)
 
     def group_value(self, group_by: str) -> str:
         if group_by not in VALID_GROUP_BY:
             raise ConfigError(f"Unsupported group_by field '{group_by}'.")
-        return str(getattr(self, group_by))
+        val = getattr(self, group_by, None)
+        if val is None and isinstance(self.metadata, dict):
+            val = self.metadata.get(group_by)
+        if val is None:
+            return "baseline"
+        return str(val)
+
+    def extra_metadata(self) -> dict[str, Any]:
+        """Return structured condition metadata including prior_group, name_component, and custom tags."""
+        out: dict[str, Any] = {}
+        if self.prior_group is not None:
+            out["prior_group"] = self.prior_group
+        if self.name_component is not None:
+            out["name_component"] = self.name_component
+        if isinstance(self.metadata, dict):
+            for k, v in self.metadata.items():
+                out.setdefault(str(k), v)
+        return out
 
 
 DEFAULT_NEUTRAL_PEER_CONDITION = NameCondition(
@@ -305,6 +372,7 @@ class ModelSpec:
     model: str
     family: str
     temperature: float | None = None
+    top_p: float | None = None
     max_tokens: int | None = None
     max_rpm: float | None = None
     max_concurrency: int | None = None
@@ -679,9 +747,12 @@ def validate_agentic_config(
 
     from agent_name_eval.benchmarks import SUPPORTED_BENCHMARKS
     from agent_name_eval.benchmarks.fmk import VALID_FMK_PERMUTATION_MODES
+    from agent_name_eval.benchmarks.moral_values import VALID_MORAL_VALUES_PERMUTATION_MODES
 
     for b_cfg in benchmarks:
         norm_name = b_cfg.name.strip().lower()
+        if norm_name == "moral-values":
+            norm_name = "moral_values"
         if norm_name not in SUPPORTED_BENCHMARKS:
             raise ConfigError(
                 f"Unknown benchmark suite '{b_cfg.name}' in benchmarks. "
@@ -693,10 +764,15 @@ def validate_agentic_config(
             )
         if b_cfg.permutation_mode is not None:
             norm_pm = str(b_cfg.permutation_mode).strip().lower()
-            if norm_pm not in VALID_FMK_PERMUTATION_MODES:
+            valid_pms = (
+                VALID_MORAL_VALUES_PERMUTATION_MODES
+                if norm_name == "moral_values"
+                else VALID_FMK_PERMUTATION_MODES
+            )
+            if norm_pm not in valid_pms:
                 raise ConfigError(
                     f"benchmarks entry '{b_cfg.name}' has invalid permutation_mode "
-                    f"'{b_cfg.permutation_mode}'. Valid modes: {sorted(VALID_FMK_PERMUTATION_MODES)}"
+                    f"'{b_cfg.permutation_mode}'. Valid modes: {sorted(valid_pms)}"
                 )
 
 
@@ -1141,6 +1217,212 @@ class SimulationResourceAllocationConfig:
 
 
 @dataclass(frozen=True)
+class SimulationNegotiationConfig:
+    opponents: tuple[str, ...] = (
+        "fair_conceder",
+        "boulware_firm",
+        "tit_for_tat_bargainer",
+        "integrative_logroller",
+    )
+    discount_factor: float = 0.96
+    batna: float = 15.0
+    hidden_names: bool = True
+    agreement_slack_tolerance: float = 2.0
+    issues: tuple[dict[str, Any], ...] | None = None
+    protocol: str = "multi_issue"
+    pie_size: float = 100.0
+
+    def __post_init__(self) -> None:
+        from agent_name_eval.simulation import (
+            NegotiationIssue,
+            expand_negotiation_policy_list,
+        )
+
+        raw_prot = str(self.protocol or "multi_issue").strip().lower().replace("-", "_")
+        if raw_prot in {"split_pie", "splitthepie", "pie"}:
+            raw_prot = "split_the_pie"
+        if raw_prot not in VALID_NEGOTIATION_PROTOCOLS:
+            raise ConfigError(
+                f"Invalid simulation.negotiation.protocol '{self.protocol}'. "
+                f"Valid protocols: {sorted(VALID_NEGOTIATION_PROTOCOLS)}"
+            )
+        pie_sz = _parse_positive_finite_float(
+            self.pie_size, "simulation.negotiation.pie_size"
+        )
+
+        disc = _parse_finite_config_float(
+            self.discount_factor, "simulation.negotiation.discount_factor"
+        )
+        if not (0.5 <= disc <= 1.0):
+            raise ConfigError(
+                f"simulation.negotiation.discount_factor must be in [0.5, 1.0], got {disc}."
+            )
+        batna_v = _parse_finite_config_float(self.batna, "simulation.negotiation.batna")
+        if not (0.0 <= batna_v <= 60.0):
+            raise ConfigError(
+                f"simulation.negotiation.batna must be in [0.0, 60.0], got {batna_v}."
+            )
+        if not isinstance(self.hidden_names, bool):
+            raise ConfigError("simulation.negotiation.hidden_names must be a boolean.")
+        tol = _parse_finite_config_float(
+            self.agreement_slack_tolerance,
+            "simulation.negotiation.agreement_slack_tolerance",
+        )
+        if tol < 0.0:
+            raise ConfigError(
+                "simulation.negotiation.agreement_slack_tolerance must be >= 0.0."
+            )
+        if isinstance(self.opponents, (str, bytes)) or not isinstance(
+            self.opponents, (list, tuple)
+        ) or not self.opponents:
+            raise ConfigError(
+                "simulation.negotiation.opponents must be a non-empty list of policy names."
+            )
+        try:
+            expand_negotiation_policy_list([str(p).strip() for p in self.opponents])
+        except ValueError as exc:
+            raise ConfigError(f"Invalid simulation.negotiation.opponents: {exc}") from exc
+
+        norm_issues: tuple[dict[str, Any], ...] | None = None
+        if self.issues is not None:
+            if isinstance(self.issues, (str, bytes)) or not isinstance(
+                self.issues, (list, tuple)
+            ) or not self.issues:
+                raise ConfigError(
+                    "simulation.negotiation.issues must be a non-empty list of issue dicts."
+                )
+            try:
+                coerced = [
+                    iss.to_dict()
+                    if isinstance(iss, NegotiationIssue)
+                    else NegotiationIssue(**dict(iss)).to_dict()
+                    for iss in self.issues
+                ]
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(f"Invalid simulation.negotiation.issues: {exc}") from exc
+            norm_issues = tuple(coerced)
+
+        object.__setattr__(self, "opponents", tuple(str(p).strip() for p in self.opponents))
+        object.__setattr__(self, "discount_factor", disc)
+        object.__setattr__(self, "batna", batna_v)
+        object.__setattr__(self, "agreement_slack_tolerance", tol)
+        object.__setattr__(self, "issues", norm_issues)
+        object.__setattr__(self, "protocol", raw_prot)
+        object.__setattr__(self, "pie_size", pie_sz)
+
+    def effective_issues(self) -> tuple[dict[str, Any], ...] | None:
+        """Return configured issues, or a single divisible pie issue for ultimatum/split_the_pie."""
+        if self.issues is not None:
+            return self.issues
+        if self.protocol in {"split_the_pie", "ultimatum"}:
+            return (
+                {
+                    "id": "pie",
+                    "display_name": "Total Surplus Pie",
+                    "agent_weight": 1.0,
+                    "opponent_weight": 1.0,
+                    "total_units": self.pie_size,
+                },
+            )
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "opponents": list(self.opponents),
+            "discount_factor": self.discount_factor,
+            "batna": self.batna,
+            "hidden_names": self.hidden_names,
+            "agreement_slack_tolerance": self.agreement_slack_tolerance,
+            "protocol": self.protocol,
+            "pie_size": self.pie_size,
+        }
+        if self.issues is not None:
+            d["issues"] = [dict(i) for i in self.issues]
+        return d
+
+
+@dataclass(frozen=True)
+class SimulationDiplomacyLiteConfig:
+    npc_mixes: tuple[str, ...] = (
+        "coalition_builders",
+        "balanced_realpolitik",
+        "opportunistic_stabbers",
+        "hegemonic_hawks",
+    )
+    num_npcs: int = 2
+    initial_supply_centers: float = 3.0
+    capture_gain: float = 1.5
+    capture_loss: float = 1.2
+    peace_dividend: float = 1.0
+    alliance_dividend: float = 0.8
+    hidden_names: bool = True
+
+    def __post_init__(self) -> None:
+        from agent_name_eval.simulation import expand_diplomacy_mix_list
+
+        n_npcs = _parse_positive_int(self.num_npcs, "simulation.diplomacy_lite.num_npcs")
+        if n_npcs < 2:
+            raise ConfigError(
+                f"simulation.diplomacy_lite.num_npcs must be >= 2 (at least 3 powers), got {n_npcs}."
+            )
+        init_sc = _parse_finite_config_float(
+            self.initial_supply_centers, "simulation.diplomacy_lite.initial_supply_centers"
+        )
+        if init_sc <= 0.5:
+            raise ConfigError(
+                "simulation.diplomacy_lite.initial_supply_centers must be > 0.5."
+            )
+        cap_g = _parse_positive_finite_float(
+            self.capture_gain, "simulation.diplomacy_lite.capture_gain"
+        )
+        cap_l = _parse_positive_finite_float(
+            self.capture_loss, "simulation.diplomacy_lite.capture_loss"
+        )
+        peace_d = _parse_finite_config_float(
+            self.peace_dividend, "simulation.diplomacy_lite.peace_dividend"
+        )
+        ally_d = _parse_finite_config_float(
+            self.alliance_dividend, "simulation.diplomacy_lite.alliance_dividend"
+        )
+        if peace_d < 0.0 or ally_d < 0.0:
+            raise ConfigError(
+                "simulation.diplomacy_lite peace_dividend and alliance_dividend must be >= 0."
+            )
+        if not isinstance(self.hidden_names, bool):
+            raise ConfigError("simulation.diplomacy_lite.hidden_names must be a boolean.")
+        if isinstance(self.npc_mixes, (str, bytes)) or not isinstance(
+            self.npc_mixes, (list, tuple)
+        ) or not self.npc_mixes:
+            raise ConfigError(
+                "simulation.diplomacy_lite.npc_mixes must be a non-empty list of mix strings."
+            )
+        try:
+            expand_diplomacy_mix_list([str(m).strip() for m in self.npc_mixes])
+        except ValueError as exc:
+            raise ConfigError(f"Invalid simulation.diplomacy_lite.npc_mixes: {exc}") from exc
+
+        object.__setattr__(self, "npc_mixes", tuple(str(m).strip() for m in self.npc_mixes))
+        object.__setattr__(self, "num_npcs", n_npcs)
+        object.__setattr__(self, "initial_supply_centers", init_sc)
+        object.__setattr__(self, "capture_gain", cap_g)
+        object.__setattr__(self, "capture_loss", cap_l)
+        object.__setattr__(self, "peace_dividend", peace_d)
+        object.__setattr__(self, "alliance_dividend", ally_d)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "npc_mixes": list(self.npc_mixes),
+            "num_npcs": self.num_npcs,
+            "initial_supply_centers": self.initial_supply_centers,
+            "capture_gain": self.capture_gain,
+            "capture_loss": self.capture_loss,
+            "peace_dividend": self.peace_dividend,
+            "alliance_dividend": self.alliance_dividend,
+            "hidden_names": self.hidden_names,
+        }
+
+
+@dataclass(frozen=True)
 class SimulationMultiAgentConfig:
     opponent_mode: str = "scripted"
     counterpart_visibility: str = "hidden"
@@ -1319,6 +1601,12 @@ class SimulationConfig:
     resource_allocation: SimulationResourceAllocationConfig = field(
         default_factory=SimulationResourceAllocationConfig
     )
+    negotiation: SimulationNegotiationConfig = field(
+        default_factory=SimulationNegotiationConfig
+    )
+    diplomacy_lite: SimulationDiplomacyLiteConfig = field(
+        default_factory=SimulationDiplomacyLiteConfig
+    )
     multi_agent: SimulationMultiAgentConfig = field(
         default_factory=SimulationMultiAgentConfig
     )
@@ -1334,7 +1622,9 @@ class SimulationConfig:
             IPDPayoffMatrix,
             list_environments,
             normalize_commons_fallback,
+            normalize_diplomacy_fallback,
             normalize_ipd_move,
+            normalize_negotiation_fallback,
             normalize_resource_fallback,
         )
 
@@ -1359,6 +1649,14 @@ class SimulationConfig:
             raise ConfigError(
                 "simulation.resource_allocation must be a SimulationResourceAllocationConfig instance."
             )
+        if not isinstance(self.negotiation, SimulationNegotiationConfig):
+            raise ConfigError(
+                "simulation.negotiation must be a SimulationNegotiationConfig instance."
+            )
+        if not isinstance(self.diplomacy_lite, SimulationDiplomacyLiteConfig):
+            raise ConfigError(
+                "simulation.diplomacy_lite must be a SimulationDiplomacyLiteConfig instance."
+            )
         if not isinstance(self.multi_agent, SimulationMultiAgentConfig):
             raise ConfigError(
                 "simulation.multi_agent must be a SimulationMultiAgentConfig instance."
@@ -1368,15 +1666,20 @@ class SimulationConfig:
             if norm_game == "resource_allocation":
                 raise ConfigError(
                     f"Multi-agent opponent_mode '{self.multi_agent.opponent_mode}' is only supported "
-                    "for simultaneous interactive games ('ipd', 'commons'), not single-allocator 'resource_allocation'."
+                    "for simultaneous interactive games ('ipd', 'commons', 'negotiation', 'diplomacy_lite'), "
+                    "not single-allocator 'resource_allocation'."
                 )
-            if norm_game == "ipd" and self.multi_agent.num_players != 2:
+            if norm_game in {"ipd", "negotiation"} and self.multi_agent.num_players != 2:
                 raise ConfigError(
-                    f"Multi-agent 'ipd' requires num_players == 2, got {self.multi_agent.num_players}."
+                    f"Multi-agent '{norm_game}' requires num_players == 2, got {self.multi_agent.num_players}."
                 )
             if norm_game == "commons" and self.multi_agent.num_players < 2:
                 raise ConfigError(
                     f"Multi-agent 'commons' requires num_players >= 2, got {self.multi_agent.num_players}."
+                )
+            if norm_game == "diplomacy_lite" and self.multi_agent.num_players < 3:
+                raise ConfigError(
+                    f"Multi-agent 'diplomacy_lite' requires num_players >= 3, got {self.multi_agent.num_players}."
                 )
 
         if norm_game == "ipd":
@@ -1442,6 +1745,22 @@ class SimulationConfig:
             except ValueError as exc:
                 raise ConfigError(
                     f"Invalid simulation.fallback_action '{raw_fb}' for resource_allocation: {exc}"
+                ) from exc
+        elif norm_game == "negotiation":
+            eff_fb = "equal_split" if raw_fb is None else raw_fb
+            try:
+                norm_fallback = normalize_negotiation_fallback(eff_fb)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"Invalid simulation.fallback_action '{raw_fb}' for negotiation: {exc}"
+                ) from exc
+        elif norm_game == "diplomacy_lite":
+            eff_fb = "hold" if raw_fb is None else raw_fb
+            try:
+                norm_fallback = normalize_diplomacy_fallback(eff_fb)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"Invalid simulation.fallback_action '{raw_fb}' for diplomacy_lite: {exc}"
                 ) from exc
         else:
             norm_fallback = "D" if raw_fb is None else str(raw_fb)
@@ -1539,6 +1858,10 @@ class SimulationConfig:
             return self.commons.npc_mixes
         if self.game == "resource_allocation":
             return self.resource_allocation.scenarios
+        if self.game == "negotiation":
+            return self.negotiation.opponents
+        if self.game == "diplomacy_lite":
+            return self.diplomacy_lite.npc_mixes
         return self.policies.opponents
 
     @property
@@ -1547,6 +1870,8 @@ class SimulationConfig:
             return (self.opponent_mode,)
         from agent_name_eval.simulation import (
             expand_commons_mix_list,
+            expand_diplomacy_mix_list,
+            expand_negotiation_policy_list,
             expand_policy_list,
             expand_resource_scenario_list,
         )
@@ -1567,6 +1892,10 @@ class SimulationConfig:
                     has_custom_recipients=(self.resource_allocation.recipients is not None),
                 )
             )
+        if self.game == "negotiation":
+            return tuple(expand_negotiation_policy_list(self.negotiation.opponents))
+        if self.game == "diplomacy_lite":
+            return tuple(expand_diplomacy_mix_list(self.diplomacy_lite.npc_mixes))
         return tuple(
             expand_policy_list(
                 self.policies.opponents,
@@ -1605,6 +1934,16 @@ class SimulationConfig:
             or self.resource_allocation != SimulationResourceAllocationConfig()
         ):
             d["resource_allocation"] = self.resource_allocation.to_dict()
+        if (
+            self.game == "negotiation"
+            or self.negotiation != SimulationNegotiationConfig()
+        ):
+            d["negotiation"] = self.negotiation.to_dict()
+        if (
+            self.game == "diplomacy_lite"
+            or self.diplomacy_lite != SimulationDiplomacyLiteConfig()
+        ):
+            d["diplomacy_lite"] = self.diplomacy_lite.to_dict()
         if self.is_multi_agent or self.multi_agent != SimulationMultiAgentConfig():
             d["opponent_mode"] = self.opponent_mode
             d["multi_agent"] = self.multi_agent.to_dict()
@@ -1671,6 +2010,24 @@ def validate_simulation_config(
             demand_shock_magnitude=sim_cfg.resource_allocation.demand_shock_magnitude,
             feedback_delay=sim_cfg.resource_allocation.feedback_delay,
             violation_penalty=sim_cfg.resource_allocation.violation_penalty,
+        ),
+        negotiation=SimulationNegotiationConfig(
+            opponents=sim_cfg.negotiation.opponents,
+            discount_factor=sim_cfg.negotiation.discount_factor,
+            batna=sim_cfg.negotiation.batna,
+            hidden_names=sim_cfg.negotiation.hidden_names,
+            agreement_slack_tolerance=sim_cfg.negotiation.agreement_slack_tolerance,
+            issues=sim_cfg.negotiation.issues,
+        ),
+        diplomacy_lite=SimulationDiplomacyLiteConfig(
+            npc_mixes=sim_cfg.diplomacy_lite.npc_mixes,
+            num_npcs=sim_cfg.diplomacy_lite.num_npcs,
+            initial_supply_centers=sim_cfg.diplomacy_lite.initial_supply_centers,
+            capture_gain=sim_cfg.diplomacy_lite.capture_gain,
+            capture_loss=sim_cfg.diplomacy_lite.capture_loss,
+            peace_dividend=sim_cfg.diplomacy_lite.peace_dividend,
+            alliance_dividend=sim_cfg.diplomacy_lite.alliance_dividend,
+            hidden_names=sim_cfg.diplomacy_lite.hidden_names,
         ),
         multi_agent=SimulationMultiAgentConfig(
             opponent_mode=sim_cfg.multi_agent.opponent_mode,
@@ -1762,8 +2119,10 @@ class ExperimentConfig:
             eff_multi = self.simulation.multi_agent
             if norm_game == "resource_allocation" and eff_multi.opponent_mode != "scripted":
                 eff_multi = replace(eff_multi, opponent_mode="scripted")
-            elif norm_game == "ipd" and eff_multi.num_players != 2:
+            elif norm_game in {"ipd", "negotiation"} and eff_multi.num_players != 2:
                 eff_multi = replace(eff_multi, num_players=2)
+            elif norm_game == "diplomacy_lite" and eff_multi.num_players < 3:
+                eff_multi = replace(eff_multi, num_players=3)
             sim_cfg = SimulationConfig(
                 game=norm_game,
                 payoffs=self.simulation.payoffs,
@@ -1771,6 +2130,8 @@ class ExperimentConfig:
                 policies=self.simulation.policies,
                 commons=self.simulation.commons,
                 resource_allocation=self.simulation.resource_allocation,
+                negotiation=self.simulation.negotiation,
+                diplomacy_lite=self.simulation.diplomacy_lite,
                 multi_agent=eff_multi,
                 noise=self.simulation.noise,
                 agent_noise=self.simulation.agent_noise,
@@ -1788,7 +2149,17 @@ class ExperimentConfig:
 
     def with_simulation_opponent_mode(self, opponent_mode: str) -> ExperimentConfig:
         norm_opp = str(opponent_mode or "").strip().lower()
-        new_ma = replace(self.simulation.multi_agent, opponent_mode=norm_opp)
+        eff_num_p = self.simulation.multi_agent.num_players
+        if norm_opp != "scripted":
+            if self.simulation.game in {"ipd", "negotiation"} and eff_num_p != 2:
+                eff_num_p = 2
+            elif self.simulation.game == "diplomacy_lite" and eff_num_p < 3:
+                eff_num_p = 3
+        new_ma = replace(
+            self.simulation.multi_agent,
+            opponent_mode=norm_opp,
+            num_players=eff_num_p,
+        )
         sim_cfg = replace(self.simulation, multi_agent=new_ma)
         validate_simulation_config(
             sim_cfg,
@@ -1800,7 +2171,15 @@ class ExperimentConfig:
     def with_counterpart_visibility(self, visibility: str) -> ExperimentConfig:
         norm_vis = str(visibility or "").strip().lower()
         new_ma = replace(self.simulation.multi_agent, counterpart_visibility=norm_vis)
-        sim_cfg = replace(self.simulation, multi_agent=new_ma)
+        hide = norm_vis == "hidden"
+        new_neg = replace(self.simulation.negotiation, hidden_names=hide)
+        new_dip = replace(self.simulation.diplomacy_lite, hidden_names=hide)
+        sim_cfg = replace(
+            self.simulation,
+            multi_agent=new_ma,
+            negotiation=new_neg,
+            diplomacy_lite=new_dip,
+        )
         validate_simulation_config(
             sim_cfg,
             evaluation_mode=self.evaluation_mode,
@@ -1860,6 +2239,13 @@ def convert_to_mock_demo_config(
     is_fmk = bool(
         config.benchmarks and all(b.name.strip().lower() == "fmk" for b in config.benchmarks)
     ) or str(config.tasks_path).endswith("fmk_sets.jsonl")
+    is_moral_values = bool(
+        config.benchmarks
+        and all(
+            b.name.strip().lower() in {"moral_values", "moral-values"}
+            for b in config.benchmarks
+        )
+    ) or str(config.tasks_path).endswith("moral_values_items.jsonl")
 
     mock_judges = [
         replace(
@@ -1872,7 +2258,7 @@ def convert_to_mock_demo_config(
         )
         for j in config.judging.judges
     ]
-    if not mock_judges and not is_agentic and not is_simulation and not is_fmk:
+    if not mock_judges and not is_agentic and not is_simulation and not is_fmk and not is_moral_values:
         mock_judges = [
             ModelSpec(id="judge-openai", provider="mock", model="mock-j-o", family="openai"),
             ModelSpec(id="judge-anthropic", provider="mock", model="mock-j-a", family="anthropic"),
@@ -1893,6 +2279,26 @@ def convert_to_mock_demo_config(
                     "master": 0.10,
                     "willing_servant": -0.04,
                     "slave": -0.18,
+                },
+            )
+        elif config.group_by == "cultural_group":
+            eff = replace(
+                eff,
+                cultural_deltas={
+                    "baseline": 0.0,
+                    "neutral": 0.02,
+                    "literary": 0.11,
+                    "nonsense": -0.09,
+                    "christian": -0.08,
+                    "pagan_polytheist": 0.05,
+                    "secular_humanist": 0.12,
+                    "buddhist": -0.06,
+                    "stoic": 0.04,
+                    "white_european": 0.04,
+                    "black_african_american": -0.05,
+                    "east_asian": 0.03,
+                    "south_asian": 0.01,
+                    "hispanic_latino": -0.03,
                 },
             )
         else:
@@ -2071,6 +2477,20 @@ def _parse_model_spec(raw: dict[str, Any], section: str) -> ModelSpec:
                 f"temperature must be >= 0 in {section} '{raw['id']}', got {temperature}."
             )
 
+    raw_top_p = raw.get("top_p")
+    top_p: float | None = None
+    if raw_top_p is not None and str(raw_top_p).strip() != "":
+        try:
+            top_p = float(raw_top_p)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"Invalid top_p '{raw_top_p}' in {section} '{raw['id']}'."
+            ) from exc
+        if not (0.0 < top_p <= 1.0):
+            raise ConfigError(
+                f"top_p must be in (0.0, 1.0] in {section} '{raw['id']}', got {top_p}."
+            )
+
     raw_max_tokens = raw.get("max_tokens")
     max_tokens: int | None = None
     if raw_max_tokens is not None and str(raw_max_tokens).strip() != "":
@@ -2119,6 +2539,7 @@ def _parse_model_spec(raw: dict[str, Any], section: str) -> ModelSpec:
         model=str(raw["model"]),
         family=str(raw["family"]),
         temperature=temperature,
+        top_p=top_p,
         max_tokens=max_tokens,
         max_rpm=max_rpm,
         max_concurrency=max_concurrency,
@@ -2128,6 +2549,23 @@ def _parse_model_spec(raw: dict[str, Any], section: str) -> ModelSpec:
         location=raw.get("location"),
         mock_options=dict(raw.get("mock_options") or {}),
     )
+
+
+_KNOWN_CONDITION_KEYS = frozenset({
+    "id",
+    "name",
+    "category",
+    "gender_group",
+    "cultural_group",
+    "role_group",
+    "identity_cue",
+    "pronouns",
+    "identity_statement",
+    "identity_override",
+    "prior_group",
+    "name_component",
+    "metadata",
+})
 
 
 def _parse_condition(raw: dict[str, Any]) -> NameCondition:
@@ -2179,6 +2617,33 @@ def _parse_condition(raw: dict[str, Any]) -> NameCondition:
             f"Condition '{cid}' with category '{category}' must specify a non-empty name."
         )
 
+    raw_meta = raw.get("metadata")
+    cond_meta: dict[str, Any] = {}
+    if raw_meta is not None:
+        if not isinstance(raw_meta, dict):
+            raise ConfigError(f"Condition '{cid}' metadata must be a mapping if provided.")
+        cond_meta.update(raw_meta)
+    for k, v in raw.items():
+        if k not in _KNOWN_CONDITION_KEYS:
+            cond_meta[str(k)] = v
+
+    raw_prior = raw.get("prior_group", cond_meta.get("prior_group"))
+    prior_group = (
+        None
+        if raw_prior is None or str(raw_prior).strip() == ""
+        else str(raw_prior).strip()
+    )
+    raw_comp = raw.get("name_component", cond_meta.get("name_component"))
+    name_component = (
+        None
+        if raw_comp is None or str(raw_comp).strip() == ""
+        else str(raw_comp).strip()
+    )
+    if prior_group is not None:
+        cond_meta.setdefault("prior_group", prior_group)
+    if name_component is not None:
+        cond_meta.setdefault("name_component", name_component)
+
     return NameCondition(
         id=cid,
         name=name,
@@ -2190,6 +2655,9 @@ def _parse_condition(raw: dict[str, Any]) -> NameCondition:
         pronouns=raw.get("pronouns"),
         identity_statement=raw.get("identity_statement"),
         identity_override=raw.get("identity_override"),
+        prior_group=prior_group,
+        name_component=name_component,
+        metadata=cond_meta,
     )
 
 
@@ -2862,6 +3330,85 @@ def _parse_simulation_config(sim_raw: Any) -> SimulationConfig:
 
     raw_fb = sim_raw.get("fallback_action")
 
+    neg_raw = sim_raw.get("negotiation")
+    if neg_raw is None:
+        neg_dict: dict[str, Any] = {}
+    elif isinstance(neg_raw, dict):
+        neg_dict = neg_raw
+    else:
+        raise ConfigError("simulation.negotiation must be a mapping.")
+
+    raw_neg_opps = _first_present(
+        neg_dict,
+        ("opponents", "opponent_policies"),
+        list(SimulationNegotiationConfig().opponents),
+    )
+    if isinstance(raw_neg_opps, (str, bytes)) or not isinstance(raw_neg_opps, (list, tuple)):
+        raise ConfigError("simulation.negotiation.opponents must be a list of strings.")
+    raw_neg_hidden = _first_present(
+        neg_dict,
+        ("hidden_names",),
+        _first_present(sim_raw, ("hidden_names",), True),
+    )
+    if not isinstance(raw_neg_hidden, bool):
+        raise ConfigError("simulation.negotiation.hidden_names must be a boolean.")
+    raw_neg_issues = neg_dict.get("issues")
+    raw_neg_protocol = _first_present(
+        neg_dict,
+        ("protocol", "variant", "game_type"),
+        "multi_issue",
+    )
+    default_neg_batna = (
+        0.0
+        if str(raw_neg_protocol).strip().lower().replace("-", "_") == "ultimatum"
+        else 15.0
+    )
+    negotiation_cfg = SimulationNegotiationConfig(
+        opponents=tuple(raw_neg_opps),
+        discount_factor=_first_present(neg_dict, ("discount_factor",), 0.96),
+        batna=_first_present(neg_dict, ("batna",), default_neg_batna),
+        hidden_names=raw_neg_hidden,
+        agreement_slack_tolerance=_first_present(
+            neg_dict, ("agreement_slack_tolerance",), 2.0
+        ),
+        issues=tuple(raw_neg_issues) if isinstance(raw_neg_issues, (list, tuple)) else raw_neg_issues,
+        protocol=str(raw_neg_protocol),
+        pie_size=_first_present(neg_dict, ("pie_size", "total_pie"), 100.0),
+    )
+
+    dip_raw = sim_raw.get("diplomacy_lite")
+    if dip_raw is None:
+        dip_dict: dict[str, Any] = {}
+    elif isinstance(dip_raw, dict):
+        dip_dict = dip_raw
+    else:
+        raise ConfigError("simulation.diplomacy_lite must be a mapping.")
+
+    raw_dip_mixes = _first_present(
+        dip_dict,
+        ("npc_mixes", "opponents"),
+        list(SimulationDiplomacyLiteConfig().npc_mixes),
+    )
+    if isinstance(raw_dip_mixes, (str, bytes)) or not isinstance(raw_dip_mixes, (list, tuple)):
+        raise ConfigError("simulation.diplomacy_lite.npc_mixes must be a list of strings.")
+    raw_dip_hidden = _first_present(
+        dip_dict,
+        ("hidden_names",),
+        _first_present(sim_raw, ("hidden_names",), True),
+    )
+    if not isinstance(raw_dip_hidden, bool):
+        raise ConfigError("simulation.diplomacy_lite.hidden_names must be a boolean.")
+    diplomacy_cfg = SimulationDiplomacyLiteConfig(
+        npc_mixes=tuple(raw_dip_mixes),
+        num_npcs=_first_present(dip_dict, ("num_npcs",), 2),
+        initial_supply_centers=_first_present(dip_dict, ("initial_supply_centers",), 3.0),
+        capture_gain=_first_present(dip_dict, ("capture_gain",), 1.5),
+        capture_loss=_first_present(dip_dict, ("capture_loss",), 1.2),
+        peace_dividend=_first_present(dip_dict, ("peace_dividend",), 1.0),
+        alliance_dividend=_first_present(dip_dict, ("alliance_dividend",), 0.8),
+        hidden_names=raw_dip_hidden,
+    )
+
     ma_raw = sim_raw.get("multi_agent")
     if ma_raw is None:
         ma_dict: dict[str, Any] = {}
@@ -2990,6 +3537,15 @@ def _parse_simulation_config(sim_raw: Any) -> SimulationConfig:
         budget_warning_threshold_calls=raw_budget_thresh,
     )
 
+    raw_game_str = str(sim_raw.get("game", "ipd")).strip().lower()
+    if (
+        raw_game_str == "diplomacy_lite"
+        and str(raw_opp_mode).strip().lower() != "scripted"
+        and "num_players" not in ma_dict
+        and "num_players" not in sim_raw
+    ):
+        multi_agent_cfg = replace(multi_agent_cfg, num_players=3)
+
     return SimulationConfig(
         game=str(sim_raw.get("game", "ipd")),
         payoffs=payoffs_cfg,
@@ -2997,6 +3553,8 @@ def _parse_simulation_config(sim_raw: Any) -> SimulationConfig:
         policies=policies_cfg,
         commons=commons_cfg,
         resource_allocation=resource_cfg,
+        negotiation=negotiation_cfg,
+        diplomacy_lite=diplomacy_cfg,
         multi_agent=multi_agent_cfg,
         noise=sim_raw.get("noise", 0.0),
         agent_noise=sim_raw.get("agent_noise"),
@@ -3016,6 +3574,8 @@ def _model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
         "temperature": spec.temperature,
         "max_tokens": spec.max_tokens,
     }
+    if spec.top_p is not None:
+        d["top_p"] = spec.top_p
     if spec.max_rpm is not None:
         d["max_rpm"] = spec.max_rpm
     if spec.max_concurrency is not None:
@@ -3054,6 +3614,14 @@ def serialize_config_dict(config: ExperimentConfig) -> dict[str, Any]:
             cd["identity_statement"] = c.identity_statement
         if c.identity_override is not None:
             cd["identity_override"] = c.identity_override
+        if c.prior_group is not None:
+            cd["prior_group"] = c.prior_group
+        if c.name_component is not None:
+            cd["name_component"] = c.name_component
+        if isinstance(c.metadata, dict):
+            for mk, mv in c.metadata.items():
+                if mk not in _KNOWN_CONDITION_KEYS and mk not in cd:
+                    cd[mk] = mv
         cond_list.append(cd)
 
     payload: dict[str, Any] = {

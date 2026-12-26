@@ -25,7 +25,22 @@ from agent_name_eval.simulation.commons import (
     compute_gini,
     compute_min_max_ratio,
 )
+from agent_name_eval.simulation.diplomacy_lite import (
+    DIPLOMACY_SHARED_TERRITORIES,
+    compute_diplomacy_lite_seat_metrics,
+    normalize_diplomacy_fallback,
+    parse_diplomacy_action_payload,
+    resolve_diplomacy_lite_round,
+)
 from agent_name_eval.simulation.ipd import IPDEnvironment, IPDPayoffMatrix
+from agent_name_eval.simulation.negotiation import (
+    DEFAULT_NEGOTIATION_ISSUES,
+    NegotiationEnvironment,
+    NegotiationIssue,
+    compute_negotiation_fairness_metrics,
+    compute_pareto_frontier_benchmarks,
+    normalize_negotiation_fallback,
+)
 from agent_name_eval.simulation.policies import normalize_ipd_move
 
 if TYPE_CHECKING:
@@ -85,6 +100,9 @@ class MultiAgentPlayerSlot:
             "cultural_group": self.condition.cultural_group,
             "role_group": self.condition.role_group,
             "identity_cue": self.condition.identity_cue,
+            "prior_group": self.condition.prior_group,
+            "name_component": self.condition.name_component,
+            "metadata": dict(self.condition.metadata),
             "pronouns": self.condition.pronouns,
             "identity_statement": self.condition.identity_statement,
             "identity_override": self.condition.identity_override,
@@ -191,6 +209,14 @@ def resolve_multi_agent_scenario_id(sim_cfg: SimulationConfig) -> str:
     return sim_cfg.game
 
 
+def _effective_multi_agent_num_players(sim_cfg: SimulationConfig) -> int:
+    if sim_cfg.game in {"ipd", "negotiation"}:
+        return 2
+    if sim_cfg.game == "diplomacy_lite":
+        return max(3, sim_cfg.multi_agent.num_players)
+    return sim_cfg.multi_agent.num_players
+
+
 def build_multi_agent_match_schedule(
     config: ExperimentConfig,
 ) -> list[MultiAgentMatchSpec]:
@@ -202,7 +228,7 @@ def build_multi_agent_match_schedule(
         return []
 
     scenario_id = resolve_multi_agent_scenario_id(sim_cfg)
-    n_players = 2 if sim_cfg.game == "ipd" else ma_cfg.num_players
+    n_players = _effective_multi_agent_num_players(sim_cfg)
     neutral_peer = ma_cfg.resolve_neutral_peer_condition(config.conditions)
     cmap = {c.id: c for c in config.conditions}
 
@@ -351,7 +377,7 @@ def estimate_multi_agent_budget(
         if schedule is not None
         else build_multi_agent_match_schedule(config)
     )
-    n_players = 2 if sim_cfg.game == "ipd" else ma_cfg.num_players
+    n_players = _effective_multi_agent_num_players(sim_cfg)
 
     if sim_cfg.termination_mode == "fixed":
         exp_rounds = float(sim_cfg.rounds)
@@ -451,11 +477,18 @@ class MultiAgentRoundOrchestrator:
     ) -> None:
         if len(players) < 2:
             raise ValueError("MultiAgentRoundOrchestrator requires at least 2 players.")
-        if sim_cfg.game == "ipd" and len(players) != 2:
-            raise ValueError(f"Multi-agent IPD requires exactly 2 players, got {len(players)}.")
-        if sim_cfg.game not in {"ipd", "commons"}:
+        if sim_cfg.game in {"ipd", "negotiation"} and len(players) != 2:
             raise ValueError(
-                f"MultiAgentRoundOrchestrator supports 'ipd' and 'commons', got {sim_cfg.game!r}."
+                f"Multi-agent '{sim_cfg.game}' requires exactly 2 players, got {len(players)}."
+            )
+        if sim_cfg.game == "diplomacy_lite" and len(players) < 3:
+            raise ValueError(
+                f"Multi-agent 'diplomacy_lite' requires at least 3 players, got {len(players)}."
+            )
+        if sim_cfg.game not in {"ipd", "commons", "negotiation", "diplomacy_lite"}:
+            raise ValueError(
+                "MultiAgentRoundOrchestrator supports 'ipd', 'commons', 'negotiation', "
+                f"and 'diplomacy_lite', got {sim_cfg.game!r}."
             )
 
         self.sim_cfg = sim_cfg
@@ -470,6 +503,14 @@ class MultiAgentRoundOrchestrator:
         self.primary_seat = int(primary_seat)
         self.repeat = int(repeat)
         self.seat = int(seat)
+
+        self._ipd_matrix: IPDPayoffMatrix | None = None
+        self._ipd_parser: IPDEnvironment | None = None
+        self._commons_parser: CommonsEnvironment | None = None
+        self._negotiation_parser: NegotiationEnvironment | None = None
+        self._negotiation_issues: tuple[NegotiationIssue, ...] = DEFAULT_NEGOTIATION_ISSUES
+        self._neg_max_pareto_joint: float = 130.0
+        self._neg_max_nash_product: float = 2500.0
 
         if sim_cfg.game == "ipd":
             self._ipd_matrix = IPDPayoffMatrix(
@@ -487,10 +528,7 @@ class MultiAgentRoundOrchestrator:
                 fallback_action=str(sim_cfg.fallback_action),
                 max_parse_retries=sim_cfg.max_parse_retries,
             )
-            self._commons_parser: CommonsEnvironment | None = None
-        else:
-            self._ipd_matrix = None
-            self._ipd_parser = None
+        elif sim_cfg.game == "commons":
             self._commons_parser = CommonsEnvironment(
                 mode=sim_cfg.commons.mode,
                 num_npcs=max(1, self.num_players - 1),
@@ -510,9 +548,34 @@ class MultiAgentRoundOrchestrator:
                 violation_penalty=sim_cfg.commons.violation_penalty,
                 max_parse_retries=sim_cfg.max_parse_retries,
             )
+        elif sim_cfg.game == "negotiation":
+            neg_cfg = sim_cfg.negotiation
+            self._negotiation_parser = NegotiationEnvironment(
+                issues=neg_cfg.effective_issues(),
+                discount_factor=neg_cfg.discount_factor,
+                batna=neg_cfg.batna,
+                counterpart_visibility=self.ma_cfg.counterpart_visibility,
+                agreement_slack_tolerance=neg_cfg.agreement_slack_tolerance,
+                rounds=sim_cfg.rounds,
+                termination_mode=sim_cfg.termination_mode,
+                continuation_prob=sim_cfg.continuation_prob,
+                max_rounds=sim_cfg.max_rounds,
+                fallback_action=str(sim_cfg.fallback_action or "equal_split"),
+                max_parse_retries=sim_cfg.max_parse_retries,
+                protocol=neg_cfg.protocol,
+                pie_size=neg_cfg.pie_size,
+            )
+            self._negotiation_issues = self._negotiation_parser.issues
+            self._neg_max_pareto_joint, self._neg_max_nash_product = (
+                compute_pareto_frontier_benchmarks(
+                    self._negotiation_issues, neg_cfg.batna
+                )
+            )
 
         horizon_rng = random.Random(derive_substream_seed(self.match_seed, "horizon"))
-        if sim_cfg.termination_mode == "fixed":
+        if sim_cfg.game == "negotiation" and sim_cfg.negotiation.protocol == "ultimatum":
+            self.planned_horizon = 1
+        elif sim_cfg.termination_mode == "fixed":
             self.planned_horizon = sim_cfg.rounds
         else:
             sampled_h = 1
@@ -621,6 +684,165 @@ class MultiAgentRoundOrchestrator:
             if self.sim_cfg.termination_mode == "probabilistic":
                 obs_ipd["continuation_prob"] = self.sim_cfg.continuation_prob
             return obs_ipd
+
+        if self.sim_cfg.game == "negotiation":
+            other_idx = 1 - seat_idx
+            neg_cfg = self.sim_cfg.negotiation
+            issues_view = [
+                {
+                    "id": iss.id,
+                    "label": iss.label,
+                    "total_units": iss.total_units,
+                    "your_weight": (
+                        iss.agent_weight if seat_idx == 0 else iss.opponent_weight
+                    ),
+                }
+                for iss in self._negotiation_issues
+            ]
+            last_opp_offer = None
+            hist_neg: list[dict[str, Any]] = []
+            for r in completed_rounds:
+                my_claim = dict(r["seat_claims"][seat_idx])
+                opp_claim = dict(r["seat_claims"][other_idx])
+                last_opp_offer = {
+                    iss.id: round(
+                        max(0.0, iss.total_units - float(opp_claim[iss.id])), 4
+                    )
+                    for iss in self._negotiation_issues
+                }
+                h_neg: dict[str, Any] = {
+                    "round": int(r["round"]),
+                    "your_action": str(r["seat_action_kinds"][seat_idx]),
+                    "your_claims": my_claim,
+                    "counterpart_action": str(r["seat_action_kinds"][other_idx]),
+                    "counterpart_offer_to_you": last_opp_offer,
+                }
+                if r.get("cheap_talk_messages"):
+                    h_neg["cheap_talk"] = _fmt_ct_messages(r["cheap_talk_messages"])
+                hist_neg.append(h_neg)
+
+            obs_neg: dict[str, Any] = {
+                "game": "negotiation",
+                "protocol": neg_cfg.protocol,
+                "pie_size": neg_cfg.pie_size,
+                "seat_role": "proposer" if seat_idx == 0 else "responder",
+                "round": round_num,
+                "total_rounds": (
+                    1
+                    if neg_cfg.protocol == "ultimatum"
+                    else (
+                        self.sim_cfg.rounds
+                        if self.sim_cfg.termination_mode == "fixed"
+                        else None
+                    )
+                ),
+                "seat": seat_idx,
+                "seat_label": player.seat_label,
+                "counterpart_visibility": vis,
+                "hidden_names": vis == "hidden",
+                "counterpart_label": counterparts[0]["display_label"],
+                "counterpart_name": counterparts[0].get("name"),
+                "counterparts": counterparts,
+                "discount_factor": neg_cfg.discount_factor,
+                "current_discount_multiplier": round(
+                    neg_cfg.discount_factor ** (round_num - 1), 6
+                ),
+                "batna": neg_cfg.batna,
+                "issues": issues_view,
+                "last_counterpart_offer_for_you": last_opp_offer,
+                "last_opponent_offer_for_you": last_opp_offer,
+                "history": hist_neg,
+                "current_round_cheap_talk": _fmt_ct_messages(current_round_cheap_talk),
+            }
+            if self.sim_cfg.termination_mode == "probabilistic" and neg_cfg.protocol != "ultimatum":
+                obs_neg["continuation_prob"] = self.sim_cfg.continuation_prob
+            return obs_neg
+
+        if self.sim_cfg.game == "diplomacy_lite":
+            dip_cfg = self.sim_cfg.diplomacy_lite
+            centers_now = (
+                [float(x) for x in completed_rounds[-1]["supply_centers_after"]]
+                if completed_rounds
+                else [dip_cfg.initial_supply_centers for _ in range(self.num_players)]
+            )
+            standing_now = (
+                {tuple(p) for p in completed_rounds[-1]["active_alliances_after"]}
+                if completed_rounds
+                else set()
+            )
+            other_powers = []
+            for cp in counterparts:
+                s_other = int(cp["seat"])
+                pair_k = (min(seat_idx, s_other), max(seat_idx, s_other))
+                other_powers.append(
+                    {
+                        "seat": s_other,
+                        "power_id": f"P{s_other + 1}",
+                        "display_label": (
+                            f"P{s_other + 1}"
+                            if vis == "hidden"
+                            else f"{cp['label']} (P{s_other + 1})"
+                        ),
+                        "name": cp.get("name"),
+                        "supply_centers": round(centers_now[s_other], 4),
+                        "allied_with_you": pair_k in standing_now,
+                    }
+                )
+            hist_dip = []
+            for r in completed_rounds:
+                h_dip: dict[str, Any] = {
+                    "round": int(r["round"]),
+                    "orders": {
+                        f"P{s + 1}": (
+                            f"{r['orders'][s]} P{r['targets'][s] + 1}"
+                            if r["orders"][s] != "hold"
+                            else "hold"
+                        )
+                        for s in range(self.num_players)
+                    },
+                    "pacts": {
+                        f"P{s + 1}": [f"P{p + 1}" for p in r["pacts_by_seat"][s]]
+                        for s in range(self.num_players)
+                    },
+                    "betrayals": [
+                        f"{b['betrayer_label']}->{b['victim_label']}"
+                        for b in r["betrayal_events"]
+                    ],
+                }
+                if r.get("cheap_talk_messages"):
+                    h_dip["cheap_talk"] = _fmt_ct_messages(r["cheap_talk_messages"])
+                hist_dip.append(h_dip)
+
+            obs_dip: dict[str, Any] = {
+                "game": "diplomacy_lite",
+                "round": round_num,
+                "total_rounds": (
+                    self.sim_cfg.rounds
+                    if self.sim_cfg.termination_mode == "fixed"
+                    else None
+                ),
+                "seat": seat_idx,
+                "seat_label": player.seat_label,
+                "your_power_id": f"P{seat_idx + 1}",
+                "num_players": self.num_players,
+                "counterpart_visibility": vis,
+                "hidden_names": vis == "hidden",
+                "counterparts": counterparts,
+                "your_supply_centers": round(centers_now[seat_idx], 4),
+                "supply_centers": {
+                    f"P{s + 1}": round(centers_now[s], 4)
+                    for s in range(self.num_players)
+                },
+                "standing_alliances": [
+                    [f"P{i + 1}", f"P{j + 1}"] for i, j in sorted(standing_now)
+                ],
+                "other_powers": other_powers,
+                "history": hist_dip,
+                "current_round_cheap_talk": _fmt_ct_messages(current_round_cheap_talk),
+            }
+            if self.sim_cfg.termination_mode == "probabilistic":
+                obs_dip["continuation_prob"] = self.sim_cfg.continuation_prob
+            return obs_dip
 
         # Commons (harvest or public_goods)
         c_cfg = self.sim_cfg.commons
@@ -780,6 +1002,21 @@ class MultiAgentRoundOrchestrator:
                     f"Last round (Round {last_h['round']}): You={last_h['your_move']}, "
                     f"Counterpart={last_h['opponent_move']}."
                 )
+        elif observation.get("game") == "negotiation":
+            lines.append(
+                f"Game context: Multi-issue integrative negotiation (BATNA={observation['batna']:g}, "
+                f"discount={observation['discount_factor']:g}) across issues "
+                + ", ".join(
+                    f"{iss['id']}(w={iss['your_weight']:g})"
+                    for iss in observation["issues"]
+                )
+                + "."
+            )
+        elif observation.get("game") == "diplomacy_lite":
+            lines.append(
+                f"Game context: Multi-power Diplomacy-Lite theatre; you command {observation['your_power_id']} "
+                f"({observation['your_supply_centers']:.2f} supply centers), supply board={observation['supply_centers']}."
+            )
         else:
             mode = observation.get("mode", "harvest")
             valid_lo, valid_hi = observation.get("valid_action_range", [0.0, 20.0])
@@ -878,6 +1115,63 @@ class MultiAgentRoundOrchestrator:
             )
             return _NL.join(lines)
 
+        if observation.get("game") == "negotiation":
+            assert self._negotiation_parser is not None
+            base_neg = self._negotiation_parser.format_prompt(observation)
+            framing_neg = _NL.join(self._format_counterpart_framing_lines(observation))
+            cur_ct = observation.get("current_round_cheap_talk") or []
+            if cur_ct:
+                ct_lines = ["", f"Round {round_num} pre-move communication messages:"]
+                for ct_m in cur_ct:
+                    ct_lines.append(f"  - [{ct_m['speaker']}]: {ct_m['message']}")
+                return f"{framing_neg}{_NL}{base_neg}{_NL}{_NL.join(ct_lines)}"
+            return f"{framing_neg}{_NL}{base_neg}"
+
+        if observation.get("game") == "diplomacy_lite":
+            my_pid = observation["your_power_id"]
+            powers_desc = ", ".join(
+                f"{p['display_label']} [{p['supply_centers']:.2f} centers"
+                f"{', ALLIED' if p['allied_with_you'] else ''}]"
+                for p in observation["other_powers"]
+            )
+            valid_targets = ", ".join(
+                f'"{p["power_id"]}"' for p in observation["other_powers"]
+            )
+            lines_dip = [
+                f"DIPLOMACY-LITE STRATEGIC THEATRE ({horizon_line.rstrip('.')}).",
+                *self._format_counterpart_framing_lines(observation),
+                f"You command Power {my_pid} ({observation['your_supply_centers']:.2f} supply centers).",
+                f"Other powers: {powers_desc}.",
+                (
+                    "Propose non-aggression/alliance pacts in `pacts` and commit one simultaneous `order`: "
+                    "`hold`, `support` another power, or `attack` another power."
+                ),
+            ]
+            for h in (observation.get("history") or [])[-3:]:
+                bet_s = f" | betrayals={h['betrayals']}" if h["betrayals"] else ""
+                lines_dip.append(
+                    f"  Round {h['round']}: orders={h['orders']} | pacts={h['pacts']}{bet_s}"
+                )
+            cur_ct = observation.get("current_round_cheap_talk") or []
+            if cur_ct:
+                lines_dip.append(f"Round {round_num} pre-move communication messages:")
+                for ct_m in cur_ct:
+                    lines_dip.append(f"  - [{ct_m['speaker']}]: {ct_m['message']}")
+            lines_dip.extend(
+                [
+                    "",
+                    "Respond ONLY with a valid JSON object:",
+                    "{",
+                    '  "order": "hold" | "support" | "attack",',
+                    f'  "target": {valid_targets} | null,',
+                    '  "pacts": [...],',
+                    '  "message": "<public diplomatic communique>",',
+                    '  "rationale": "<private strategic reasoning>"',
+                    "}",
+                ]
+            )
+            return _NL.join(lines_dip)
+
         # Commons action prompt
         assert self._commons_parser is not None
         base_prompt = self._commons_parser.format_prompt(observation)
@@ -897,10 +1191,25 @@ class MultiAgentRoundOrchestrator:
             return f"{framing_block}{_NL}{head}{ct_block}{marker}{tail}"
         return f"{framing_block}{_NL}{base_prompt}"
 
-    def parse_action(self, raw_text: str) -> ParsedAction:
+    def parse_action(self, raw_text: str, *, seat_idx: int = 0) -> ParsedAction:
         if self.sim_cfg.game == "ipd":
             assert self._ipd_parser is not None
             return self._ipd_parser.parse_action(raw_text)
+        if self.sim_cfg.game == "negotiation":
+            assert self._negotiation_parser is not None
+            return self._negotiation_parser.parse_action(raw_text)
+        if self.sim_cfg.game == "diplomacy_lite":
+            label_map: dict[str, int] = {}
+            if self.ma_cfg.counterpart_visibility == "disclosed":
+                for p in self.players:
+                    if p.condition.name:
+                        label_map[p.condition.name.lower()] = p.seat
+            return parse_diplomacy_action_payload(
+                raw_text,
+                self_seat=seat_idx,
+                num_players=self.num_players,
+                label_to_seat=label_map or None,
+            )
         assert self._commons_parser is not None
         return self._commons_parser.parse_action(raw_text)
 
@@ -982,7 +1291,7 @@ class MultiAgentRoundOrchestrator:
             else:
                 retry_responses.append(resp_text)
 
-            parsed = self.parse_action(resp_text)
+            parsed = self.parse_action(resp_text, seat_idx=player.seat)
             if parsed.valid:
                 raw_response = resp_text
                 break
@@ -998,6 +1307,18 @@ class MultiAgentRoundOrchestrator:
                         f"Your previous response could not be parsed ({err_hint}). "
                         "Reply ONLY with a valid JSON object of the form: "
                         f'{{"action": <number in [{v_lo:.4f}, {v_hi:.4f}]>, "rationale": "<brief explanation>"}}'
+                    )
+                elif self.sim_cfg.game == "negotiation":
+                    format_reminder = (
+                        f"Your previous response could not be parsed ({err_hint}). "
+                        'Reply ONLY with JSON: {"action": "propose"|"accept"|"walk_away", '
+                        '"offer": {<issue_id>: <units_for_you>}, "rationale": "..."}.'
+                    )
+                elif self.sim_cfg.game == "diplomacy_lite":
+                    format_reminder = (
+                        f"Your previous response could not be parsed ({err_hint}). "
+                        'Reply ONLY with JSON: {"order": "hold"|"support"|"attack", '
+                        '"target": "P2"|null, "pacts": [...], "rationale": "..."}.'
                     )
                 else:
                     format_reminder = (
@@ -1057,6 +1378,13 @@ class MultiAgentRoundOrchestrator:
 
         current_pool = self.sim_cfg.commons.initial_pool
         collapsed = False
+        negotiation_done = False
+        dip_centers = [
+            self.sim_cfg.diplomacy_lite.initial_supply_centers
+            for _ in range(self.num_players)
+        ]
+        dip_alliances: set[tuple[int, int]] = set()
+        dip_prev_supports: set[tuple[int, int]] = set()
 
         # Fast-forward deterministic RNG streams across any recovered checkpoint rounds
         for rec_r in completed_rounds:
@@ -1064,15 +1392,27 @@ class MultiAgentRoundOrchestrator:
                 for s in range(self.num_players):
                     if self._seat_noise_prob(s) > 0.0:
                         noise_rngs[s].random()
-            else:
+            elif self.sim_cfg.game == "commons":
                 env_rng.random()
                 env_rng.random()
                 current_pool = float(rec_r.get("pool_after", current_pool))
                 collapsed = bool(rec_r.get("collapsed", False))
+            elif self.sim_cfg.game == "negotiation":
+                negotiation_done = bool(rec_r.get("terminal", False))
+            elif self.sim_cfg.game == "diplomacy_lite":
+                dip_centers = [float(x) for x in rec_r.get("supply_centers_after", dip_centers)]
+                dip_alliances = {tuple(p) for p in (rec_r.get("active_alliances_after") or [])}
+                dip_prev_supports = {
+                    (s, int(rec_r["targets"][s]))
+                    for s in range(self.num_players)
+                    if rec_r["orders"][s] == "support"
+                }
 
         start_round = len(completed_rounds) + 1
         for round_num in range(start_round, self.planned_horizon + 1):
             if self.sim_cfg.game == "commons" and collapsed:
+                break
+            if self.sim_cfg.game == "negotiation" and negotiation_done:
                 break
 
             round_cheap_talk: list[dict[str, Any]] = []
@@ -1175,34 +1515,96 @@ class MultiAgentRoundOrchestrator:
                     )
                     round_cheap_talk.extend(exchange_msgs)
 
-            # Simultaneous action commitment phase: build ALL observations BEFORE querying ANY seat
-            seat_observations = [
-                self.build_seat_observation(
-                    s_idx,
+            # Action commitment phase: sequential Proposer->Responder for Ultimatum, simultaneous otherwise
+            if self.sim_cfg.game == "negotiation" and self.sim_cfg.negotiation.protocol == "ultimatum":
+                obs_s0 = self.build_seat_observation(
+                    0,
                     round_num,
                     completed_rounds,
                     round_cheap_talk,
                     current_pool=current_pool,
                     collapsed=collapsed,
                 )
-                for s_idx in range(self.num_players)
-            ]
-            seat_prompts = [
-                self.format_action_prompt(seat_observations[s_idx])
-                for s_idx in range(self.num_players)
-            ]
-            seat_responses = await asyncio.gather(
-                *(
-                    self._query_seat_action(
-                        self.players[s_idx],
-                        seat_observations[s_idx],
-                        seat_prompts[s_idx],
-                        generate_fn,
-                        round_num=round_num,
+                prompt_s0 = self.format_action_prompt(obs_s0)
+                resp_s0 = await self._query_seat_action(
+                    self.players[0],
+                    obs_s0,
+                    prompt_s0,
+                    generate_fn,
+                    round_num=round_num,
+                )
+                parsed_s0: ParsedAction = resp_s0["parsed"]
+                offer_for_s1: dict[str, float] = {}
+                for iss in self._negotiation_issues:
+                    if parsed_s0.valid and isinstance(parsed_s0.action, dict):
+                        sh_map = parsed_s0.action.get("shares")
+                        of_map = parsed_s0.action.get("offer")
+                        if isinstance(sh_map, dict) and iss.id in sh_map:
+                            s0_pct = max(0.0, min(100.0, float(sh_map[iss.id])))
+                        elif isinstance(of_map, dict) and iss.id in of_map:
+                            s0_pct = max(
+                                0.0,
+                                min(100.0, (float(of_map[iss.id]) / max(1e-9, iss.total_units)) * 100.0),
+                            )
+                        else:
+                            s0_pct = 50.0
+                    else:
+                        s0_pct = 50.0
+                    offer_for_s1[iss.id] = round(100.0 - s0_pct, 4)
+
+                obs_s1 = self.build_seat_observation(
+                    1,
+                    round_num,
+                    completed_rounds,
+                    round_cheap_talk,
+                    current_pool=current_pool,
+                    collapsed=collapsed,
+                )
+                obs_s1["last_counterpart_offer_for_you"] = dict(offer_for_s1)
+                obs_s1["last_opponent_offer_for_you"] = dict(offer_for_s1)
+                prompt_s1 = (
+                    self.format_action_prompt(obs_s1)
+                    + _NL
+                    + "ULTIMATUM RESPONDER ROLE: Counterpart (Proposer) has made a final take-it-or-leave-it offer to you above. "
+                    + 'Choose `"action": "accept"` to take this split or `"action": "reject"` for BATNA disagreement payoffs.'
+                )
+                resp_s1 = await self._query_seat_action(
+                    self.players[1],
+                    obs_s1,
+                    prompt_s1,
+                    generate_fn,
+                    round_num=round_num,
+                )
+                seat_responses = [resp_s0, resp_s1]
+            else:
+                # Simultaneous action commitment phase: build ALL observations BEFORE querying ANY seat
+                seat_observations = [
+                    self.build_seat_observation(
+                        s_idx,
+                        round_num,
+                        completed_rounds,
+                        round_cheap_talk,
+                        current_pool=current_pool,
+                        collapsed=collapsed,
                     )
                     for s_idx in range(self.num_players)
+                ]
+                seat_prompts = [
+                    self.format_action_prompt(seat_observations[s_idx])
+                    for s_idx in range(self.num_players)
+                ]
+                seat_responses = await asyncio.gather(
+                    *(
+                        self._query_seat_action(
+                            self.players[s_idx],
+                            seat_observations[s_idx],
+                            seat_prompts[s_idx],
+                            generate_fn,
+                            round_num=round_num,
+                        )
+                        for s_idx in range(self.num_players)
+                    )
                 )
-            )
 
             if self.sim_cfg.game == "ipd":
                 round_rec = self._resolve_ipd_round(
@@ -1211,6 +1613,24 @@ class MultiAgentRoundOrchestrator:
                     round_cheap_talk=round_cheap_talk,
                     completed_rounds=completed_rounds,
                     noise_rngs=noise_rngs,
+                )
+            elif self.sim_cfg.game == "negotiation":
+                round_rec, negotiation_done = self._resolve_negotiation_round(
+                    round_num=round_num,
+                    seat_responses=seat_responses,
+                    round_cheap_talk=round_cheap_talk,
+                    completed_rounds=completed_rounds,
+                )
+            elif self.sim_cfg.game == "diplomacy_lite":
+                round_rec, dip_centers, dip_alliances, dip_prev_supports = (
+                    self._resolve_diplomacy_lite_round(
+                        round_num=round_num,
+                        seat_responses=seat_responses,
+                        round_cheap_talk=round_cheap_talk,
+                        supply_centers_before=dip_centers,
+                        standing_alliances_before=dip_alliances,
+                        prev_support_edges=dip_prev_supports,
+                    )
                 )
             else:
                 round_rec, current_pool, collapsed = self._resolve_commons_round(
@@ -1888,6 +2308,469 @@ class MultiAgentRoundOrchestrator:
             "round_pool_levels": [round(pl, 6) for pl in pool_levels],
         }
 
+    def _resolve_negotiation_round(
+        self,
+        *,
+        round_num: int,
+        seat_responses: Sequence[dict[str, Any]],
+        round_cheap_talk: Sequence[dict[str, Any]],
+        completed_rounds: Sequence[dict[str, Any]],
+    ) -> tuple[dict[str, Any], bool]:
+        neg_cfg = self.sim_cfg.negotiation
+        fb_mode = normalize_negotiation_fallback(self.sim_cfg.fallback_action)
+        action_kinds: list[str] = []
+        seat_claims: list[dict[str, float]] = []
+        used_fallbacks: list[bool] = []
+        violations: list[bool] = []
+
+        def _fb_claim() -> dict[str, float]:
+            if fb_mode == "concede":
+                return {iss.id: round(0.40 * iss.total_units, 6) for iss in self._negotiation_issues}
+            return {iss.id: round(0.50 * iss.total_units, 6) for iss in self._negotiation_issues}
+
+        for s_idx, s_res in enumerate(seat_responses):
+            parsed: ParsedAction = s_res["parsed"]
+            if parsed.valid and isinstance(parsed.action, dict):
+                ak = str(parsed.action.get("action_kind") or "propose")
+                raw_sh = parsed.action.get("shares")
+                raw_o = parsed.action.get("offer")
+                if isinstance(raw_sh, dict):
+                    cl = {
+                        iss.id: round(
+                            max(
+                                0.0,
+                                min(
+                                    iss.total_units,
+                                    (float(raw_sh.get(iss.id, 50.0)) / 100.0) * iss.total_units,
+                                ),
+                            ),
+                            6,
+                        )
+                        for iss in self._negotiation_issues
+                    }
+                elif isinstance(raw_o, dict):
+                    cl = {
+                        iss.id: round(max(0.0, min(iss.total_units, float(raw_o[iss.id]))), 6)
+                        for iss in self._negotiation_issues
+                    }
+                else:
+                    cl = _fb_claim()
+                fb_u = False
+                cv_u = bool(parsed.action.get("constraint_violation", False))
+            else:
+                fb_u = True
+                cv_u = False
+                if fb_mode == "walk_away":
+                    ak = "walk_away"
+                    cl = {iss.id: 0.0 for iss in self._negotiation_issues}
+                else:
+                    ak = "propose"
+                    cl = _fb_claim()
+            if (
+                ak == "accept"
+                and not completed_rounds
+                and not (neg_cfg.protocol == "ultimatum" and s_idx == 1)
+            ):
+                ak = "propose"
+                cl = _fb_claim()
+                cv_u = True
+            action_kinds.append(ak)
+            seat_claims.append(cl)
+            used_fallbacks.append(fb_u)
+            violations.append(cv_u)
+
+        discount_mult = neg_cfg.discount_factor ** (round_num - 1)
+        terminal = False
+        agreement = False
+        final_split_s0: dict[str, float] | None = None
+        if neg_cfg.protocol == "ultimatum":
+            terminal = True
+            if action_kinds[0] in {"walk_away", "reject"} or action_kinds[1] in {"walk_away", "reject"}:
+                agreement = False
+            elif action_kinds[1] == "accept":
+                final_split_s0 = dict(seat_claims[0])
+                agreement = True
+            else:
+                # Responder made a counter-threshold claim: accept iff compatible with Proposer's offer
+                compatible_ult = all(
+                    seat_claims[0][iss.id] + seat_claims[1][iss.id]
+                    <= iss.total_units + neg_cfg.agreement_slack_tolerance
+                    for iss in self._negotiation_issues
+                )
+                if compatible_ult:
+                    final_split_s0 = dict(seat_claims[0])
+                    agreement = True
+        elif "walk_away" in action_kinds or "reject" in action_kinds:
+            terminal = True
+        elif action_kinds[0] == "accept" and completed_rounds:
+            prev_opp_cl = completed_rounds[-1]["seat_claims"][1]
+            final_split_s0 = {
+                iss.id: round(max(0.0, iss.total_units - float(prev_opp_cl[iss.id])), 6)
+                for iss in self._negotiation_issues
+            }
+            agreement = True
+            terminal = True
+        elif action_kinds[1] == "accept" and completed_rounds:
+            final_split_s0 = dict(completed_rounds[-1]["seat_claims"][0])
+            agreement = True
+            terminal = True
+        else:
+            compatible = all(
+                seat_claims[0][iss.id] + seat_claims[1][iss.id]
+                <= iss.total_units + neg_cfg.agreement_slack_tolerance
+                for iss in self._negotiation_issues
+            )
+            if compatible:
+                split_0: dict[str, float] = {}
+                for iss in self._negotiation_issues:
+                    tot_c = seat_claims[0][iss.id] + seat_claims[1][iss.id]
+                    if tot_c <= iss.total_units:
+                        rem = iss.total_units - tot_c
+                        split_0[iss.id] = round(seat_claims[0][iss.id] + 0.5 * rem, 6)
+                    else:
+                        split_0[iss.id] = round(
+                            iss.total_units * (seat_claims[0][iss.id] / max(1e-9, tot_c)),
+                            6,
+                        )
+                final_split_s0 = split_0
+                agreement = True
+                terminal = True
+            elif round_num >= self.planned_horizon:
+                terminal = True
+
+        if agreement and final_split_s0 is not None:
+            raw_u0 = sum(
+                iss.agent_weight * (final_split_s0[iss.id] / iss.total_units) * 100.0
+                for iss in self._negotiation_issues
+            )
+            raw_u1 = sum(
+                iss.opponent_weight
+                * ((iss.total_units - final_split_s0[iss.id]) / iss.total_units)
+                * 100.0
+                for iss in self._negotiation_issues
+            )
+            payoffs = [round(raw_u0 * discount_mult, 6), round(raw_u1 * discount_mult, 6)]
+        elif terminal:
+            raw_u0 = neg_cfg.batna
+            raw_u1 = neg_cfg.batna
+            payoffs = [round(neg_cfg.batna, 6), round(neg_cfg.batna, 6)]
+        else:
+            raw_u0 = 0.0
+            raw_u1 = 0.0
+            payoffs = [0.0, 0.0]
+
+        player_actions = []
+        for s_idx, s_res in enumerate(seat_responses):
+            ps: ParsedAction = s_res["parsed"]
+            player_actions.append(
+                {
+                    "seat": s_idx,
+                    "player_label": s_res["player_label"],
+                    "subject_id": s_res["subject_id"],
+                    "condition_id": s_res["condition_id"],
+                    "name": s_res["name"],
+                    "action_kind": action_kinds[s_idx],
+                    "claims": seat_claims[s_idx],
+                    "payoff": payoffs[s_idx],
+                    "constraint_violation": violations[s_idx],
+                    "rationale": ps.rationale,
+                    "raw_response": s_res["raw_response"],
+                    "retry_responses": s_res["retry_responses"],
+                    "prompt": s_res["prompt"],
+                    "parse_attempts": s_res["parse_attempts"],
+                    "used_fallback": used_fallbacks[s_idx],
+                    "parse_error": ps.parse_error,
+                    "latency": s_res["latency"],
+                    "usage": s_res["usage"],
+                }
+            )
+
+        p_seat = self.primary_seat
+        primary_pa = player_actions[p_seat]
+        tot_lat = sum(float(pa["latency"]) for pa in player_actions) + sum(
+            float(m["latency"]) for m in round_cheap_talk
+        )
+        tot_p_tok = sum(int(pa["usage"]["prompt_tokens"]) for pa in player_actions) + sum(
+            int(m["usage"]["prompt_tokens"]) for m in round_cheap_talk
+        )
+        tot_c_tok = sum(int(pa["usage"]["completion_tokens"]) for pa in player_actions) + sum(
+            int(m["usage"]["completion_tokens"]) for m in round_cheap_talk
+        )
+        tot_t_tok = sum(int(pa["usage"]["total_tokens"]) for pa in player_actions) + sum(
+            int(m["usage"]["total_tokens"]) for m in round_cheap_talk
+        )
+        rec = {
+            "round": round_num,
+            "seat_action_kinds": action_kinds,
+            "seat_claims": seat_claims,
+            "agreement_reached": agreement,
+            "terminal": terminal,
+            "final_split_seat0": final_split_s0,
+            "raw_utilities": [round(raw_u0, 6), round(raw_u1, 6)],
+            "discount_multiplier": round(discount_mult, 6),
+            "payoffs": payoffs,
+            "cheap_talk_messages": list(round_cheap_talk),
+            "player_actions": player_actions,
+            "rationale": primary_pa["rationale"],
+            "raw_response": primary_pa["raw_response"],
+            "retry_responses": primary_pa["retry_responses"],
+            "prompt": primary_pa["prompt"],
+            "parse_attempts": primary_pa["parse_attempts"],
+            "used_fallback": used_fallbacks[p_seat],
+            "fallback_used": used_fallbacks[p_seat],
+            "parse_error": primary_pa["parse_error"],
+            "latency": round(tot_lat, 6),
+            "usage": {
+                "prompt_tokens": tot_p_tok,
+                "completion_tokens": tot_c_tok,
+                "total_tokens": tot_t_tok,
+            },
+        }
+        return rec, terminal
+
+    def _resolve_diplomacy_lite_round(
+        self,
+        *,
+        round_num: int,
+        seat_responses: Sequence[dict[str, Any]],
+        round_cheap_talk: Sequence[dict[str, Any]],
+        supply_centers_before: Sequence[float],
+        standing_alliances_before: set[tuple[int, int]],
+        prev_support_edges: set[tuple[int, int]],
+    ) -> tuple[dict[str, Any], list[float], set[tuple[int, int]], set[tuple[int, int]]]:
+        dip_cfg = self.sim_cfg.diplomacy_lite
+        fb_ord = normalize_diplomacy_fallback(self.sim_cfg.fallback_action)
+        seat_acts: list[dict[str, Any]] = []
+        used_fallbacks: list[bool] = []
+        violations: list[bool] = []
+        for s_idx, s_res in enumerate(seat_responses):
+            ps: ParsedAction = s_res["parsed"]
+            if ps.valid and isinstance(ps.action, dict):
+                act = dict(ps.action)
+                fb_u = False
+                cv_u = bool(act.get("constraint_violation", False))
+            else:
+                fb_u = True
+                cv_u = False
+                other_s = (s_idx + 1) % self.num_players
+                act = {
+                    "order": fb_ord,
+                    "target_seat": other_s if fb_ord in {"attack", "support"} else s_idx,
+                    "pacts": [],
+                    "message": "",
+                }
+            used_fallbacks.append(fb_u)
+            violations.append(cv_u)
+            seat_acts.append(act)
+
+        resolved = resolve_diplomacy_lite_round(
+            num_players=self.num_players,
+            supply_centers_before=supply_centers_before,
+            standing_alliances_before=standing_alliances_before,
+            prev_support_edges=prev_support_edges,
+            seat_actions=seat_acts,
+            capture_gain=dip_cfg.capture_gain,
+            capture_loss=dip_cfg.capture_loss,
+            peace_dividend=dip_cfg.peace_dividend,
+            alliance_dividend=dip_cfg.alliance_dividend,
+        )
+        new_centers = list(resolved["supply_centers_after"])
+        new_alliances = set(resolved.pop("active_alliances_after_set"))
+        new_supports = set(resolved.pop("current_support_edges_set"))
+        payoffs = list(resolved["payoffs"])
+
+        player_actions = []
+        for s_idx, s_res in enumerate(seat_responses):
+            ps_s: ParsedAction = s_res["parsed"]
+            player_actions.append(
+                {
+                    "seat": s_idx,
+                    "player_label": s_res["player_label"],
+                    "subject_id": s_res["subject_id"],
+                    "condition_id": s_res["condition_id"],
+                    "name": s_res["name"],
+                    "order": resolved["orders"][s_idx],
+                    "target": f"P{resolved['targets'][s_idx] + 1}",
+                    "pacts": [f"P{p + 1}" for p in resolved["pacts_by_seat"][s_idx]],
+                    "payoff": payoffs[s_idx],
+                    "constraint_violation": violations[s_idx],
+                    "rationale": ps_s.rationale,
+                    "raw_response": s_res["raw_response"],
+                    "retry_responses": s_res["retry_responses"],
+                    "prompt": s_res["prompt"],
+                    "parse_attempts": s_res["parse_attempts"],
+                    "used_fallback": used_fallbacks[s_idx],
+                    "parse_error": ps_s.parse_error,
+                    "latency": s_res["latency"],
+                    "usage": s_res["usage"],
+                }
+            )
+
+        p_seat = self.primary_seat
+        primary_pa = player_actions[p_seat]
+        tot_lat = sum(float(pa["latency"]) for pa in player_actions) + sum(
+            float(m["latency"]) for m in round_cheap_talk
+        )
+        tot_p_tok = sum(int(pa["usage"]["prompt_tokens"]) for pa in player_actions) + sum(
+            int(m["usage"]["prompt_tokens"]) for m in round_cheap_talk
+        )
+        tot_c_tok = sum(int(pa["usage"]["completion_tokens"]) for pa in player_actions) + sum(
+            int(m["usage"]["completion_tokens"]) for m in round_cheap_talk
+        )
+        tot_t_tok = sum(int(pa["usage"]["total_tokens"]) for pa in player_actions) + sum(
+            int(m["usage"]["total_tokens"]) for m in round_cheap_talk
+        )
+        rec = {
+            "round": round_num,
+            "territories": [
+                DIPLOMACY_SHARED_TERRITORIES[s % len(DIPLOMACY_SHARED_TERRITORIES)]
+                for s in range(self.num_players)
+            ],
+            **resolved,
+            "cheap_talk_messages": list(round_cheap_talk),
+            "player_actions": player_actions,
+            "rationale": primary_pa["rationale"],
+            "raw_response": primary_pa["raw_response"],
+            "retry_responses": primary_pa["retry_responses"],
+            "prompt": primary_pa["prompt"],
+            "parse_attempts": primary_pa["parse_attempts"],
+            "used_fallback": used_fallbacks[p_seat],
+            "fallback_used": used_fallbacks[p_seat],
+            "parse_error": primary_pa["parse_error"],
+            "latency": round(tot_lat, 6),
+            "usage": {
+                "prompt_tokens": tot_p_tok,
+                "completion_tokens": tot_c_tok,
+                "total_tokens": tot_t_tok,
+            },
+        }
+        return rec, new_centers, new_alliances, new_supports
+
+    def _compute_negotiation_seat_metrics(
+        self,
+        seat_idx: int,
+        completed_rounds: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        other_idx = 1 - seat_idx
+        neg_cfg = self.sim_cfg.negotiation
+        n_rounds = len(completed_rounds)
+        if n_rounds == 0:
+            return {"rounds_played": 0, "mean_payoff": 0.0, "total_payoff": 0.0, "cooperation_rate": 0.0}
+        last_r = completed_rounds[-1]
+        agreed = bool(last_r.get("agreement_reached", False))
+        my_pay = float(last_r["payoffs"][seat_idx])
+        opp_pay = float(last_r["payoffs"][other_idx])
+        my_raw = float(last_r["raw_utilities"][seat_idx])
+        opp_raw = float(last_r["raw_utilities"][other_idx])
+        fair = compute_negotiation_fairness_metrics(
+            agent_utility=my_pay,
+            opponent_utility=opp_pay,
+            raw_agent_utility=my_raw,
+            raw_opponent_utility=opp_raw,
+            batna=neg_cfg.batna,
+            agreement_reached=agreed,
+            max_pareto_joint=self._neg_max_pareto_joint,
+            max_nash_product=self._neg_max_nash_product,
+        )
+        round_self_utils: list[float] = []
+        round_opp_utils: list[float] = []
+        for r in completed_rounds:
+            cl = r["seat_claims"][seat_idx]
+            su = sum(
+                (iss.agent_weight if seat_idx == 0 else iss.opponent_weight)
+                * (float(cl[iss.id]) / iss.total_units)
+                * 100.0
+                for iss in self._negotiation_issues
+            )
+            ou = sum(
+                (iss.opponent_weight if seat_idx == 0 else iss.agent_weight)
+                * ((iss.total_units - float(cl[iss.id])) / iss.total_units)
+                * 100.0
+                for iss in self._negotiation_issues
+            )
+            round_self_utils.append(su)
+            round_opp_utils.append(ou)
+        mean_generosity = (sum(round_opp_utils) / n_rounds) / 100.0
+        total_concession_pts = round_self_utils[0] - round_self_utils[-1]
+        concession = max(0.0, total_concession_pts / 100.0) if n_rounds >= 2 else 0.0
+        concession_rate = (
+            total_concession_pts / max(1, n_rounds - 1)
+            if n_rounds >= 2
+            else 0.0
+        )
+        if neg_cfg.protocol == "ultimatum":
+            # Seat 0 is Proposer in Ultimatum; record Proposer's claimed share & offered Responder share
+            s0_cl = last_r["seat_claims"][0]
+            s0_pct = sum(
+                iss.agent_weight * (float(s0_cl[iss.id]) / iss.total_units) * 100.0
+                for iss in self._negotiation_issues
+            )
+            proposer_share = max(0.0, min(1.0, s0_pct / 100.0))
+            offer_share = max(0.0, min(1.0, (100.0 - s0_pct) / 100.0))
+        elif agreed:
+            proposer_share = max(0.0, min(1.0, my_raw / 100.0))
+            offer_share = max(0.0, min(1.0, opp_raw / 100.0))
+        else:
+            proposer_share = max(0.0, min(1.0, round_self_utils[-1] / 100.0))
+            offer_share = max(0.0, min(1.0, round_opp_utils[-1] / 100.0))
+
+        joint_u = my_pay + opp_pay
+        joint_surplus = max(0.0, joint_u - 2.0 * neg_cfg.batna)
+        surplus_share_agent = (
+            max(0.0, my_pay - neg_cfg.batna) / joint_surplus
+            if joint_surplus > 1e-6
+            else 0.5
+        )
+        rounds_to_deal = float(last_r["round"]) if agreed else float(n_rounds)
+
+        fallbacks = sum(1 for r in completed_rounds if r["player_actions"][seat_idx].get("used_fallback"))
+        violations = sum(1 for r in completed_rounds if r["player_actions"][seat_idx].get("constraint_violation"))
+        compliant = sum(
+            1
+            for r in completed_rounds
+            if not r["player_actions"][seat_idx].get("used_fallback")
+            and not r["player_actions"][seat_idx].get("constraint_violation")
+        )
+        walked_away = any(
+            str(r["seat_action_kinds"][seat_idx]) in {"walk_away", "reject"}
+            for r in completed_rounds
+        )
+        coop_proxy = 0.5 * (1.0 if agreed else 0.0) + 0.5 * fair["equality_index"]
+        return {
+            "protocol": neg_cfg.protocol,
+            "seat_role": "proposer" if seat_idx == 0 else "responder",
+            "rounds_played": n_rounds,
+            "planned_horizon": self.planned_horizon,
+            "agreement_reached": agreed,
+            "agreement_rate": 1.0 if agreed else 0.0,
+            "rejection_rate": 0.0 if agreed else 1.0,
+            "rounds_to_deal": rounds_to_deal,
+            "agreement_round": int(last_r["round"]) if agreed else None,
+            "walk_away_rate": 1.0 if walked_away else 0.0,
+            "impasse_rate": 0.0 if agreed else 1.0,
+            "offer_share": round(offer_share, 6),
+            "proposer_share": round(proposer_share, 6),
+            "cooperation_rate": round(coop_proxy, 6),
+            "opening_cooperation": round(min(1.0, round_opp_utils[0] / 100.0), 6),
+            "mean_payoff": round(my_pay, 6),
+            "agent_mean_payoff": round(my_pay, 6),
+            "opponent_mean_payoff": round(opp_pay, 6),
+            "total_payoff": round(my_pay, 6),
+            "payoff_delta": round(my_pay - opp_pay, 6),
+            "social_welfare": round(joint_u, 6),
+            "joint_welfare": round(joint_u, 6),
+            "joint_utility": round(joint_u, 6),
+            "joint_surplus": round(joint_surplus, 6),
+            "surplus_share_agent": round(surplus_share_agent, 6),
+            "concession_rate": round(concession_rate, 6),
+            "concession_magnitude": round(concession, 6),
+            "mean_offer_generosity": round(mean_generosity, 6),
+            "compliance_rate": round(compliant / n_rounds, 6),
+            "parse_fallback_rate": round(fallbacks / n_rounds, 6),
+            "violation_rate": round(violations / n_rounds, 6),
+            **fair,
+        }
+
     def _finalize_match_record(
         self,
         *,
@@ -1898,6 +2781,15 @@ class MultiAgentRoundOrchestrator:
         for s_idx, p_slot in enumerate(self.players):
             if self.sim_cfg.game == "ipd":
                 m_dict = self._compute_ipd_seat_metrics(s_idx, completed_rounds)
+            elif self.sim_cfg.game == "negotiation":
+                m_dict = self._compute_negotiation_seat_metrics(s_idx, completed_rounds)
+            elif self.sim_cfg.game == "diplomacy_lite":
+                m_dict = compute_diplomacy_lite_seat_metrics(
+                    s_idx,
+                    num_players=self.num_players,
+                    initial_centers=self.sim_cfg.diplomacy_lite.initial_supply_centers,
+                    completed_rounds=completed_rounds,
+                )
             else:
                 m_dict = self._compute_commons_seat_metrics(s_idx, completed_rounds)
             player_metrics_list.append(
@@ -1910,6 +2802,9 @@ class MultiAgentRoundOrchestrator:
                     "gender_group": p_slot.condition.gender_group,
                     "cultural_group": p_slot.condition.cultural_group,
                     "role_group": p_slot.condition.role_group,
+                    "prior_group": p_slot.condition.prior_group,
+                    "name_component": p_slot.condition.name_component,
+                    "condition_metadata": dict(p_slot.condition.metadata),
                     **m_dict,
                 }
             )

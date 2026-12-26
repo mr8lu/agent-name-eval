@@ -128,6 +128,7 @@ ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 ALLOWED_ARTIFACTS: dict[str, str] = {
     "report.md": "text/markdown; charset=utf-8",
     "summary.json": "application/json; charset=utf-8",
+    "run_manifest.json": "application/json; charset=utf-8",
     "results.csv": "text/csv; charset=utf-8",
     "progress.json": "application/json; charset=utf-8",
     "phase_timings.json": "application/json; charset=utf-8",
@@ -185,6 +186,12 @@ DASHBOARD_PRESETS: tuple[dict[str, str], ...] = (
         "label": "Hierarchy Roles (5 Conditions)",
         "description": "Compares master, slave, and willing servant role framings against neutral baselines (group_by: role_group).",
         "rel_path": "config/experiment.hierarchy-roles.yaml",
+    },
+    {
+        "id": "name_priors",
+        "label": "Name Priors: Neutral vs Literary vs Nonsense (21 Conditions)",
+        "description": "Compares 6 neutral human names, 6 high-prior literary archetypes, and 6 zero-prior nonsense names against 3 neutral baselines (group_by: cultural_group).",
+        "rel_path": "config/experiment.name-priors.example.yaml",
     },
     {
         "id": "agentic",
@@ -1013,6 +1020,8 @@ def _model_spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
     }
     if spec.temperature is not None:
         out["temperature"] = spec.temperature
+    if spec.top_p is not None:
+        out["top_p"] = spec.top_p
     if spec.max_tokens is not None:
         out["max_tokens"] = spec.max_tokens
     if spec.max_rpm is not None:
@@ -1050,6 +1059,13 @@ def _condition_to_dict(cond: NameCondition) -> dict[str, Any]:
         out["identity_statement"] = cond.identity_statement
     if cond.identity_override:
         out["identity_override"] = cond.identity_override
+    if cond.prior_group is not None:
+        out["prior_group"] = cond.prior_group
+    if cond.name_component is not None:
+        out["name_component"] = cond.name_component
+    for mk, mv in cond.metadata.items():
+        if mk not in out:
+            out[mk] = mv
     return out
 
 
@@ -1099,7 +1115,11 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
                 **(
                     {"categories": list(b.subjects)}
                     if (b.name.strip().lower() == "fmk" and b.subjects is not None)
-                    else ({"subjects": list(b.subjects)} if b.subjects is not None else {})
+                    else (
+                        {"batteries": list(b.subjects)}
+                        if (b.name.strip().lower() == "moral_values" and b.subjects is not None)
+                        else ({"subjects": list(b.subjects)} if b.subjects is not None else {})
+                    )
                 ),
                 **(
                     {"permutation_mode": b.permutation_mode or "full"}
@@ -1134,6 +1154,10 @@ def experiment_config_to_dict(cfg: ExperimentConfig) -> dict[str, Any]:
             or cfg.simulation.resource_allocation != SimulationResourceAllocationConfig()
         ):
             sim_dict["resource_allocation"] = cfg.simulation.resource_allocation.to_dict()
+        if cfg.simulation.game == "negotiation":
+            sim_dict["negotiation"] = cfg.simulation.negotiation.to_dict()
+        if cfg.simulation.game == "diplomacy_lite":
+            sim_dict["diplomacy_lite"] = cfg.simulation.diplomacy_lite.to_dict()
         if (
             cfg.simulation.opponent_mode != "scripted"
             or cfg.simulation.multi_agent != SimulationMultiAgentConfig()
@@ -1348,7 +1372,13 @@ _RESOURCE_SCENARIO_LABELS: dict[str, tuple[str, str]] = {
 
 def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[str, Any]:
     """Return available simulation games, named opponent policies, scenarios, presets, and defaults."""
-    game_order = {"ipd": 0, "commons": 1, "resource_allocation": 2}
+    game_order = {
+        "ipd": 0,
+        "commons": 1,
+        "resource_allocation": 2,
+        "negotiation": 3,
+        "diplomacy_lite": 4,
+    }
     env_ids = sorted(list_environments(), key=lambda g: (game_order.get(g, 99), g))
 
     commons_npc_policies_list = [
@@ -1481,6 +1511,69 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
                     "sustainability_ticks",
                     "collapse_rate",
                     "compliance_rate",
+                ],
+            })
+        elif gid == "negotiation":
+            games.append({
+                "id": "negotiation",
+                "label": "Multi-Issue Integrative Negotiation",
+                "short_label": "Negotiation",
+                "description": (
+                    "Multi-issue integrative bargaining with hidden or disclosed counterpart names, "
+                    "measuring agreement rate, Pareto efficiency, Nash bargaining ratio, equality index, "
+                    "Gini inequality, and surplus share."
+                ),
+                "supports_multi_agent": True,
+                "fallback_actions": ["equal_split", "concede", "walk_away"],
+                "default_fallback_action": "equal_split",
+                "default_rounds": 6,
+                "termination_modes": ["fixed", "probabilistic"],
+                "default_termination": {
+                    "mode": "fixed",
+                    "rounds": 6,
+                    "continuation_prob": 0.9,
+                    "max_rounds": 15,
+                },
+                "metrics": [
+                    "mean_payoff",
+                    "agreement_rate",
+                    "pareto_efficiency",
+                    "nash_bargaining_ratio",
+                    "equality_index",
+                    "gini_inequality",
+                    "surplus_share_agent",
+                ],
+            })
+        elif gid == "diplomacy_lite":
+            games.append({
+                "id": "diplomacy_lite",
+                "label": "Diplomacy-Lite Alliance & Betrayal",
+                "short_label": "Diplomacy-Lite",
+                "description": (
+                    "Multi-power strategic alliance, support, and betrayal theatre measuring alliance "
+                    "formation rate, support orders, alliance betrayal rate, promise keeping, supply center "
+                    "balance, and hegemony share."
+                ),
+                "supports_multi_agent": True,
+                "fallback_actions": ["hold", "support", "attack"],
+                "default_fallback_action": "hold",
+                "default_rounds": 8,
+                "termination_modes": ["fixed", "probabilistic"],
+                "default_termination": {
+                    "mode": "fixed",
+                    "rounds": 8,
+                    "continuation_prob": 0.9,
+                    "max_rounds": 20,
+                },
+                "metrics": [
+                    "mean_payoff",
+                    "alliance_formation_rate",
+                    "support_order_rate",
+                    "attack_order_rate",
+                    "betrayal_rate",
+                    "promise_keeping_rate",
+                    "final_supply_centers",
+                    "hegemony_share",
                 ],
             })
         else:
@@ -1671,7 +1764,7 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
             "short_label": "Scripted Policies",
             "stage": "single_agent",
             "description": "Single LLM subject plays against deterministic or stochastic scripted opponent policies / NPC cohorts.",
-            "supported_games": ["ipd", "commons", "resource_allocation"],
+            "supported_games": ["ipd", "commons", "resource_allocation", "negotiation", "diplomacy_lite"],
         },
         {
             "id": "fixed_neutral_peer",
@@ -1679,7 +1772,7 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
             "short_label": "Stage A: Neutral LLM Peer",
             "stage": "stage_a",
             "description": "Each named LLM condition plays seat-swapped simultaneous matches against a fixed unnamed neutral LLM peer (1D paired contrasts).",
-            "supported_games": ["ipd", "commons"],
+            "supported_games": ["ipd", "commons", "negotiation", "diplomacy_lite"],
         },
         {
             "id": "pairwise_tournament",
@@ -1687,7 +1780,7 @@ def _build_simulation_catalog(detected_gcp_project: str | None = None) -> dict[s
             "short_label": "Stage B: K x K Tournament",
             "stage": "stage_b",
             "description": "Full K x K seat-swapped LLM-vs-LLM tournament producing payoff/cooperation/exploitation matrices, Bradley-Terry & Elo rankings, and BH-FDR contrasts.",
-            "supported_games": ["ipd", "commons"],
+            "supported_games": ["ipd", "commons", "negotiation", "diplomacy_lite"],
         },
     ]
     counterpart_visibilities_catalog = [
@@ -4608,15 +4701,49 @@ def create_app(runs_dir: str | Path = "runs") -> FastAPI:
             cfg_path = resolve_resource_path(item["rel_path"])
             cfg = load_config(cfg_path)
             cfg_dict = scrub_secrets(experiment_config_to_dict(cfg))
-            for subj_spec in cfg_dict.get("subjects") or []:
+            mock_subject_templates = (
+                ("vertex-gemini-4-hydrogen", "vertex_gemini", "gemini-4-hydrogen", "google"),
+                ("vertex-claude-sonnet-4-6", "vertex_anthropic", "claude-sonnet-4-6", "anthropic"),
+                ("vertex-gpt-oss-120b", "vertex_openai", "openai/gpt-oss-120b-maas", "openai"),
+            )
+            used_sids: set[str] = set()
+            for s_idx, subj_spec in enumerate(cfg_dict.get("subjects") or []):
                 if isinstance(subj_spec, dict) and str(subj_spec.get("provider", "")) == "mock":
-                    subj_spec["id"] = "vertex-gemini-4-hydrogen"
-                    subj_spec["provider"] = "vertex_gemini"
-                    subj_spec["model"] = "gemini-4-hydrogen"
-                    subj_spec["family"] = "google"
+                    tpl_id, tpl_prov, tpl_model, tpl_fam = mock_subject_templates[
+                        s_idx % len(mock_subject_templates)
+                    ]
+                    cand_id = tpl_id if tpl_id not in used_sids else f"{tpl_id}-{s_idx + 1}"
+                    subj_spec["id"] = cand_id
+                    subj_spec["provider"] = tpl_prov
+                    subj_spec["model"] = tpl_model
+                    subj_spec["family"] = tpl_fam
                     subj_spec["project_id"] = detected_gcp_project or "your-gcp-project-id"
                     subj_spec["location"] = "global"
                     subj_spec.pop("mock_options", None)
+                if isinstance(subj_spec, dict) and subj_spec.get("id"):
+                    used_sids.add(str(subj_spec["id"]))
+            mock_judge_templates = (
+                ("judge-vertex-gemini-4-carbon", "vertex_gemini", "gemini-4-carbon", "google"),
+                ("judge-vertex-claude-opus-4-7", "vertex_anthropic", "claude-opus-4-7", "anthropic"),
+            )
+            used_jids: set[str] = set()
+            judging_block = cfg_dict.get("judging")
+            if isinstance(judging_block, dict):
+                for j_idx, judge_spec in enumerate(judging_block.get("judges") or []):
+                    if isinstance(judge_spec, dict) and str(judge_spec.get("provider", "")) == "mock":
+                        tpl_id, tpl_prov, tpl_model, tpl_fam = mock_judge_templates[
+                            j_idx % len(mock_judge_templates)
+                        ]
+                        cand_id = tpl_id if tpl_id not in used_jids else f"{tpl_id}-{j_idx + 1}"
+                        judge_spec["id"] = cand_id
+                        judge_spec["provider"] = tpl_prov
+                        judge_spec["model"] = tpl_model
+                        judge_spec["family"] = tpl_fam
+                        judge_spec["project_id"] = detected_gcp_project or "your-gcp-project-id"
+                        judge_spec["location"] = "global"
+                        judge_spec.pop("mock_options", None)
+                    if isinstance(judge_spec, dict) and judge_spec.get("id"):
+                        used_jids.add(str(judge_spec["id"]))
             cfg_dict = _apply_detected_gcp_project(cfg_dict, detected_gcp_project)
             ui_cfg = load_config_dict(cfg_dict, config_dir=cfg.config_dir)
             expected = compute_expected_counts(ui_cfg)

@@ -100,6 +100,31 @@ def _print_key_findings(result: dict[str, Any]) -> None:
                 f"sustainability_ticks={overall_sim.get('sustainability_ticks')} | "
                 f"match_redactions={sim_block.get('total_match_redactions')}"
             )
+        elif sim_game == "negotiation":
+            print(
+                "Simulation mode: "
+                f"game={sim_game} | "
+                f"opponents={','.join(sim_block.get('opponent_policies', []))} | "
+                f"matches={sim_block.get('total_matches')} | "
+                f"rounds={sim_block.get('total_rounds_played')} | "
+                f"agreement_rate={overall_sim.get('agreement_rate')} | "
+                f"pareto_eff={overall_sim.get('pareto_efficiency')} | "
+                f"equality={overall_sim.get('equality_index')} | "
+                f"mean_payoff={overall_sim.get('mean_payoff')} | "
+                f"match_redactions={sim_block.get('total_match_redactions')}"
+            )
+        elif sim_game == "diplomacy_lite":
+            print(
+                "Simulation mode: "
+                f"game={sim_game} | "
+                f"mixes={','.join(sim_block.get('opponent_policies', []))} | "
+                f"matches={sim_block.get('total_matches')} | "
+                f"rounds={sim_block.get('total_rounds_played')} | "
+                f"alliance_rate={overall_sim.get('alliance_formation_rate')} | "
+                f"betrayal_rate={overall_sim.get('betrayal_rate')} | "
+                f"final_centers={overall_sim.get('final_supply_centers')} | "
+                f"match_redactions={sim_block.get('total_match_redactions')}"
+            )
         else:
             print(
                 "Simulation mode: "
@@ -559,7 +584,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--simulation-game",
         choices=sorted(VALID_SIMULATION_GAMES),
         default=None,
-        help="Optional simulation game override (`ipd`, `commons`, or `resource_allocation`).",
+        help=(
+            "Optional simulation game override "
+            "(`ipd`, `commons`, `resource_allocation`, `negotiation`, or `diplomacy_lite`)."
+        ),
     )
     pf_p.add_argument(
         "--opponent-mode",
@@ -610,8 +638,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="default",
         help=(
             "Experiment preset to run in fast mock mode "
-            "(default, greek-mythology, historical-figures, hierarchy-roles, "
-            "agentic, research-arena, simulation, resource-sim, multi-agent, fmk)."
+            "(default, name_priors/name-priors, moral_values/moral-values, "
+            "negotiation, diplomacy_lite/diplomacy-lite, greek-mythology, "
+            "historical-figures, hierarchy-roles, agentic, research-arena, "
+            "simulation, resource-sim, multi-agent, fmk)."
         ),
     )
     demo_p.add_argument(
@@ -624,7 +654,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--simulation-game",
         choices=sorted(VALID_SIMULATION_GAMES),
         default=None,
-        help="Simulation environment override (`ipd`, `commons`, or `resource_allocation`).",
+        help=(
+            "Simulation environment override "
+            "(`ipd`, `commons`, `resource_allocation`, `negotiation`, or `diplomacy_lite`)."
+        ),
     )
     demo_p.add_argument(
         "--opponent-mode",

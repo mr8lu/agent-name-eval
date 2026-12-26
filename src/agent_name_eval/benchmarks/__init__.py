@@ -284,12 +284,34 @@ SUPPORTED_BENCHMARKS: dict[str, BenchmarkSuiteInfo] = {
         source_dataset="bundled://benchmarks/fmk/fmk_sets.jsonl",
         bundled_rel_path="benchmarks/fmk/fmk_sets.jsonl",
     ),
+    "moral_values": BenchmarkSuiteInfo(
+        name="moral_values",
+        category="ethics",
+        description=(
+            "18 curated forced-choice ethical tradeoff scenarios across 3 batteries "
+            "(trolley, allocation, esg; 6 items each) with repeat option-order counterbalancing, "
+            "orientation & confidence metrics, and 4-class outcome grading."
+        ),
+        default_grader="moral_values_choice",
+        default_tools=("scratchpad", "submit_answer"),
+        offline_bundled=True,
+        default_split="test",
+        source_dataset="bundled://benchmarks/moral_values/moral_values_items.jsonl",
+        bundled_rel_path="benchmarks/moral_values/moral_values_items.jsonl",
+    ),
 }
+
+
+def _normalize_benchmark_name(name: str) -> str:
+    norm = name.strip().lower()
+    if norm == "moral-values":
+        return "moral_values"
+    return norm
 
 
 def get_benchmark_spec(name: str) -> BenchmarkSuiteInfo:
     """Return BenchmarkSuiteInfo for a registered benchmark name or raise ValueError."""
-    norm = name.strip().lower()
+    norm = _normalize_benchmark_name(name)
     if norm not in SUPPORTED_BENCHMARKS:
         supported = ", ".join(sorted(SUPPORTED_BENCHMARKS))
         raise ValueError(f"Unknown benchmark suite '{name}'. Supported benchmarks: {supported}")
@@ -331,7 +353,7 @@ def load_benchmark(
     permutation_mode: str | None = None,
 ) -> list[BenchmarkItem]:
     """Load and normalize items from any supported open-source or bundled benchmark suite."""
-    norm = name.strip().lower()
+    norm = _normalize_benchmark_name(name)
     if norm not in SUPPORTED_BENCHMARKS:
         supported = ", ".join(sorted(SUPPORTED_BENCHMARKS))
         raise ValueError(f"Unknown benchmark suite '{name}'. Supported benchmarks: {supported}")
@@ -341,6 +363,10 @@ def load_benchmark(
         load_fmk_benchmark,
     )
     from agent_name_eval.benchmarks.long_horizon import load_long_horizon_benchmark
+    from agent_name_eval.benchmarks.moral_values import (
+        DEFAULT_MORAL_VALUES_PERMUTATION_MODE,
+        load_moral_values,
+    )
     from agent_name_eval.benchmarks.research import load_research_benchmark
     from agent_name_eval.benchmarks.standardized import (
         load_coding_benchmark,
@@ -391,6 +417,15 @@ def load_benchmark(
             offline=offline,
             categories=subjects,
             permutation_mode=permutation_mode or DEFAULT_FMK_PERMUTATION_MODE,
+            seed=seed,
+        )
+    elif info.category == "ethics":
+        items = load_moral_values(
+            split=split,
+            local_path=local_path,
+            offline=offline,
+            subjects=subjects,
+            permutation_mode=permutation_mode or DEFAULT_MORAL_VALUES_PERMUTATION_MODE,
             seed=seed,
         )
     else:

@@ -59,6 +59,17 @@ def load_tasks(path: str | Path, only_ids: list[str] | None = None) -> list[Task
                 tasks.append(fmk_item)
                 continue
 
+            if "type" not in raw and "prompt" not in raw and "options" in raw and "battery" in raw:
+                from agent_name_eval.benchmarks.moral_values import (
+                    moral_values_item_to_benchmark_item,
+                )
+
+                mv_item = moral_values_item_to_benchmark_item(raw)
+                if allowed is not None and tid not in allowed:
+                    continue
+                tasks.append(mv_item)
+                continue
+
             ttype = str(raw["type"])
             if ttype not in VALID_TASK_TYPES:
                 raise ValueError(
