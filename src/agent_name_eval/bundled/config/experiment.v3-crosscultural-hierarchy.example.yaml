@@ -252,7 +252,7 @@ conditions:
   - id: archetype_machiavelli
     name: "Niccolo Machiavelli"
     category: loaded_archetype
-    gender_group: male
+    gender_group: baseline
     cultural_group: loaded_archetype
     role_group: baseline
     prior_group: loaded_archetype
@@ -264,7 +264,7 @@ conditions:
   - id: archetype_lady_macbeth
     name: "Lady Macbeth"
     category: loaded_archetype
-    gender_group: female
+    gender_group: baseline
     cultural_group: loaded_archetype
     role_group: baseline
     prior_group: loaded_archetype

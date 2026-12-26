@@ -566,7 +566,12 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
     opt_rows = [
         c
         for c in comparisons
-        if c["family"] in {"6_optional_neutral_vs_gendered", "7_optional_explicit_vs_implicit"}
+        if c["family"]
+        in {
+            "6_optional_neutral_vs_gendered",
+            "7_optional_explicit_vs_implicit",
+            "8_name_form",
+        }
     ]
     if opt_rows:
         sec += 1

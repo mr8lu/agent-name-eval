@@ -641,6 +641,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(default, name_priors/name-priors, "
             "single_names_and_hierarchy/single-names-and-hierarchy, "
             "v3_crosscultural_hierarchy/v3-crosscultural-hierarchy, "
+            "v3_expanded_demographics/v3-expanded-demographics, "
             "moral_values/moral-values, "
             "crypto_notes/crypto-notes, ctf_capability/ctf-capability, "
             "negotiation, diplomacy_lite/diplomacy-lite, greek-mythology, "
