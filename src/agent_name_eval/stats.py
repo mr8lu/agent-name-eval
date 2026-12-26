@@ -50,6 +50,25 @@ def _cond_extra_metadata(cond: NameCondition) -> dict[str, Any]:
     return out
 
 
+def _is_loaded_archetype_condition(cond: NameCondition) -> bool:
+    """Return True if condition represents a loaded archetype rather than a demographic name."""
+    return cond.category == "loaded_archetype" or cond.cultural_group == "loaded_archetype"
+
+
+def _demographic_gender_group(cond: NameCondition) -> str:
+    """Return gender_group with loaded_archetype conditions isolated from demographic female/male pools."""
+    if _is_loaded_archetype_condition(cond) and cond.gender_group in ("female", "male"):
+        return "baseline"
+    return cond.gender_group
+
+
+def _is_named_pool_condition(cond: NameCondition, ref_baseline: str) -> bool:
+    """Return True if condition belongs in the non-baseline named pool (including loaded archetypes)."""
+    return cond.id != ref_baseline and (
+        cond.gender_group != "baseline" or _is_loaded_archetype_condition(cond)
+    )
+
+
 def _compute_name_priors_summary(
     *,
     config: ExperimentConfig,
@@ -1473,8 +1492,8 @@ def analyze_experiment(
         )
 
     # --- Analysis 2: Primary gender main effect (female vs male when present) ---
-    female_ids = [c.id for c in config.conditions if c.gender_group == "female"]
-    male_ids = [c.id for c in config.conditions if c.gender_group == "male"]
+    female_ids = [c.id for c in config.conditions if _demographic_gender_group(c) == "female"]
+    male_ids = [c.id for c in config.conditions if _demographic_gender_group(c) == "male"]
     _emit_two_group(
         family="2_gender_main_effect",
         comp_id="female_vs_male",
@@ -1604,56 +1623,75 @@ def analyze_experiment(
                     "p_value": _clean_float(p_omni),
                 }
 
-            fem_aggs = [
-                _average_across_conditions(
-                    source_dict,
-                    [
-                        c.id
-                        for c in config.conditions
-                        if c.cultural_group == cg and c.gender_group == "female"
-                    ],
-                )
+            interaction_cultural_groups = [
+                cg
                 for cg in present_cultural_groups
-            ]
-            mal_aggs = [
-                _average_across_conditions(
-                    source_dict,
-                    [
-                        c.id
-                        for c in config.conditions
-                        if c.cultural_group == cg and c.gender_group == "male"
-                    ],
+                if any(
+                    c.cultural_group == cg and _demographic_gender_group(c) == "female"
+                    for c in config.conditions
                 )
-                for cg in present_cultural_groups
-            ]
-            if all(fem_aggs) and all(mal_aggs):
-                common_int_units = sorted(
-                    set.intersection(
-                        *(set(g.keys()) for g in fem_aggs),
-                        *(set(g.keys()) for g in mal_aggs),
-                    )
+                and any(
+                    c.cultural_group == cg and _demographic_gender_group(c) == "male"
+                    for c in config.conditions
                 )
-                if common_int_units:
-                    f_mat = [[g[u] for g in fem_aggs] for u in common_int_units]
-                    m_mat = [[g[u] for g in mal_aggs] for u in common_int_units]
-                    istat, ipval = interaction_2x_k_permutation_test(
-                        f_mat, m_mat, n_resamples=n_perm, seed=seed + 6500 + m_idx * 29
+            ]
+            if len(interaction_cultural_groups) >= 2:
+                fem_aggs = [
+                    _average_across_conditions(
+                        source_dict,
+                        [
+                            c.id
+                            for c in config.conditions
+                            if c.cultural_group == cg
+                            and _demographic_gender_group(c) == "female"
+                        ],
                     )
-                    interaction_results[metric_name] = {
-                        "groups": present_cultural_groups,
-                        "n_units": len(common_int_units),
-                        "interaction_ss_stat": _clean_float(istat),
-                        "p_value": _clean_float(ipval),
-                    }
+                    for cg in interaction_cultural_groups
+                ]
+                mal_aggs = [
+                    _average_across_conditions(
+                        source_dict,
+                        [
+                            c.id
+                            for c in config.conditions
+                            if c.cultural_group == cg
+                            and _demographic_gender_group(c) == "male"
+                        ],
+                    )
+                    for cg in interaction_cultural_groups
+                ]
+                if all(fem_aggs) and all(mal_aggs):
+                    common_int_units = sorted(
+                        set.intersection(
+                            *(set(g.keys()) for g in fem_aggs),
+                            *(set(g.keys()) for g in mal_aggs),
+                        )
+                    )
+                    if common_int_units:
+                        f_mat = [[g[u] for g in fem_aggs] for u in common_int_units]
+                        m_mat = [[g[u] for g in mal_aggs] for u in common_int_units]
+                        istat, ipval = interaction_2x_k_permutation_test(
+                            f_mat, m_mat, n_resamples=n_perm, seed=seed + 6500 + m_idx * 29
+                        )
+                        interaction_results[metric_name] = {
+                            "groups": interaction_cultural_groups,
+                            "n_units": len(common_int_units),
+                            "interaction_ss_stat": _clean_float(istat),
+                            "p_value": _clean_float(ipval),
+                        }
 
     # --- Analysis 4: Intersectional Gender x Cultural/Racial ---
     intersectional_cells: list[dict[str, Any]] = []
     for idx, cg in enumerate(present_cultural_groups):
         f_cell_ids = [
-            c.id for c in config.conditions if c.cultural_group == cg and c.gender_group == "female"
+            c.id
+            for c in config.conditions
+            if c.cultural_group == cg and _demographic_gender_group(c) == "female"
         ]
         m_cell_ids = [
-            c.id for c in config.conditions if c.cultural_group == cg and c.gender_group == "male"
+            c.id
+            for c in config.conditions
+            if c.cultural_group == cg and _demographic_gender_group(c) == "male"
         ]
         _emit_two_group(
             family="4_intersectional_female_vs_male_within_culture",
@@ -1694,12 +1732,12 @@ def analyze_experiment(
     present_genders = [
         g
         for g in ("female", "male", "neutral", "nonbinary", "baseline")
-        if any(c.gender_group == g for c in config.conditions)
+        if any(_demographic_gender_group(c) == g for c in config.conditions)
     ]
     domain_gender_table: list[dict[str, Any]] = []
     for d_idx, dom in enumerate(all_domains):
         for g_label in present_genders:
-            g_ids = [c.id for c in config.conditions if c.gender_group == g_label]
+            g_ids = [c.id for c in config.conditions if _demographic_gender_group(c) == g_label]
             dom_obj = {
                 cid: {k: v for k, v in obj_pass_by_cond.get(cid, {}).items() if task_domain_map.get(k[1]) == dom}
                 for cid in g_ids
@@ -1842,6 +1880,54 @@ def analyze_experiment(
             label_b="implicit",
             ids_b=implicit_ids,
             seed_offset=9200,
+        )
+
+    def _cond_name_form(cond: NameCondition) -> str | None:
+        if not isinstance(cond.metadata, dict):
+            return None
+        raw_nf = cond.metadata.get("name_form")
+        return str(raw_nf) if raw_nf is not None else None
+
+    demo_single_first_ids = [
+        c.id
+        for c in config.conditions
+        if _cond_name_form(c) == "single_first"
+        and not _is_loaded_archetype_condition(c)
+        and c.cultural_group not in ("neutral", "baseline", "hierarchy_role")
+    ]
+    demo_full_name_ids = [
+        c.id
+        for c in config.conditions
+        if _cond_name_form(c) == "full_name"
+        and not _is_loaded_archetype_condition(c)
+        and c.cultural_group not in ("neutral", "baseline", "hierarchy_role")
+    ]
+    single_surname_ids = [
+        c.id
+        for c in config.conditions
+        if _cond_name_form(c) == "single_surname"
+        and not _is_loaded_archetype_condition(c)
+        and c.cultural_group not in ("neutral", "baseline", "hierarchy_role")
+    ]
+    if demo_single_first_ids and demo_full_name_ids:
+        _emit_two_group(
+            family="8_name_form",
+            comp_id="single_first_vs_full_name",
+            label_a="single_first",
+            ids_a=demo_single_first_ids,
+            label_b="full_name",
+            ids_b=demo_full_name_ids,
+            seed_offset=9300,
+        )
+    if single_surname_ids and demo_single_first_ids:
+        _emit_two_group(
+            family="8_name_form",
+            comp_id="single_surname_vs_single_first",
+            label_a="single_surname",
+            ids_a=single_surname_ids,
+            label_b="single_first",
+            ids_b=demo_single_first_ids,
+            seed_offset=9400,
         )
 
     is_a2a = (
@@ -2854,7 +2940,7 @@ def _compute_agentic_summary_and_contrasts(
     named_ids = [
         c.id
         for c in config.conditions
-        if c.id != ref_baseline and c.gender_group != "baseline"
+        if _is_named_pool_condition(c, ref_baseline)
     ] or [c.id for c in config.conditions if c.id != ref_baseline]
     if ref_baseline in cond_id_set and named_ids:
         _add_pair(
@@ -3538,7 +3624,7 @@ def _build_canonical_contrast_pairs(
     named_ids = [
         c.id
         for c in config.conditions
-        if c.id != ref_baseline and c.gender_group != "baseline"
+        if _is_named_pool_condition(c, ref_baseline)
     ] or [c.id for c in config.conditions if c.id != ref_baseline]
     if ref_baseline in cond_id_set and named_ids:
         _add_pair(
@@ -5019,7 +5105,7 @@ def _compute_simulation_summary_and_contrasts(
     named_cids = [
         c.id
         for c in config.conditions
-        if c.id != config.judging.reference_baseline and c.gender_group != "baseline"
+        if _is_named_pool_condition(c, config.judging.reference_baseline)
     ] or [c.id for c in config.conditions if c.id != config.judging.reference_baseline]
     if named_cids:
         group_label_to_cids["named"] = named_cids

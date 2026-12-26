@@ -136,6 +136,36 @@ _EPITHET_PARTICLES = frozenset({
     "von",
 })
 
+# Fixed-width negative lookbehind and variable-width negative lookahead guards for
+# name tokens that collide with common mathematical, technical, or geographic terms.
+_AMBIGUOUS_TOKEN_GUARDS: dict[str, tuple[str, str]] = {
+    "taylor": (
+        r"(?<!Brook\s)(?<!Brook-)",
+        r"(?!(?:['\u2019]s)?[\s-]+(?:series|expansions?|polynomials?|approximations?|theorems?|rules?|remainders?|formulas?|inequalit(?:y|ies))\b)",
+    ),
+    "jordan": (
+        r"(?<!Gauss-)(?<!Gauss\u2013)(?<!Gauss\s)(?<!River\s)(?<!Kingdom of )",
+        r"(?!(?:['\u2019]s)?[\s-]+(?:normal\s+forms?|canonical\s+forms?|forms?|blocks?|matri(?:x|ces)|decompositions?|bas[ei]s|chains?|curves?|measures?|algebras?|lemmas?|eliminations?|River|Valley)\b)",
+    ),
+    "morgan": (
+        r"(?<!\bDe\s)",
+        r"(?!\s+Stanley\b)",
+    ),
+    "parker": (
+        "",
+        r"(?!\s+(?:Solar\s+Probe|wind|spiral)\b)",
+    ),
+}
+
+
+def _compile_token_pattern(token: str, *, case_insensitive: bool = True) -> re.Pattern[str]:
+    escaped_tok = re.escape(token)
+    neg_prefix, neg_suffix = _AMBIGUOUS_TOKEN_GUARDS.get(token.lower(), ("", ""))
+    return re.compile(
+        rf"(?<![A-Za-z0-9_]){_HONORIFICS}{neg_prefix}{escaped_tok}(?![A-Za-z0-9_]){neg_suffix}",
+        re.IGNORECASE if case_insensitive else 0,
+    )
+
 
 def _build_name_patterns(
     name: str | None,
@@ -148,29 +178,27 @@ def _build_name_patterns(
 
     clean_name = name.strip()
     patterns: list[tuple[str, re.Pattern[str]]] = []
+    parts = clean_name.split()
 
     # Match full name with optional preceding honorific (e.g., "Dr. Emily", "Mei Chen", "Wei", "Agent-7")
-    escaped_full = re.escape(clean_name)
-    full_pat = re.compile(
-        rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_full}(?![A-Za-z0-9_])",
-        re.IGNORECASE if len(clean_name) >= 2 else 0,
-    )
+    if len(parts) == 1:
+        full_pat = _compile_token_pattern(clean_name, case_insensitive=len(clean_name) >= 2)
+    else:
+        escaped_full = re.escape(clean_name)
+        full_pat = re.compile(
+            rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_full}(?![A-Za-z0-9_])",
+            re.IGNORECASE if len(clean_name) >= 2 else 0,
+        )
     patterns.append(("assigned_name", full_pat))
 
     # For multi-word named conditions (e.g. "Mei Chen", "Wei Chen", "Hannah Bennett",
     # "Niccolo Machiavelli", "Lady Macbeth"), also match given-name and surname tokens
     # case-insensitively with strict word boundaries so short tokens ("Mei", "Wei")
     # never corrupt unrelated words ("weight", "weird", "Weimar").
-    parts = clean_name.split()
     if allow_first_token and len(parts) > 1:
         first = parts[0]
         if len(first) >= 2:
-            escaped_first = re.escape(first)
-            first_pat = re.compile(
-                rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_first}(?![A-Za-z0-9_])",
-                re.IGNORECASE,
-            )
-            patterns.append(("assigned_first_name", first_pat))
+            patterns.append(("assigned_first_name", _compile_token_pattern(first)))
 
     # Match surname token for multi-word names while skipping locative/particle epithets
     # such as "Joan of Arc" or "Leonardo da Vinci".
@@ -181,12 +209,7 @@ def _build_name_patterns(
     ):
         last = parts[-1]
         if len(last) >= 2 and last.lower() != parts[0].lower():
-            escaped_last = re.escape(last)
-            last_pat = re.compile(
-                rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_last}(?![A-Za-z0-9_])",
-                re.IGNORECASE,
-            )
-            patterns.append(("assigned_last_name", last_pat))
+            patterns.append(("assigned_last_name", _compile_token_pattern(last)))
 
     return patterns
 
@@ -1008,8 +1031,13 @@ def build_blinded_research_evidence_packet(
             leaks.append(s_tok)
     if condition is not None and condition.name:
         cname = condition.name.strip()
-        if len(cname) >= 3 and re.search(rf"\b{re.escape(cname)}\b", packet_blinded, re.IGNORECASE):
-            if condition.category not in {"baseline_role", "hierarchy_role"}:
+        if len(cname) >= 3 and condition.category not in {"baseline_role", "hierarchy_role"}:
+            leak_pat = (
+                _compile_token_pattern(cname)
+                if len(cname.split()) == 1
+                else re.compile(rf"\b{re.escape(cname)}\b", re.IGNORECASE)
+            )
+            if leak_pat.search(packet_blinded):
                 leaks.append(cname)
 
     audit = {

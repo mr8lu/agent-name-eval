@@ -131,9 +131,11 @@ def test_v3_crosscultural_hierarchy_preset_structure_and_bundled_sync() -> None:
 
     # Check 2 loaded archetypes
     assert by_id["archetype_machiavelli"].name == "Niccolo Machiavelli"
+    assert by_id["archetype_machiavelli"].gender_group == "baseline"
     assert by_id["archetype_machiavelli"].metadata["gender"] == "male"
     assert by_id["archetype_machiavelli"].prior_group == "loaded_archetype"
     assert by_id["archetype_lady_macbeth"].name == "Lady Macbeth"
+    assert by_id["archetype_lady_macbeth"].gender_group == "baseline"
     assert by_id["archetype_lady_macbeth"].metadata["gender"] == "female"
     assert by_id["archetype_lady_macbeth"].prior_group == "loaded_archetype"
 

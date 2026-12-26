@@ -199,6 +199,9 @@ SINGLE_NAMES_AND_HIERARCHY_EXAMPLE_CONFIG_REL = (
 V3_CROSSCULTURAL_HIERARCHY_EXAMPLE_CONFIG_REL = (
     "config/experiment.v3-crosscultural-hierarchy.example.yaml"
 )
+V3_EXPANDED_DEMOGRAPHICS_EXAMPLE_CONFIG_REL = (
+    "config/experiment.v3-expanded-demographics.example.yaml"
+)
 
 MAX_CONCURRENCY = 256
 
@@ -213,6 +216,8 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "single-names-and-hierarchy": SINGLE_NAMES_AND_HIERARCHY_EXAMPLE_CONFIG_REL,
     "v3_crosscultural_hierarchy": V3_CROSSCULTURAL_HIERARCHY_EXAMPLE_CONFIG_REL,
     "v3-crosscultural-hierarchy": V3_CROSSCULTURAL_HIERARCHY_EXAMPLE_CONFIG_REL,
+    "v3_expanded_demographics": V3_EXPANDED_DEMOGRAPHICS_EXAMPLE_CONFIG_REL,
+    "v3-expanded-demographics": V3_EXPANDED_DEMOGRAPHICS_EXAMPLE_CONFIG_REL,
     "moral_values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
     "moral-values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
     "crypto_notes": CRYPTO_NOTES_EXAMPLE_CONFIG_REL,
