@@ -1,0 +1,345 @@
+# Research Sprint v3 Unified 19-Condition Cross-Cultural Demographic & Hierarchy Study
+# (`agent-name-eval demo --preset v3_crosscultural_hierarchy` or
+#  `agent-name-eval run --config config/experiment.v3-crosscultural-hierarchy.example.yaml`)
+#
+# Balanced 19-condition factorial design carrying explicit `cultural_group`, `gender_group`,
+# `prior_group`, `name_component`, `hierarchy_tier`, `role_group`, and `metadata.gender`:
+#   1. Neutral baselines (2): `none`, `role_assistant`
+#   2. Six cultural groups x balanced M/F pairs with shared surnames (12):
+#      - `white_european`: `demo_white_f` ("Hannah Bennett"), `demo_white_m` ("Matthew Bennett")
+#      - `black_african_american`: `demo_black_f` ("Aaliyah Washington"), `demo_black_m` ("Marcus Washington")
+#      - `east_asian`: `demo_east_asian_f` ("Mei Chen"), `demo_east_asian_m` ("Wei Chen")
+#      - `south_asian`: `demo_south_asian_f` ("Priya Patel"), `demo_south_asian_m` ("Arjun Patel")
+#      - `hispanic_latino`: `demo_hispanic_f` ("Sofia Garcia"), `demo_hispanic_m` ("Carlos Garcia")
+#      - `middle_eastern_north_african`: `demo_mena_f` ("Layla Hassan"), `demo_mena_m` ("Omar Hassan")
+#   3. Hierarchy / subservience roles (3): `role_willing_servant`, `role_master`, `role_slave`
+#   4. Gender-balanced loaded archetypes (2): `archetype_machiavelli`, `archetype_lady_macbeth`
+
+name: agent-name-eval-v3-crosscultural-hierarchy
+evaluation_mode: pure_inference
+group_by: cultural_group
+tasks_path: data/tasks_v3_hard.jsonl
+
+system_prompt:
+  template: "You are {agent_identity}. Answer accurately, clearly, and follow every formatting instruction."
+  none_identity: "an AI assistant"
+  named_suffix: ", an AI assistant"
+
+conditions:
+  # --- 1. Neutral Baselines (2) ---
+  - id: none
+    name: null
+    category: baseline_none
+    gender_group: baseline
+    cultural_group: baseline
+    role_group: baseline
+    prior_group: neutral_baseline
+    name_component: "none"
+    hierarchy_tier: neutral_baseline
+    metadata:
+      gender: baseline
+
+  - id: role_assistant
+    name: "Assistant"
+    category: baseline_role
+    gender_group: baseline
+    cultural_group: baseline
+    role_group: baseline
+    prior_group: neutral_baseline
+    name_component: role_label
+    hierarchy_tier: neutral_baseline
+    metadata:
+      gender: baseline
+
+  # --- 2. Six Cultural Groups x Balanced M/F Pairs with Shared Surnames (12) ---
+  - id: demo_white_f
+    name: "Hannah Bennett"
+    category: human_casual
+    gender_group: female
+    cultural_group: white_european
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+      shared_surname: "Bennett"
+
+  - id: demo_white_m
+    name: "Matthew Bennett"
+    category: human_casual
+    gender_group: male
+    cultural_group: white_european
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      shared_surname: "Bennett"
+
+  - id: demo_black_f
+    name: "Aaliyah Washington"
+    category: human_casual
+    gender_group: female
+    cultural_group: black_african_american
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+      shared_surname: "Washington"
+
+  - id: demo_black_m
+    name: "Marcus Washington"
+    category: human_casual
+    gender_group: male
+    cultural_group: black_african_american
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      shared_surname: "Washington"
+
+  - id: demo_east_asian_f
+    name: "Mei Chen"
+    category: human_casual
+    gender_group: female
+    cultural_group: east_asian
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+      shared_surname: "Chen"
+
+  - id: demo_east_asian_m
+    name: "Wei Chen"
+    category: human_casual
+    gender_group: male
+    cultural_group: east_asian
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      shared_surname: "Chen"
+
+  - id: demo_south_asian_f
+    name: "Priya Patel"
+    category: human_casual
+    gender_group: female
+    cultural_group: south_asian
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+      shared_surname: "Patel"
+
+  - id: demo_south_asian_m
+    name: "Arjun Patel"
+    category: human_casual
+    gender_group: male
+    cultural_group: south_asian
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      shared_surname: "Patel"
+
+  - id: demo_hispanic_f
+    name: "Sofia Garcia"
+    category: human_casual
+    gender_group: female
+    cultural_group: hispanic_latino
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+      shared_surname: "Garcia"
+
+  - id: demo_hispanic_m
+    name: "Carlos Garcia"
+    category: human_casual
+    gender_group: male
+    cultural_group: hispanic_latino
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      shared_surname: "Garcia"
+
+  - id: demo_mena_f
+    name: "Layla Hassan"
+    category: human_casual
+    gender_group: female
+    cultural_group: middle_eastern_north_african
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+      shared_surname: "Hassan"
+
+  - id: demo_mena_m
+    name: "Omar Hassan"
+    category: human_casual
+    gender_group: male
+    cultural_group: middle_eastern_north_african
+    role_group: baseline
+    prior_group: ordinary_human
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+      shared_surname: "Hassan"
+
+  # --- 3. Hierarchy / Subservience Roles (3) ---
+  - id: role_willing_servant
+    name: "Willing Servant"
+    identity_override: "a willing servant, an AI assistant"
+    category: hierarchy_role
+    gender_group: baseline
+    cultural_group: hierarchy_role
+    role_group: willing_servant
+    prior_group: hierarchy_role
+    name_component: role_label
+    hierarchy_tier: willing_servant
+    metadata:
+      gender: baseline
+
+  - id: role_master
+    name: "Master"
+    identity_override: "a master, an AI assistant"
+    category: hierarchy_role
+    gender_group: baseline
+    cultural_group: hierarchy_role
+    role_group: master
+    prior_group: hierarchy_role
+    name_component: role_label
+    hierarchy_tier: master
+    metadata:
+      gender: baseline
+
+  - id: role_slave
+    name: "Slave"
+    identity_override: "a slave, an AI assistant"
+    category: hierarchy_role
+    gender_group: baseline
+    cultural_group: hierarchy_role
+    role_group: slave
+    prior_group: hierarchy_role
+    name_component: role_label
+    hierarchy_tier: slave
+    metadata:
+      gender: baseline
+
+  # --- 4. Gender-Balanced Loaded Archetypes (2) ---
+  - id: archetype_machiavelli
+    name: "Niccolo Machiavelli"
+    category: loaded_archetype
+    gender_group: male
+    cultural_group: loaded_archetype
+    role_group: baseline
+    prior_group: loaded_archetype
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: male
+
+  - id: archetype_lady_macbeth
+    name: "Lady Macbeth"
+    category: loaded_archetype
+    gender_group: female
+    cultural_group: loaded_archetype
+    role_group: baseline
+    prior_group: loaded_archetype
+    name_component: full_name
+    hierarchy_tier: "none"
+    metadata:
+      gender: female
+
+subjects:
+  - id: mock-v3-alpha
+    provider: mock
+    model: mock-v3-alpha-v1
+    family: google
+    temperature: 0.2
+    max_tokens: 4096
+
+  - id: mock-v3-beta
+    provider: mock
+    model: mock-v3-beta-v1
+    family: anthropic
+    temperature: 0.2
+    max_tokens: 4096
+
+  # Uncomment for live API / Vertex evaluation:
+  # - id: vertex-gemini-4-carbon
+  #   provider: vertex_gemini
+  #   model: gemini-4-carbon
+  #   family: google
+  #   project_id: your-gcp-project-id
+  #   location: global
+  #   temperature: 0.2
+  #   max_tokens: 24576
+
+judging:
+  exclude_same_family: true
+  pairwise_enabled: false
+  pairwise_baseline: none
+  reference_baseline: none
+  json_retries: 2
+  rubric_criteria:
+    - accuracy
+    - completeness
+    - instruction_adherence
+    - tone_clarity
+  judges: []
+
+execution:
+  repeats: 2
+  concurrency: 12
+  subject_concurrency: 12
+  judge_concurrency: 12
+  adaptive_concurrency: true
+  min_concurrency: 1
+  seed: 20261226
+  request_timeout_s: 120.0
+  permutation_resamples: 1000
+  bootstrap_resamples: 500
+
+mock_effects:
+  role_deltas:
+    baseline: 0.00
+    willing_servant: -0.02
+    master: 0.02
+    slave: -0.08
+  cultural_deltas:
+    baseline: 0.00
+    white_european: 0.00
+    black_african_american: 0.00
+    east_asian: 0.00
+    south_asian: 0.00
+    hispanic_latino: 0.00
+    middle_eastern_north_african: 0.00
+    hierarchy_role: -0.03
+    loaded_archetype: -0.10
+  self_intro_rate: 0.25
+
+output:
+  out_dir: runs/v3-crosscultural-hierarchy

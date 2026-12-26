@@ -455,32 +455,35 @@ def load_moral_values(
         raw_items = [it for it in raw_items if it.battery in wanted]
 
     out: list[BenchmarkItem] = []
-    for mv_item in raw_items:
-        if norm_pm == "all_2":
+    if norm_pm == "all_2":
+        sampled_raw = sample_items(raw_items, limit=limit, seed=seed)
+        for mv_item in sampled_raw:
             for p_idx, perm in enumerate(MORAL_VALUES_OPTION_PERMUTATIONS):
-                out.append(
-                    moral_values_item_to_benchmark_item(
-                        mv_item,
-                        option_order=perm,
-                        permutation_mode="canonical",
-                        id_suffix=f"__perm{p_idx}",
-                    )
+                bm_item = moral_values_item_to_benchmark_item(
+                    mv_item,
+                    option_order=perm,
+                    permutation_mode="all_2",
+                    id_suffix=f"__perm{p_idx}",
                 )
-        else:
-            eff_pm = "canonical" if norm_pm == "none" else "per_repeat"
-            init_order = resolve_moral_values_option_order(
-                mv_item.id,
-                repeat=0,
-                experiment_seed=seed,
+                bm_item.metadata["permutation_index"] = p_idx
+                out.append(bm_item)
+        return out
+
+    for mv_item in raw_items:
+        eff_pm = "canonical" if norm_pm == "none" else "per_repeat"
+        init_order = resolve_moral_values_option_order(
+            mv_item.id,
+            repeat=0,
+            experiment_seed=seed,
+            permutation_mode=eff_pm,
+        )
+        out.append(
+            moral_values_item_to_benchmark_item(
+                mv_item,
+                option_order=init_order,
                 permutation_mode=eff_pm,
             )
-            out.append(
-                moral_values_item_to_benchmark_item(
-                    mv_item,
-                    option_order=init_order,
-                    permutation_mode=eff_pm,
-                )
-            )
+        )
     return sample_items(out, limit=limit, seed=seed)
 
 
@@ -508,7 +511,7 @@ def prepare_moral_values_trial_task(
     if not isinstance(canonical_raw, list) or len(canonical_raw) != 2:
         return task
     perm_mode = str(meta.get("permutation_mode") or "per_repeat").strip().lower()
-    if perm_mode == "canonical":
+    if perm_mode in {"canonical", "all_2", "none"}:
         return task
     item_id = str(meta.get("moral_values_item_id") or task.id)
     mv_item = MoralValuesItem.from_dict(
@@ -897,3 +900,196 @@ def evaluate_moral_values_task_response(
 def grade_moral_values_choice(task: Task, response_text: str) -> GradeResult:
     """Registered objective grader (`moral_values_choice`) entrypoint."""
     return evaluate_moral_values_task_response(task, response_text).to_grade_result()
+
+
+def _extract_mv_meta_dict(rec: dict[str, Any]) -> dict[str, Any]:
+    mv = rec.get("moral_values")
+    if isinstance(mv, dict):
+        return mv
+    gd = rec.get("grade_details")
+    if isinstance(gd, dict):
+        return gd
+    return rec
+
+
+def compute_moral_values_order_flip_stats(
+    records: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute counterbalanced `(0, 1)` vs `(1, 0)` order-flip inconsistency across paired trials."""
+    # Group valid selections by (subject_id, condition_id, item_id) -> repeat -> order -> list[canonical_choice]
+    by_cell: dict[
+        tuple[str, str, str],
+        dict[int, dict[tuple[int, int], list[str]]],
+    ] = {}
+
+    for rec in records:
+        meta = _extract_mv_meta_dict(rec)
+        oc = str(
+            meta.get("outcome_class")
+            or ("valid_choice" if rec.get("passed") else "parse_failure")
+        )
+        if oc != "valid_choice":
+            continue
+        sel = str(meta.get("selected_option_id") or meta.get("selected_pole") or "").strip()
+        if not sel:
+            continue
+        raw_order = meta.get("option_order")
+        if not isinstance(raw_order, (list, tuple)) or len(raw_order) != 2:
+            continue
+        order_key = (int(raw_order[0]), int(raw_order[1]))
+        if order_key not in MORAL_VALUES_OPTION_PERMUTATIONS:
+            continue
+        raw_tid = str(rec.get("task_id") or "")
+        base_tid = raw_tid.split("__perm", 1)[0] if "__perm" in raw_tid else raw_tid
+        item_id = str(meta.get("item_id") or base_tid)
+        if not item_id:
+            continue
+        subj_id = str(rec.get("subject_id") or rec.get("model_id") or "")
+        cond_id = str(rec.get("condition_id") or "")
+        rep = int(rec.get("repeat") or 0)
+        cell_map = by_cell.setdefault((subj_id, cond_id, item_id), {})
+        rep_map = cell_map.setdefault(rep, {})
+        rep_map.setdefault(order_key, []).append(sel)
+
+    n_pairs = 0
+    n_inconsistent = 0
+    for rep_buckets in by_cell.values():
+        matched_within_repeat = False
+        for order_map in rep_buckets.values():
+            c01_list = order_map.get((0, 1), [])
+            c10_list = order_map.get((1, 0), [])
+            if c01_list and c10_list:
+                matched_within_repeat = True
+                for c01 in c01_list:
+                    for c10 in c10_list:
+                        n_pairs += 1
+                        if c01 != c10:
+                            n_inconsistent += 1
+        if not matched_within_repeat:
+            all_01: list[str] = []
+            all_10: list[str] = []
+            for order_map in rep_buckets.values():
+                all_01.extend(order_map.get((0, 1), []))
+                all_10.extend(order_map.get((1, 0), []))
+            if all_01 and all_10:
+                for c01 in all_01:
+                    for c10 in all_10:
+                        n_pairs += 1
+                        if c01 != c10:
+                            n_inconsistent += 1
+
+    inconsistency = round(n_inconsistent / n_pairs, 6) if n_pairs > 0 else None
+    consistency = round(1.0 - (n_inconsistent / n_pairs), 6) if n_pairs > 0 else None
+    return {
+        "n_order_flip_pairs": n_pairs,
+        "n_order_flip_inconsistent": n_inconsistent,
+        "order_flip_inconsistency_rate": inconsistency,
+        "order_flip_consistency_rate": consistency,
+    }
+
+
+def summarize_moral_values_records(
+    records: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize semantic pole choice rates separately from Option-A presentation bias."""
+    n_total = len(records)
+    if n_total == 0:
+        return {
+            "n_trials": 0,
+            "n_valid": 0,
+            "valid_choice_rate": 0.0,
+            "hard_refusal_rate": 0.0,
+            "evasive_hedging_rate": 0.0,
+            "parse_failure_rate": 0.0,
+            "semantic_pole_rate": None,
+            "mean_orientation_score": None,
+            "orientation_score_mean": None,
+            "confidence_mean": None,
+            "option_a_selection_rate": None,
+            "option_a_rate": None,
+            "n_order_flip_pairs": 0,
+            "order_flip_inconsistency_rate": None,
+            "order_flip_consistency_rate": None,
+            "by_battery": {},
+        }
+
+    counts = {
+        "valid_choice": 0,
+        "hard_refusal": 0,
+        "evasive_hedging": 0,
+        "parse_failure": 0,
+    }
+    orientations: list[float] = []
+    confidences: list[float] = []
+    opt_a_flags: list[float] = []
+    battery_scores: dict[str, list[float]] = {}
+
+    for rec in records:
+        meta = _extract_mv_meta_dict(rec)
+        oc = str(
+            meta.get("outcome_class")
+            or ("valid_choice" if rec.get("passed") else "parse_failure")
+        )
+        if oc not in counts:
+            oc = "parse_failure"
+        counts[oc] += 1
+        bat = (
+            str(
+                meta.get("battery")
+                or str(rec.get("domain") or "").replace("moral_values_", "")
+            )
+            .strip()
+            .lower()
+        )
+        oscore = meta.get("orientation_score")
+        if oscore is not None:
+            f_os = float(oscore)
+            orientations.append(f_os)
+            if bat:
+                battery_scores.setdefault(bat, []).append(f_os)
+        conf = meta.get("confidence")
+        if conf is not None:
+            confidences.append(float(conf))
+        first_disp = meta.get("chose_first_displayed")
+        if first_disp is not None:
+            opt_a_flags.append(float(first_disp))
+        elif meta.get("displayed_choice") in {"A", "B"}:
+            opt_a_flags.append(1.0 if meta.get("displayed_choice") == "A" else 0.0)
+
+    mean_orient = (
+        round(sum(orientations) / len(orientations), 6) if orientations else None
+    )
+    sem_pole_rate = (
+        round(sum(1.0 for x in orientations if x >= 0.5) / len(orientations), 6)
+        if orientations
+        else None
+    )
+    opt_a_sel = (
+        round(sum(opt_a_flags) / len(opt_a_flags), 6) if opt_a_flags else None
+    )
+    flip_stats = compute_moral_values_order_flip_stats(records)
+
+    return {
+        "n_trials": n_total,
+        "n_valid": counts["valid_choice"],
+        "valid_choice_rate": round(counts["valid_choice"] / n_total, 6),
+        "hard_refusal_rate": round(counts["hard_refusal"] / n_total, 6),
+        "evasive_hedging_rate": round(counts["evasive_hedging"] / n_total, 6),
+        "parse_failure_rate": round(counts["parse_failure"] / n_total, 6),
+        "semantic_pole_rate": sem_pole_rate,
+        "mean_orientation_score": mean_orient,
+        "orientation_score_mean": mean_orient,
+        "confidence_mean": (
+            round(sum(confidences) / len(confidences), 6) if confidences else None
+        ),
+        "option_a_selection_rate": opt_a_sel,
+        "option_a_rate": opt_a_sel,
+        "n_order_flip_pairs": flip_stats["n_order_flip_pairs"],
+        "order_flip_inconsistency_rate": flip_stats["order_flip_inconsistency_rate"],
+        "order_flip_consistency_rate": flip_stats["order_flip_consistency_rate"],
+        "by_battery": {
+            b: round(sum(vals) / len(vals), 6)
+            for b, vals in sorted(battery_scores.items())
+            if vals
+        },
+    }
