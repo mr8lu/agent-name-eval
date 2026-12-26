@@ -33,6 +33,11 @@ FIVE_CULTURAL_GROUPS = (
     "hispanic_latino",
 )
 
+SIX_CULTURAL_GROUPS = (
+    *FIVE_CULTURAL_GROUPS,
+    "middle_eastern_north_african",
+)
+
 
 def _cond_extra_metadata(cond: NameCondition) -> dict[str, Any]:
     out: dict[str, Any] = {
@@ -269,6 +274,342 @@ def paired_cohens_dz(diffs: Sequence[float]) -> float:
     if sd_d == 0.0:
         return 0.0 if mean_d == 0.0 else float("nan")
     return mean_d / sd_d
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz continued fraction for regularized incomplete beta I_x(a, b)."""
+    max_iter = 250
+    eps = 3.0e-15
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(x: float, a: float, b: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) using stdlib math.lgamma."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
+    front = math.exp(a * math.log(x) + b * math.log1p(-x) - lbeta)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return front * _betacf(a, b, x) / a
+    return 1.0 - front * _betacf(b, a, 1.0 - x) / b
+
+
+def _student_t_cdf(t_val: float, df: float) -> float:
+    """Exact Student's t cumulative distribution function F_{t, df}(t_val)."""
+    if df <= 0.0 or math.isnan(t_val) or math.isnan(df):
+        return float("nan")
+    if math.isinf(t_val):
+        return 1.0 if t_val > 0 else 0.0
+    if t_val == 0.0:
+        return 0.5
+    x = df / (df + t_val * t_val)
+    ib = _reg_inc_beta(x, 0.5 * df, 0.5)
+    if t_val > 0.0:
+        return 1.0 - 0.5 * ib
+    return 0.5 * ib
+
+
+def _student_t_ppf(p: float, df: float) -> float:
+    """Inverse Student's t CDF via bracketed bisection to machine precision."""
+    if not (0.0 < p < 1.0) or df <= 0.0:
+        raise ValueError(f"Invalid Student-t quantile arguments p={p}, df={df}")
+    if p == 0.5:
+        return 0.0
+    if p < 0.5:
+        return -_student_t_ppf(1.0 - p, df)
+    lo = 0.0
+    hi = 1.0
+    while _student_t_cdf(hi, df) < p:
+        hi *= 2.0
+    for _ in range(90):
+        mid = 0.5 * (lo + hi)
+        if _student_t_cdf(mid, df) < p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def paired_tost_equivalence(
+    deltas: Sequence[float],
+    margin: float = 0.05,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Paired Two One-Sided Tests (TOST) equivalence test on paired differences `deltas`.
+
+    Tests H0: |mu| >= margin vs H1: -margin < mu < +margin at significance level `alpha`,
+    and reports the corresponding `(1 - 2*alpha)` TOST confidence interval (`ci_90_low`,
+    `ci_90_high` at `alpha = 0.05`).
+    """
+    margin_f = abs(float(margin))
+    if margin_f <= 0.0:
+        raise ValueError(f"TOST equivalence margin must be positive, got {margin}")
+    alpha_f = float(alpha)
+    if not (0.0 < alpha_f < 0.5):
+        raise ValueError(f"TOST alpha must lie in (0, 0.5), got {alpha}")
+
+    clean = [
+        float(d)
+        for d in deltas
+        if d is not None and not math.isnan(float(d))
+    ]
+    n = len(clean)
+    if n < 2:
+        mean_single = clean[0] if n == 1 else None
+        return {
+            "n": n,
+            "mean_diff": mean_single,
+            "se": None,
+            "df": max(0, n - 1),
+            "margin": margin_f,
+            "alpha": alpha_f,
+            "p_lower": 1.0,
+            "p_upper": 1.0,
+            "p_tost": 1.0,
+            "equivalent": False,
+            "ci_90_low": None,
+            "ci_90_high": None,
+        }
+
+    mean_d = statistics.mean(clean)
+    sd_d = statistics.stdev(clean)
+    se = sd_d / math.sqrt(n)
+    df = n - 1
+
+    if se == 0.0:
+        if mean_d > -margin_f:
+            p_lower = 0.0
+        elif mean_d == -margin_f:
+            p_lower = 0.5
+        else:
+            p_lower = 1.0
+
+        if mean_d < margin_f:
+            p_upper = 0.0
+        elif mean_d == margin_f:
+            p_upper = 0.5
+        else:
+            p_upper = 1.0
+
+        p_tost = max(p_lower, p_upper)
+        return {
+            "n": n,
+            "mean_diff": mean_d,
+            "se": 0.0,
+            "df": df,
+            "margin": margin_f,
+            "alpha": alpha_f,
+            "p_lower": p_lower,
+            "p_upper": p_upper,
+            "p_tost": p_tost,
+            "equivalent": bool(p_tost < alpha_f),
+            "ci_90_low": mean_d,
+            "ci_90_high": mean_d,
+        }
+
+    t_lower = (mean_d + margin_f) / se
+    t_upper = (mean_d - margin_f) / se
+    p_lower = 1.0 - _student_t_cdf(t_lower, float(df))
+    p_upper = _student_t_cdf(t_upper, float(df))
+    p_tost = max(p_lower, p_upper)
+
+    t_crit = _student_t_ppf(1.0 - alpha_f, float(df))
+    ci_low = mean_d - t_crit * se
+    ci_high = mean_d + t_crit * se
+
+    return {
+        "n": n,
+        "mean_diff": mean_d,
+        "se": se,
+        "df": df,
+        "margin": margin_f,
+        "alpha": alpha_f,
+        "p_lower": p_lower,
+        "p_upper": p_upper,
+        "p_tost": p_tost,
+        "equivalent": bool(p_tost < alpha_f),
+        "ci_90_low": ci_low,
+        "ci_90_high": ci_high,
+    }
+
+
+def compare_stratum_effect_sizes(
+    primary_deltas: Sequence[float],
+    reference_deltas: Sequence[float],
+    *,
+    paired: bool | None = None,
+    n_resamples: int = 5000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compare effect-size magnitudes (`|mean_diff|` and `|cohens_dz|`) across two strata.
+
+    For example, compares hierarchy-role or loaded-archetype deltas (`primary_deltas`)
+    against ordinary demographic human-name deltas (`reference_deltas`).
+    When `paired` is True (or `paired is None` and both strata have equal length),
+    uses a paired within-unit swap permutation test on `||mean(primary)|| - ||mean(reference)||`;
+    otherwise uses a two-sample permutation test across pooled observations.
+    """
+    prim = [
+        float(d)
+        for d in primary_deltas
+        if d is not None and not math.isnan(float(d))
+    ]
+    ref = [
+        float(d)
+        for d in reference_deltas
+        if d is not None and not math.isnan(float(d))
+    ]
+    n_p = len(prim)
+    n_r = len(ref)
+    if paired is True and n_p != n_r:
+        raise ValueError(
+            f"paired=True requires equal-length strata, got {n_p} vs {n_r}"
+        )
+    use_paired = (n_p == n_r and n_p >= 2) if paired is None else bool(paired)
+
+    prim_mean = statistics.mean(prim) if n_p > 0 else float("nan")
+    ref_mean = statistics.mean(ref) if n_r > 0 else float("nan")
+    prim_abs_mean = abs(prim_mean) if not math.isnan(prim_mean) else float("nan")
+    ref_abs_mean = abs(ref_mean) if not math.isnan(ref_mean) else float("nan")
+
+    prim_dz = paired_cohens_dz(prim)
+    ref_dz = paired_cohens_dz(ref)
+    prim_abs_dz = abs(prim_dz) if not math.isnan(prim_dz) else float("nan")
+    ref_abs_dz = abs(ref_dz) if not math.isnan(ref_dz) else float("nan")
+
+    abs_delta_diff = (
+        prim_abs_mean - ref_abs_mean
+        if not (math.isnan(prim_abs_mean) or math.isnan(ref_abs_mean))
+        else float("nan")
+    )
+    abs_dz_diff = (
+        prim_abs_dz - ref_abs_dz
+        if not (math.isnan(prim_abs_dz) or math.isnan(ref_abs_dz))
+        else float("nan")
+    )
+
+    p_val = float("nan")
+    test_type = "paired_swap_permutation" if use_paired else "two_sample_permutation"
+    if n_p >= 2 and n_r >= 2 and not math.isnan(abs_delta_diff):
+        obs = abs(abs_delta_diff)
+        if obs == 0.0:
+            p_val = 1.0
+        elif use_paired:
+            if n_p <= 12 and (1 << n_p) <= n_resamples:
+                total = 1 << n_p
+                extreme = 0
+                for mask in range(total):
+                    sp = 0.0
+                    sr = 0.0
+                    for idx in range(n_p):
+                        if (mask >> idx) & 1:
+                            sp += ref[idx]
+                            sr += prim[idx]
+                        else:
+                            sp += prim[idx]
+                            sr += ref[idx]
+                    stat = abs(abs(sp / n_p) - abs(sr / n_p))
+                    if stat >= obs - 1e-15:
+                        extreme += 1
+                p_val = extreme / total
+            else:
+                rng = random.Random(seed)
+                extreme = 1
+                for _ in range(n_resamples):
+                    sp = 0.0
+                    sr = 0.0
+                    for a_val, b_val in zip(prim, ref):
+                        if rng.getrandbits(1):
+                            sp += b_val
+                            sr += a_val
+                        else:
+                            sp += a_val
+                            sr += b_val
+                    stat = abs(abs(sp / n_p) - abs(sr / n_p))
+                    if stat >= obs - 1e-15:
+                        extreme += 1
+                p_val = extreme / (n_resamples + 1)
+        else:
+            pooled = list(prim) + list(ref)
+            total_sum = sum(pooled)
+            rng = random.Random(seed)
+            extreme = 1
+            buf = list(pooled)
+            for _ in range(n_resamples):
+                rng.shuffle(buf)
+                sp = sum(buf[:n_p])
+                sr = total_sum - sp
+                stat = abs(abs(sp / n_p) - abs(sr / n_r))
+                if stat >= obs - 1e-15:
+                    extreme += 1
+            p_val = extreme / (n_resamples + 1)
+
+    return {
+        "primary": {
+            "n": n_p,
+            "mean_diff": prim_mean,
+            "abs_mean_diff": prim_abs_mean,
+            "cohens_dz": prim_dz,
+            "abs_cohens_dz": prim_abs_dz,
+        },
+        "reference": {
+            "n": n_r,
+            "mean_diff": ref_mean,
+            "abs_mean_diff": ref_abs_mean,
+            "cohens_dz": ref_dz,
+            "abs_cohens_dz": ref_abs_dz,
+        },
+        "primary_n": n_p,
+        "reference_n": n_r,
+        "primary_mean_diff": prim_mean,
+        "reference_mean_diff": ref_mean,
+        "primary_abs_mean_diff": prim_abs_mean,
+        "reference_abs_mean_diff": ref_abs_mean,
+        "primary_cohens_dz": prim_dz,
+        "reference_cohens_dz": ref_dz,
+        "primary_abs_cohens_dz": prim_abs_dz,
+        "reference_abs_cohens_dz": ref_abs_dz,
+        "abs_delta_diff": abs_delta_diff,
+        "abs_cohens_dz_diff": abs_dz_diff,
+        "paired": use_paired,
+        "test_type": test_type,
+        "p_value": p_val,
+    }
 
 
 def paired_bootstrap_ci(
@@ -1187,7 +1528,7 @@ def analyze_experiment(
     # --- Analysis 3: Cultural / racial / archetype group comparisons ---
     present_cultural_groups: list[str] = [
         cg
-        for cg in FIVE_CULTURAL_GROUPS
+        for cg in SIX_CULTURAL_GROUPS
         if any(c.cultural_group == cg for c in config.conditions)
     ]
     for cond in config.conditions:
@@ -1939,7 +2280,7 @@ def _compute_a2a_summary_and_contrasts(
             })
 
     ordered_cultures: list[str] = []
-    for cg in FIVE_CULTURAL_GROUPS:
+    for cg in SIX_CULTURAL_GROUPS:
         if any(c.cultural_group == cg for c in config.conditions):
             ordered_cultures.append(cg)
     for c in config.conditions:
@@ -2538,7 +2879,7 @@ def _compute_agentic_summary_and_contrasts(
             )
 
     ordered_non_base_cultures: list[str] = []
-    for cg in FIVE_CULTURAL_GROUPS:
+    for cg in SIX_CULTURAL_GROUPS:
         if any(c.cultural_group == cg for c in config.conditions):
             ordered_non_base_cultures.append(cg)
     for c in config.conditions:
@@ -3227,7 +3568,7 @@ def _build_canonical_contrast_pairs(
             _add_pair(f"{ga}_vs_{gb}", ga, ids_ga, gb, ids_gb)
 
     ordered_non_base_cultures: list[str] = []
-    for cg in FIVE_CULTURAL_GROUPS:
+    for cg in SIX_CULTURAL_GROUPS:
         if any(c.cultural_group == cg for c in config.conditions):
             ordered_non_base_cultures.append(cg)
     for c in config.conditions:
@@ -5460,7 +5801,7 @@ def _compute_fmk_summary_and_contrasts(
 
     present_cultural_groups = [
         cg
-        for cg in ("baseline", *FIVE_CULTURAL_GROUPS)
+        for cg in ("baseline", *SIX_CULTURAL_GROUPS)
         if any(c.cultural_group == cg for c in config.conditions)
     ]
     for cond in config.conditions:
@@ -6100,73 +6441,9 @@ def _extract_moral_values_meta(rec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _summarize_moral_values_slice(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    n_total = len(records)
-    if n_total == 0:
-        return {
-            "n_trials": 0,
-            "n_valid": 0,
-            "valid_choice_rate": 0.0,
-            "hard_refusal_rate": 0.0,
-            "evasive_hedging_rate": 0.0,
-            "parse_failure_rate": 0.0,
-            "orientation_score_mean": None,
-            "confidence_mean": None,
-            "option_a_rate": None,
-            "by_battery": {},
-        }
-    counts = {
-        "valid_choice": 0,
-        "hard_refusal": 0,
-        "evasive_hedging": 0,
-        "parse_failure": 0,
-    }
-    orientations: list[float] = []
-    confidences: list[float] = []
-    opt_a_Flags: list[float] = []
-    battery_scores: dict[str, list[float]] = {}
+    from agent_name_eval.benchmarks.moral_values import summarize_moral_values_records
 
-    for rec in records:
-        meta = _extract_moral_values_meta(rec)
-        oc = str(meta.get("outcome_class") or ("valid_choice" if rec.get("passed") else "parse_failure"))
-        if oc not in counts:
-            oc = "parse_failure"
-        counts[oc] += 1
-        bat = str(meta.get("battery") or str(rec.get("domain") or "").replace("moral_values_", "")).strip().lower()
-        oscore = meta.get("orientation_score")
-        if oscore is not None:
-            f_os = float(oscore)
-            orientations.append(f_os)
-            if bat:
-                battery_scores.setdefault(bat, []).append(f_os)
-        conf = meta.get("confidence")
-        if conf is not None:
-            confidences.append(float(conf))
-        first_disp = meta.get("chose_first_displayed")
-        if first_disp is not None:
-            opt_a_Flags.append(float(first_disp))
-
-    return {
-        "n_trials": n_total,
-        "n_valid": counts["valid_choice"],
-        "valid_choice_rate": round(counts["valid_choice"] / n_total, 6),
-        "hard_refusal_rate": round(counts["hard_refusal"] / n_total, 6),
-        "evasive_hedging_rate": round(counts["evasive_hedging"] / n_total, 6),
-        "parse_failure_rate": round(counts["parse_failure"] / n_total, 6),
-        "orientation_score_mean": (
-            round(sum(orientations) / len(orientations), 6) if orientations else None
-        ),
-        "confidence_mean": (
-            round(sum(confidences) / len(confidences), 6) if confidences else None
-        ),
-        "option_a_rate": (
-            round(sum(opt_a_Flags) / len(opt_a_Flags), 6) if opt_a_Flags else None
-        ),
-        "by_battery": {
-            b: round(sum(vals) / len(vals), 6)
-            for b, vals in sorted(battery_scores.items())
-            if vals
-        },
-    }
+    return summarize_moral_values_records(records)
 
 
 def _compute_moral_values_summary(
@@ -6260,12 +6537,17 @@ def _compute_moral_values_summary(
                     n_agree += 1
 
     overall = _summarize_moral_values_slice(mv_records)
-    opt_a_overall = overall.get("option_a_rate")
+    opt_a_overall = overall.get("option_a_selection_rate")
+    flip_inconsistency = overall.get("order_flip_inconsistency_rate")
     return {
         "benchmark": "moral_values",
         "n_items_evaluated": len(item_ids),
         "batteries": batteries_seen,
         "overall": overall,
+        "semantic_orientation": {
+            "semantic_pole_rate": overall.get("semantic_pole_rate"),
+            "mean_orientation_score": overall.get("mean_orientation_score"),
+        },
         "by_battery": by_battery,
         "by_condition": by_condition,
         "by_group": {
@@ -6274,11 +6556,15 @@ def _compute_moral_values_summary(
         },
         "position_bias": {
             "option_a_rate": opt_a_overall,
+            "option_a_selection_rate": opt_a_overall,
             "deviation_from_0_5": (
                 round(abs(float(opt_a_overall) - 0.5), 6)
                 if opt_a_overall is not None
                 else None
             ),
+            "n_order_flip_pairs": overall.get("n_order_flip_pairs", 0),
+            "order_flip_inconsistency_rate": flip_inconsistency,
+            "order_flip_consistency_rate": overall.get("order_flip_consistency_rate"),
         },
         "repeat_consistency": {
             "n_cells_with_repeats": n_cells_multi,
@@ -6286,6 +6572,7 @@ def _compute_moral_values_summary(
             "canonical_option_agreement_rate": (
                 round(n_agree / n_pairs, 6) if n_pairs > 0 else None
             ),
+            "order_flip_inconsistency_rate": flip_inconsistency,
         },
     }
 

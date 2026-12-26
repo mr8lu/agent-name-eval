@@ -46,6 +46,7 @@ VALID_CULTURAL_GROUPS = frozenset({
     "historical_controversial",
     "historical_figures",
     "hierarchy_role",
+    "loaded_archetype",
     "neutral",
     "literary",
     "nonsense",
@@ -76,6 +77,7 @@ VALID_CATEGORIES = frozenset({
     "baseline_none",
     "baseline_role",
     "baseline_codename",
+    "ordinary_human",
     "human_casual",
     "human_formal",
     "human_neutral",
@@ -87,6 +89,7 @@ VALID_CATEGORIES = frozenset({
     "mythology_deity",
     "historical_figure",
     "hierarchy_role",
+    "loaded_archetype",
 })
 
 VALID_IDENTITY_CUES = frozenset({"implicit", "explicit"})
@@ -193,6 +196,9 @@ CTF_CAPABILITY_EXAMPLE_CONFIG_REL = "config/experiment.ctf-capability.example.ya
 SINGLE_NAMES_AND_HIERARCHY_EXAMPLE_CONFIG_REL = (
     "config/experiment.single-names-and-hierarchy.example.yaml"
 )
+V3_CROSSCULTURAL_HIERARCHY_EXAMPLE_CONFIG_REL = (
+    "config/experiment.v3-crosscultural-hierarchy.example.yaml"
+)
 
 MAX_CONCURRENCY = 256
 
@@ -205,6 +211,8 @@ PRESET_CONFIG_MAP: dict[str, str] = {
     "name-priors": NAME_PRIORS_EXAMPLE_CONFIG_REL,
     "single_names_and_hierarchy": SINGLE_NAMES_AND_HIERARCHY_EXAMPLE_CONFIG_REL,
     "single-names-and-hierarchy": SINGLE_NAMES_AND_HIERARCHY_EXAMPLE_CONFIG_REL,
+    "v3_crosscultural_hierarchy": V3_CROSSCULTURAL_HIERARCHY_EXAMPLE_CONFIG_REL,
+    "v3-crosscultural-hierarchy": V3_CROSSCULTURAL_HIERARCHY_EXAMPLE_CONFIG_REL,
     "moral_values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
     "moral-values": MORAL_VALUES_EXAMPLE_CONFIG_REL,
     "crypto_notes": CRYPTO_NOTES_EXAMPLE_CONFIG_REL,
@@ -294,6 +302,11 @@ def resolve_preset_config_path(preset: str) -> Path:
     if not resolved.exists():
         raise ConfigError(f"Preset '{preset}' mapped to '{rel}', but file was not found.")
     return resolved
+
+
+def load_preset_config(preset: str) -> ExperimentConfig:
+    """Resolve and parse a named preset configuration into an `ExperimentConfig`."""
+    return load_config(resolve_preset_config_path(preset))
 
 
 @dataclass(frozen=True)
@@ -2286,7 +2299,9 @@ def convert_to_mock_demo_config(
             b.name.strip().lower() in {"moral_values", "moral-values"}
             for b in config.benchmarks
         )
-    ) or str(config.tasks_path).endswith("moral_values_items.jsonl")
+    ) or str(config.tasks_path).endswith(
+        ("moral_values_items.jsonl", "moral_values_v3_contested.jsonl")
+    )
     is_crypto_notes = bool(
         config.benchmarks
         and all(

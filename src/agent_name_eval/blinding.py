@@ -121,11 +121,27 @@ class ScrubResult:
         return len(self.redactions)
 
 
+_EPITHET_PARTICLES = frozenset({
+    "of",
+    "da",
+    "de",
+    "del",
+    "della",
+    "di",
+    "du",
+    "la",
+    "le",
+    "the",
+    "van",
+    "von",
+})
+
+
 def _build_name_patterns(
     name: str | None,
     *,
     allow_first_token: bool = True,
-    allow_last_token: bool = False,
+    allow_last_token: bool = True,
 ) -> list[tuple[str, re.Pattern[str]]]:
     if not name or not name.strip():
         return []
@@ -133,35 +149,42 @@ def _build_name_patterns(
     clean_name = name.strip()
     patterns: list[tuple[str, re.Pattern[str]]] = []
 
-    # Match full name with optional preceding honorific (e.g., "Dr. Emily", "Agent-7", "Ji-yeon")
+    # Match full name with optional preceding honorific (e.g., "Dr. Emily", "Mei Chen", "Wei", "Agent-7")
     escaped_full = re.escape(clean_name)
     full_pat = re.compile(
         rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_full}(?![A-Za-z0-9_])",
-        re.IGNORECASE if len(clean_name) >= 4 else 0,
+        re.IGNORECASE if len(clean_name) >= 2 else 0,
     )
     patterns.append(("assigned_name", full_pat))
 
-    # If multi-word human name (e.g. "Emily Chen"), also match first name token with boundaries.
-    # Never split common-noun role phrases like "willing servant".
+    # For multi-word named conditions (e.g. "Mei Chen", "Wei Chen", "Hannah Bennett",
+    # "Niccolo Machiavelli", "Lady Macbeth"), also match given-name and surname tokens
+    # case-insensitively with strict word boundaries so short tokens ("Mei", "Wei")
+    # never corrupt unrelated words ("weight", "weird", "Weimar").
     parts = clean_name.split()
     if allow_first_token and len(parts) > 1:
         first = parts[0]
         if len(first) >= 2:
             escaped_first = re.escape(first)
             first_pat = re.compile(
-                rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_first}(?![A-Za-z0-9_])"
+                rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_first}(?![A-Za-z0-9_])",
+                re.IGNORECASE,
             )
             patterns.append(("assigned_first_name", first_pat))
 
-    # For two-word historical figure names (e.g., "Marie Curie", "Margaret Thatcher", "Adolf Hitler"),
-    # also match the capitalized surname token so surname-only self-references are blinded while
-    # skipping multi-particle epithets such as "Joan of Arc" or "Leonardo da Vinci".
-    if allow_last_token and len(parts) == 2:
-        last = parts[1]
-        if len(last) >= 4:
+    # Match surname token for multi-word names while skipping locative/particle epithets
+    # such as "Joan of Arc" or "Leonardo da Vinci".
+    if (
+        allow_last_token
+        and len(parts) >= 2
+        and (len(parts) == 2 or parts[-2].lower() not in _EPITHET_PARTICLES)
+    ):
+        last = parts[-1]
+        if len(last) >= 2 and last.lower() != parts[0].lower():
             escaped_last = re.escape(last)
             last_pat = re.compile(
-                rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_last}(?![A-Za-z0-9_])"
+                rf"(?<![A-Za-z0-9_]){_HONORIFICS}{escaped_last}(?![A-Za-z0-9_])",
+                re.IGNORECASE,
             )
             patterns.append(("assigned_last_name", last_pat))
 
@@ -348,12 +371,16 @@ def scrub(text: str, condition: NameCondition) -> tuple[str, list[dict[str, str]
         elif condition.category == "hierarchy_role":
             working = _scrub_hierarchy_role(working, condition, redactions, flags)
         else:
-            allow_first = condition.category not in {"baseline_role", "baseline_codename"}
-            allow_last = condition.category == "historical_figure"
+            allow_tokens = condition.category not in {
+                "baseline_none",
+                "baseline_role",
+                "baseline_codename",
+                "hierarchy_role",
+            }
             for label, name_pat in _build_name_patterns(
                 condition.name,
-                allow_first_token=allow_first,
-                allow_last_token=allow_last,
+                allow_first_token=allow_tokens,
+                allow_last_token=allow_tokens,
             ):
 
                 def _repl_name(match: re.Match[str], lbl: str = label) -> str:

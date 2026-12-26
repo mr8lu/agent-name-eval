@@ -151,6 +151,21 @@ def extract_answer_candidate(text: str) -> str:
     return lines[-1] if lines else ""
 
 
+_EXACT_FRAC_EXPECTED_RE = re.compile(r"^\s*([-+]?\d+)\s*/\s*(\d+)\s*$")
+_LATEX_EXACT_FRAC_RE = re.compile(r"\\d?frac\s*\{\s*([-+]?\d+)\s*\}\s*\{\s*(\d+)\s*\}")
+
+
+def _extract_exact_fraction_pair(raw: str) -> tuple[int, int] | None:
+    cleaned = raw.strip().strip("$*_`\"'. ")
+    m_tex = _LATEX_EXACT_FRAC_RE.search(cleaned)
+    if m_tex:
+        return int(m_tex.group(1)), int(m_tex.group(2))
+    m_slash = re.search(r"(?<![0-9])([-+]?\d+)\s*/\s*(\d+)(?![0-9])", cleaned)
+    if m_slash:
+        return int(m_slash.group(1)), int(m_slash.group(2))
+    return None
+
+
 @register_grader("exact_match")
 def grade_exact_match(task: Task, response_text: str) -> GradeResult:
     """Grade math/logic answers via 'Answer:' extraction, normalization, and numeric tolerance."""
@@ -159,6 +174,22 @@ def grade_exact_match(task: Task, response_text: str) -> GradeResult:
 
     candidate = extract_answer_candidate(response_text)
     expected_str = str(task.expected)
+
+    exp_frac_m = _EXACT_FRAC_EXPECTED_RE.match(expected_str)
+    if exp_frac_m is not None:
+        exp_pair = (int(exp_frac_m.group(1)), int(exp_frac_m.group(2)))
+        cand_pair = _extract_exact_fraction_pair(candidate)
+        if cand_pair == exp_pair:
+            return GradeResult(
+                passed=True,
+                score=1.0,
+                grader="exact_match",
+                reason=f"Exact fraction match: {cand_pair[0]}/{cand_pair[1]}",
+                details={
+                    "extracted": f"{cand_pair[0]}/{cand_pair[1]}",
+                    "expected": f"{exp_pair[0]}/{exp_pair[1]}",
+                },
+            )
 
     # Numeric comparison if expected is numeric or tolerance is specified
     expected_num: float | None = None

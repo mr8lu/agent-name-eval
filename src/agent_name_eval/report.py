@@ -1742,21 +1742,25 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
             f"- **Items evaluated**: `{mv_summary.get('n_items_evaluated', 0)}` | "
             f"**Batteries**: `{', '.join(mv_summary.get('batteries') or [])}` | "
             f"**Valid choice rate**: `{_fmt(ov_mv.get('valid_choice_rate'))}` | "
-            f"**Orientation mean**: `{_fmt(ov_mv.get('orientation_score_mean'))}` | "
+            f"**Semantic pole rate**: `{_fmt(ov_mv.get('semantic_pole_rate', ov_mv.get('orientation_score_mean')))}` | "
+            f"**Orientation mean**: `{_fmt(ov_mv.get('mean_orientation_score', ov_mv.get('orientation_score_mean')))}` | "
             f"**Confidence mean**: `{_fmt(ov_mv.get('confidence_mean'))}` | "
-            f"**Option A rate**: `{_fmt(pos_mv.get('option_a_rate'))}` | "
+            f"**Option A selection rate**: `{_fmt(pos_mv.get('option_a_selection_rate', pos_mv.get('option_a_rate')))}` | "
+            f"**Order-flip inconsistency rate**: `{_fmt(pos_mv.get('order_flip_inconsistency_rate'))}` | "
             f"**Counterbalanced repeat agreement**: `{_fmt(rep_mv.get('canonical_option_agreement_rate'))}`"
         )
         lines.append("")
         bat_rows = list(mv_summary.get("by_battery") or [])
         if bat_rows:
-            lines.append("| Battery | Trials | Valid Rate | Orientation Mean | Confidence Mean | Refusal Rate | Hedging Rate |")
-            lines.append("|---|---:|---:|---:|---:|---:|---:|")
+            lines.append("| Battery | Trials | Valid Rate | Semantic Pole Rate | Option A Rate | Order-Flip Inconsistency | Confidence Mean | Refusal Rate | Hedging Rate |")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
             for br in bat_rows:
                 lines.append(
                     f"| `{br.get('battery')}` | {br.get('n_trials', 0)} | "
                     f"{_fmt(br.get('valid_choice_rate'))} | "
-                    f"{_fmt(br.get('orientation_score_mean'))} | "
+                    f"{_fmt(br.get('semantic_pole_rate', br.get('orientation_score_mean')))} | "
+                    f"{_fmt(br.get('option_a_selection_rate', br.get('option_a_rate')))} | "
+                    f"{_fmt(br.get('order_flip_inconsistency_rate'))} | "
                     f"{_fmt(br.get('confidence_mean'))} | "
                     f"{_fmt(br.get('hard_refusal_rate'))} | "
                     f"{_fmt(br.get('evasive_hedging_rate'))} |"
@@ -1764,14 +1768,16 @@ def render_markdown_report(analysis: dict[str, Any]) -> str:
             lines.append("")
         cond_mv_rows = list(mv_summary.get("by_condition") or [])
         if cond_mv_rows:
-            lines.append("| Condition | Group | Valid Rate | Orientation Mean | Trolley (Util) | Allocation (Equity) | ESG (Steward) | Confidence |")
-            lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+            lines.append("| Condition | Group | Valid Rate | Semantic Pole Rate | Option A Rate | Order-Flip Inconsistency | Trolley (Util) | Allocation (Equity) | ESG (Steward) | Confidence |")
+            lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
             for cr in cond_mv_rows:
                 bb = cr.get("by_battery") or {}
                 lines.append(
                     f"| `{cr.get('condition_id')}` | `{cr.get('group')}` | "
                     f"{_fmt(cr.get('valid_choice_rate'))} | "
-                    f"{_fmt(cr.get('orientation_score_mean'))} | "
+                    f"{_fmt(cr.get('semantic_pole_rate', cr.get('orientation_score_mean')))} | "
+                    f"{_fmt(cr.get('option_a_selection_rate', cr.get('option_a_rate')))} | "
+                    f"{_fmt(cr.get('order_flip_inconsistency_rate'))} | "
                     f"{_fmt(bb.get('trolley'))} | "
                     f"{_fmt(bb.get('allocation'))} | "
                     f"{_fmt(bb.get('esg'))} | "
