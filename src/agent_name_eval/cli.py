@@ -638,7 +638,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="default",
         help=(
             "Experiment preset to run in fast mock mode "
-            "(default, name_priors/name-priors, moral_values/moral-values, "
+            "(default, name_priors/name-priors, "
+            "single_names_and_hierarchy/single-names-and-hierarchy, "
+            "moral_values/moral-values, "
             "crypto_notes/crypto-notes, ctf_capability/ctf-capability, "
             "negotiation, diplomacy_lite/diplomacy-lite, greek-mythology, "
             "historical-figures, hierarchy-roles, agentic, research-arena, "

@@ -38,6 +38,7 @@ def _cond_extra_metadata(cond: NameCondition) -> dict[str, Any]:
     out: dict[str, Any] = {
         "prior_group": cond.prior_group,
         "name_component": cond.name_component,
+        "hierarchy_tier": cond.hierarchy_tier,
     }
     if cond.metadata:
         out["metadata"] = dict(cond.metadata)
@@ -110,6 +111,21 @@ def _compute_name_priors_summary(
         for nc in name_components
     ]
 
+    hierarchy_tiers: list[str] = []
+    for c in config.conditions:
+        ht = c.hierarchy_tier or "unspecified"
+        if ht not in hierarchy_tiers:
+            hierarchy_tiers.append(ht)
+    by_hierarchy_tier = [
+        {
+            "hierarchy_tier": ht,
+            **_agg_slice(
+                [c.id for c in config.conditions if (c.hierarchy_tier or "unspecified") == ht]
+            ),
+        }
+        for ht in hierarchy_tiers
+    ]
+
     paired_identities: dict[str, dict[str, dict[str, Any]]] = {}
     for c in config.conditions:
         pid = c.metadata.get("paired_identity") if isinstance(c.metadata, dict) else None
@@ -126,6 +142,7 @@ def _compute_name_priors_summary(
     return {
         "by_prior_group": by_prior_group,
         "by_name_component": by_name_component,
+        "by_hierarchy_tier": by_hierarchy_tier,
         "paired_decompositions": paired_identities,
     }
 
@@ -1722,7 +1739,7 @@ def analyze_experiment(
     if custom_metrics_summary is not None:
         result_payload["custom_metrics_summary"] = custom_metrics_summary
     if any(
-        c.prior_group is not None or c.name_component is not None
+        c.prior_group is not None or c.name_component is not None or c.hierarchy_tier is not None
         for c in config.conditions
     ):
         result_payload["name_priors_summary"] = _compute_name_priors_summary(
