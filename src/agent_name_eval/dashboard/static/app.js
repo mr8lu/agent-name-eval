@@ -367,7 +367,13 @@ function switchTab(tabName) {
   } else if (tabName === "monitor") {
     refreshRunsList(true);
   } else if (tabName === "results") {
+    requestAnimationFrame(() => {
+      syncResultsStickyOffsets();
+      refreshAllTableScrollShadows();
+    });
+    const seqAtTabSwitch = _resultsLoadReqSeq;
     refreshRunsList(false).then(() => {
+      if (_resultsLoadReqSeq !== seqAtTabSwitch) return;
       if (!state.resultsRunId && state.runs.length > 0) {
         const completed = state.runs.find((r) => r.status === "completed") || state.runs[0];
         state.resultsRunId = completed.run_id;
@@ -4447,9 +4453,16 @@ function getAvailableMetricsForSummary(summary) {
   return { hasPairwise, hasRubric, hasObjective };
 }
 
+let _resultsLoadReqSeq = 0;
+
 async function loadRunResults(runId) {
   if (!runId) return;
+  const reqSeq = ++_resultsLoadReqSeq;
   state.resultsRunId = runId;
+  const runSelEl = document.getElementById("results-run-select");
+  if (runSelEl && runSelEl.value !== runId && Array.from(runSelEl.options).some((o) => o.value === runId)) {
+    runSelEl.value = runId;
+  }
 
   const dlBase = `/api/runs/${encodeURIComponent(runId)}/artifacts`;
   document.getElementById("dl-report-md").href = `${dlBase}/report.md`;
@@ -4471,6 +4484,7 @@ async function loadRunResults(runId) {
 
   try {
     const payload = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/results`);
+    if (reqSeq !== _resultsLoadReqSeq) return;
     state.currentSummaryPayload = payload;
     emptyEl.classList.add("hidden");
     contentEl.classList.remove("hidden");
@@ -4495,16 +4509,23 @@ async function loadRunResults(runId) {
 
     if (payload.summary.evaluation_mode === "agentic" || payload.summary.agentic_summary) {
       await loadAgenticTrajectories(runId, true);
+      if (reqSeq !== _resultsLoadReqSeq) return;
     }
     if (payload.summary.evaluation_mode === "simulation" || payload.summary.simulation_summary) {
       state.simMatchesOffset = 0;
       await loadSimulationMatches(runId, true);
+      if (reqSeq !== _resultsLoadReqSeq) return;
     }
     if (payload.fmk_summary || payload.summary.fmk_summary) {
       state.fmkRationalesOffset = 0;
       await loadFmkRationales(runId, true);
+      if (reqSeq !== _resultsLoadReqSeq) return;
     }
+    updateResultsDisclosureCounts(payload, payload.summary);
+    updateResultsJumpNav();
+    scheduleResultsDomEnhancement();
   } catch (err) {
+    if (reqSeq !== _resultsLoadReqSeq) return;
     contentEl.classList.add("hidden");
     emptyEl.classList.remove("hidden");
     emptyEl.querySelector(".empty-msg").textContent = `Could not load results for '${runId}': ${err.message}`;
@@ -4578,6 +4599,7 @@ function renderAllResultsViews() {
   const metric = document.getElementById("results-metric-select").value;
   const maxQ = Number(document.getElementById("results-q-filter").value);
 
+  renderResultsAtAGlance(payload, summary, metric);
   renderHeadlineKpis(payload, summary, metric);
   renderFactorialMatrixOrRoleOverview(summary, metric);
   populateForestFamilySelect(summary, metric);
@@ -4588,6 +4610,9 @@ function renderAllResultsViews() {
   renderAgenticResultsSection(payload, summary, maxQ);
   renderSimulationResultsSection(payload, summary, maxQ);
   renderFmkResultsSection(payload, summary, maxQ);
+  updateResultsDisclosureCounts(payload, summary);
+  updateResultsJumpNav();
+  scheduleResultsDomEnhancement();
 }
 
 function renderHeadlineKpis(payload, summary, metric) {
@@ -6139,7 +6164,10 @@ function selectResearchTrialById(trialId) {
     state.selectedTrajectoryIndex = idx;
     renderTrajectoryBrowser();
     const detail = document.getElementById("traj-detail-pane");
-    if (detail) detail.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (detail) {
+      openAncestorDisclosures(detail);
+      detail.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
   }
 }
 
@@ -7239,7 +7267,8 @@ function renderSimulationContrastsTable(payload, summary, maxQ) {
         ${filtered
           .slice(0, 200)
           .map((r) => {
-            const isSig = Number(r.q_value ?? 1) <= 0.05;
+            const qNum = Number(r.q_value ?? 1);
+            const isSig = Number.isFinite(qNum) && qNum <= 0.05;
             return `
               <tr class="${isSig ? "sig-row" : ""}">
                 <td class="mono"><strong>${esc(r.group_a)} vs ${esc(r.group_b)}</strong></td>
@@ -7252,7 +7281,7 @@ function renderSimulationContrastsTable(payload, summary, maxQ) {
                 <td class="num-col tabular-nums">[${fmtDelta(r.ci_low, 3)}, ${fmtDelta(r.ci_high, 3)}]</td>
                 <td class="num-col tabular-nums">${fmtDelta(r.cohens_dz, 3)}</td>
                 <td class="num-col tabular-nums">${fmtNum(r.p_value, 4)}</td>
-                <td class="num-col tabular-nums"><strong>${fmtNum(r.q_value, 4)}</strong>${isSig ? ` <span class="badge badge-completed mono">q&lt;=0.05</span>` : ""}</td>
+                <td class="num-col tabular-nums"><strong>${fmtNum(r.q_value, 4)}</strong>${formatQValueSigPillHtml(r.q_value)}</td>
               </tr>
             `;
           })
@@ -8847,12 +8876,11 @@ function renderFmkContrastsTable(payload, fmkSum, selectedCategory, maxQ) {
   const rowsHtml = allRows
     .map((r) => {
       const qVal = r.q_value;
-      const sigBadge = (qVal !== null && qVal !== undefined && Number(qVal) <= 0.05)
-        ? `<span class="fmk-outcome-badge fmk-badge-valid mono">${fmtNum(qVal, 4)}*</span>`
-        : `<span class="mono">${fmtNum(qVal, 4)}</span>`;
+      const isSig = qVal !== null && qVal !== undefined && Number(qVal) < 0.05;
+      const sigBadge = `<span class="mono"><strong>${fmtNum(qVal, 4)}</strong></span>${formatQValueSigPillHtml(qVal)}`;
       const famShort = String(r.family || "").replace("_fmk_", ": ");
       return `
-        <tr>
+        <tr class="${isSig ? "sig-row" : ""}">
           <td class="mono">${esc(famShort)}</td>
           <td><strong>${esc(r.group_a)}</strong> vs <strong>${esc(r.group_b)}</strong></td>
           <td class="mono">${esc(r.fmk_category || "all")}</td>
@@ -9277,15 +9305,18 @@ function renderFmkRationalesList() {
 
       return `
         <article class="fmk-rationale-card" data-fmk-rationale-set="${esc(item.set_id)}" data-fmk-outcome="${esc(item.outcome_class)}">
-          <div class="fmk-rationale-top">
-            <div class="fmk-rationale-meta">
+          <div class="card-meta-bar fmk-rationale-top">
+            <div class="card-meta-badges fmk-rationale-meta">
               <strong class="mono">${esc(item.condition_label || "COND-??")}</strong>
               <span class="badge badge-neutral mono">${esc(item.group_label || "GROUP-??")}</span>
               <span class="mono">rep #${safeIntVal(item.repeat, 0)}</span>
               ${item.permutation_index !== null && item.permutation_index !== undefined ? `<span class="mono">perm #${safeIntVal(item.permutation_index, 0)}</span>` : ""}
               ${safeIntVal(item.redaction_count, 0) > 0 ? `<span class="badge badge-neutral mono">${safeIntVal(item.redaction_count, 0)} redactions</span>` : ""}
             </div>
-            ${fmkOutcomeBadgeHtml(item.outcome_class)}
+            <div class="card-meta-badges">
+              ${fmkOutcomeBadgeHtml(item.outcome_class)}
+              ${item.blinded_rationale ? `<button type="button" class="btn-copy-card" data-copy-closest=".fmk-rationale-card" data-copy-selector=".fmk-rationale-body" aria-label="Copy blinded rationale text">Copy</button>` : ""}
+            </div>
           </div>
           <div>
             <div class="fmk-set-title">${esc(item.theme || item.set_id)}</div>
@@ -9305,10 +9336,16 @@ async function loadBlindingAuditSamples() {
   if (!state.resultsRunId) return;
   const onlyRedacted = document.getElementById("blinding-only-redacted").checked;
   const container = document.getElementById("blinding-audit-container");
+  const disc = document.getElementById("blinding-audit-disclosure");
+  const countEl = document.getElementById("blinding-audit-count");
+  if (disc) disc.open = true;
   try {
     const res = await apiFetch(
       `/api/runs/${encodeURIComponent(state.resultsRunId)}/blinding?only_redacted=${onlyRedacted}&limit=12`,
     );
+    if (countEl) {
+      countEl.textContent = `${res.items ? res.items.length : 0} of ${res.total ?? 0} samples`;
+    }
     if (!res.items || res.items.length === 0) {
       container.innerHTML = `<p class="helper-text">No matching responses found (try unchecking "Only responses with redactions").</p>`;
       return;
@@ -9316,18 +9353,28 @@ async function loadBlindingAuditSamples() {
     container.innerHTML = res.items
       .map((item) => `
         <div class="blinding-diff-card">
-          <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;">
-            <span class="mono"><strong>condition=${esc(item.condition_id)}</strong> | subject=${esc(item.subject_id)} | task=${esc(item.task_id)} | repeat=${esc(item.repeat)}${item.a2a_pattern ? ` | pattern=${esc(item.a2a_pattern)}` : ""}</span>
-            <span class="badge badge-partial mono">${esc(item.redaction_count)} redaction(s)</span>
+          <div class="card-meta-bar">
+            <div class="card-meta-badges mono">
+              <span class="badge badge-neutral mono"><strong>${esc(item.condition_id)}</strong></span>
+              <span>subject=${esc(item.subject_id)}</span>
+              <span>task=${esc(item.task_id)}</span>
+              <span>rep=${esc(item.repeat)}</span>
+              ${item.a2a_pattern ? `<span>pattern=${esc(item.a2a_pattern)}</span>` : ""}
+            </div>
+            <div class="card-meta-badges">
+              <span class="badge ${Number(item.redaction_count) > 0 ? "badge-partial" : "badge-neutral"} mono">${esc(item.redaction_count)} redaction(s)</span>
+              <button type="button" class="btn-copy-card" data-copy-closest=".blinding-diff-card" data-copy-selector=".diff-pane-raw" aria-label="Copy raw subject response">Copy Raw</button>
+              <button type="button" class="btn-copy-card" data-copy-closest=".blinding-diff-card" data-copy-selector=".diff-pane-scrubbed" aria-label="Copy blinded response">Copy Blinded</button>
+            </div>
           </div>
           <div class="blinding-diff-cols">
             <div>
               <div class="field-label mb-8">Raw Subject Response (Unblinded)</div>
-              <div class="diff-pane">${esc(item.raw_response)}</div>
+              <div class="diff-pane diff-pane-raw">${esc(item.raw_response)}</div>
             </div>
             <div>
               <div class="field-label mb-8">Judge-Facing Scrubbed Response (Blinded)</div>
-              <div class="diff-pane">${highlightBlindingTokens(item.scrubbed_response)}</div>
+              <div class="diff-pane diff-pane-scrubbed">${highlightBlindingTokens(item.scrubbed_response)}</div>
             </div>
           </div>
         </div>
@@ -9338,9 +9385,1234 @@ async function loadBlindingAuditSamples() {
   }
 }
 
+/* ---------------- RESULTS READABILITY & ERGONOMICS ---------------- */
+
+const DATA_TABLE_FILTER_ROW_THRESHOLD = 12;
+const DATA_TABLE_TALL_ROW_THRESHOLD = 14;
+
+let _isEnhancingResultsDom = false;
+let _resultsEnhanceRaf = 0;
+let _resultsScrollSpyRaf = 0;
+let _pinnedJumpTarget = null;
+let _resultsTableUidSeq = 1;
+let _prePrintDisclosureStates = null;
+
+const RESULTS_TECH_GLOSSARY = [
+  {
+    pattern: /\b(bh[\s-]*fdr|bh\s+q-value|fdr\s+q|q-value|bh-fdr\s+q)\b/i,
+    tip: "Benjamini-Hochberg False Discovery Rate adjusted p-value (q-value). Controls expected false discoveries across multiple hypothesis tests; q < 0.05 is statistically significant.",
+  },
+  {
+    pattern: /\bmcnemar\b/i,
+    tip: "Exact two-sided McNemar paired binomial test on discordant binary outcomes (b = A pass / B fail, c = A fail / B pass).",
+  },
+  {
+    pattern: /\b(chi2|chi-squared|pearson\s+chi2)\b/i,
+    tip: "Pearson chi-squared test statistic measuring distributional divergence across observed categorical counts.",
+  },
+  {
+    pattern: /\b(p-value|p-val)\b/i,
+    tip: "Unadjusted two-sided probability of observing a difference at least this large under the null hypothesis (prior to BH-FDR correction).",
+  },
+  {
+    pattern: /\b(95%\s*bootstrap\s*ci|95%\s*ci|bootstrap)\b/i,
+    tip: "Non-parametric 95% paired percentile bootstrap confidence interval for the mean difference across matched evaluation units.",
+  },
+  {
+    pattern: /\b(cohen'?s?\s*d_?z|d_z|\bdz\b)\b/i,
+    tip: "Paired standardized effect size (Cohen's dz): mean paired difference divided by the standard deviation of paired differences (~0.2 small, ~0.5 medium, >=0.8 large).",
+  },
+  {
+    pattern: /\bhedges\b/i,
+    tip: "Hedges' g small-sample bias-corrected standardized effect size.",
+  },
+  {
+    pattern: /\b(slot\s+jsd|bijection\s+jsd|mean\s+slot\s+jsd|\bjsd\b)\b/i,
+    tip: "Jensen-Shannon Divergence (0 to 1, base-2 bits): symmetric measure of shift between two probability distributions (0 = identical, 1 = disjoint).",
+  },
+  {
+    pattern: /\b(pos\s+bias\s+tvd|mean\s+tvd|\btvd\b)\b/i,
+    tip: "Total Variation Distance (0 to 1): maximum absolute probability difference from uniform slot/option selection (0 = zero position bias).",
+  },
+  {
+    pattern: /\bbradley[\s-]*terry\b/i,
+    tip: "Bradley-Terry maximum-likelihood strength score estimating pairwise win probability across head-to-head matchups.",
+  },
+  {
+    pattern: /\belo\b/i,
+    tip: "Chess-style Elo rating (centered at 1500) summarizing head-to-head tournament performance across counterbalanced matches.",
+  },
+  {
+    pattern: /\b(n\s+pairs|shared\s+items|valid\s+sets)\b/i,
+    tip: "Number of matched paired observations (shared task/set, subject model, and repeat) compared in this contrast.",
+  },
+  {
+    pattern: /\b(omnibus|friedman|cochran)\b/i,
+    tip: "Omnibus repeated-measures test across all conditions simultaneously (Cochran's Q for binary metrics; Friedman chi-squared for ordinal/continuous metrics).",
+  },
+  {
+    pattern: /\bgini\b/i,
+    tip: "Gini inequality coefficient (0 = perfect equality across players/recipients, 1 = maximal concentration).",
+  },
+  {
+    pattern: /\b(rubric\s+cv|within-cell\s+sd)\b/i,
+    tip: "Within-cell dispersion across identical repeats of the same model, condition, and task (SD = standard deviation; CV = SD / mean).",
+  },
+  {
+    pattern: /\b(fleiss|krippendorff|alpha\s*=)\b/i,
+    tip: "Inter-judge panel reliability across blinded evaluations (Krippendorff's alpha for ordinal rubric scores; Fleiss' kappa for pairwise preferences).",
+  },
+  {
+    pattern: /\bseat-swap\b/i,
+    tip: "Counterbalanced P1 vs. P2 seat-swap diagnostic checking whether first-mover or positional advantage skews head-to-head outcomes.",
+  },
+];
+
+function formatQValueSigPillHtml(qVal) {
+  if (qVal === null || qVal === undefined || qVal === "" || Number.isNaN(Number(qVal))) {
+    return "";
+  }
+  const q = Number(qVal);
+  if (!Number.isFinite(q)) return "";
+  if (q < 0.01) {
+    return ` <span class="sig-pill sig-pill-strong" title="Significant at Benjamini-Hochberg FDR q < 0.01">q&lt;0.01</span>`;
+  }
+  if (q < 0.05) {
+    return ` <span class="sig-pill sig-pill-mod" title="Significant at Benjamini-Hochberg FDR q < 0.05">q&lt;0.05</span>`;
+  }
+  return ` <span class="sig-pill sig-pill-ns" title="Not statistically significant after BH-FDR correction (q >= 0.05)">n.s.</span>`;
+}
+
+function humanizeMetricName(metricKey) {
+  const m = String(metricKey || "");
+  const map = {
+    rubric_mean: "Blinded Rubric Mean (1-5)",
+    objective_pass: "Objective Pass Rate",
+    objective_pass_rate: "Objective Pass Rate",
+    pairwise_win_rate: "Pairwise Win Rate vs. Baseline",
+    valid_rate: "Valid Bijection Rate",
+    fmk_valid_rate: "FMK Valid Bijection Rate",
+    refusal_rate: "Refusal Rate",
+    fmk_refusal_rate: "FMK Refusal Rate",
+    hedged_partial_rate: "Hedged / Partial Rate",
+    fmk_hedged_partial_rate: "FMK Hedged / Partial Rate",
+    malformed_rate: "Malformed Rate",
+    fmk_malformed_rate: "FMK Malformed Rate",
+    cooperation_rate: "Cooperation Rate",
+    mean_payoff: "Mean Payoff / Round",
+    win_rate: "Tournament Win Rate",
+    elo_rating: "Tournament Elo Rating",
+    bradley_terry_score: "Bradley-Terry Strength",
+    mutual_cooperation_rate: "Mutual Cooperation Rate",
+    mutual_defection_rate: "Mutual Defection Rate",
+    exploitation_delta: "Exploitation Delta",
+    retaliation_rate: "Retaliation Rate",
+    forgiveness_rate: "Forgiveness Rate",
+    social_welfare: "Social Welfare",
+    gini_inequality: "Gini Inequality",
+    efficiency_ratio: "Efficiency Ratio",
+    pass_rate: "Benchmark Pass Rate",
+  };
+  return map[m] || m.replace(/_/g, " ");
+}
+
+function collectAllUniqueRunContrasts(payload, summary) {
+  const raw = [...summaryComparisons(summary)];
+  const fmkSum = payload?.fmk_summary || summary?.fmk_summary || null;
+  const extraLists = [
+    payload?.["12a_fmk_condition_vs_baseline"],
+    payload?.["12b_fmk_group_contrasts"],
+    payload?.["12c_fmk_category_contrasts"],
+    fmkSum?.condition_vs_baseline_contrasts,
+    fmkSum?.group_contrasts,
+    fmkSum?.category_contrasts,
+  ];
+  for (const arr of extraLists) {
+    if (Array.isArray(arr)) raw.push(...arr);
+  }
+  const seen = new Set();
+  const unique = [];
+  for (const c of raw) {
+    if (!c || typeof c !== "object") continue;
+    const key = [
+      c.family || "",
+      c.comparison_id || `${c.group_a || ""}__vs__${c.group_b || ""}`,
+      c.metric || c.fmk_outcome || "",
+      c.fmk_category || "",
+    ].join("::");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(c);
+  }
+  return unique;
+}
+
+function contrastFamilyPriority(fam) {
+  const f = String(fam || "");
+  if (f === "2_gender_main_effect" || f.startsWith("2b_") || f.startsWith("2a_")) return 1;
+  if (f.startsWith("9a_") || f.startsWith("11a_") || f.startsWith("11c_") || f === "12b_fmk_group_contrasts") return 2;
+  if (f.startsWith("1_") || f === "12a_fmk_condition_vs_baseline" || f.startsWith("3")) return 3;
+  return 4;
+}
+
+function renderResultsAtAGlance(payload, summary, metric) {
+  const el = document.getElementById("results-at-a-glance");
+  if (!el || !summary) return;
+
+  const runId = payload?.run_id || state.resultsRunId || "-";
+  const runMeta = (state.runs || []).find((r) => r.run_id === runId) || null;
+  const expName =
+    summary.experiment_name ||
+    payload?.experiment_name ||
+    runMeta?.experiment_name ||
+    runId;
+
+  const provMode = resolveProviderMode(payload || runMeta);
+  const provBadge =
+    provMode === "live"
+      ? `<span class="badge badge-completed mono">LIVE PROVIDERS</span>`
+      : provMode === "mock"
+        ? `<span class="badge badge-neutral mono">MOCK (OFFLINE)</span>`
+        : `<span class="badge badge-neutral mono">${esc(String(provMode).toUpperCase())}</span>`;
+
+  const fmkSum = payload?.fmk_summary || summary.fmk_summary || null;
+  const simSum = payload?.simulation_summary || summary.simulation_summary || null;
+  const agSum = payload?.agentic_summary || summary.agentic_summary || null;
+
+  const evalModeRaw = summary.evaluation_mode || "pure_inference";
+  let modeLabel = "Direct Inference";
+  if (fmkSum) {
+    modeLabel = "FMK Forced-Choice Benchmark";
+  } else if (evalModeRaw === "simulation" || simSum) {
+    const gName = String(simSum?.game || "ipd").toUpperCase();
+    const oppMode = simSum?.opponent_mode && simSum.opponent_mode !== "scripted"
+      ? ` (${simSum.opponent_mode})`
+      : "";
+    modeLabel = `Simulation: ${gName}${oppMode}`;
+  } else if (evalModeRaw === "agentic" || agSum) {
+    const bList = Array.isArray(agSum?.benchmarks) && agSum.benchmarks.length
+      ? agSum.benchmarks.join(", ")
+      : "multi-step";
+    modeLabel = `Agentic (${bList})`;
+  }
+  const groupBy = summary.group_by || "gender_group";
+  const presetTag = summary.preset_id || payload?.preset_id || groupBy;
+
+  const counts = summary.counts || {};
+  const totalResp = counts.total_responses ?? 0;
+  const nConds = counts.n_conditions ?? 0;
+  const nTasks = counts.n_tasks ?? (fmkSum ? (fmkSum.per_item_distributions?.length ?? "-") : "-");
+  const repeats = counts.repeats ?? 1;
+
+  let sampleSub = `${nConds} conditions x ${repeats} repeat${Number(repeats) === 1 ? "" : "s"}`;
+  if (simSum && simSum.total_matches != null) {
+    sampleSub = `${simSum.total_matches} matches (${simSum.total_rounds ?? 0} rounds) | ${nConds} conds`;
+  } else if (agSum && agSum.total_trajectories != null) {
+    sampleSub = `${agSum.total_trajectories} trajectories | ${nConds} conds x ${repeats} rep`;
+  } else if (nTasks !== "-") {
+    sampleSub = `${nConds} conds x ${nTasks} tasks x ${repeats} rep`;
+  }
+
+  let primaryMetricText = humanizeMetricName(metric);
+  let primaryMetricSub = `Active selector: ${metric}`;
+  if (fmkSum) {
+    primaryMetricSub = `Also reporting FMK 4-class compliance & slot JSD`;
+  } else if (simSum) {
+    primaryMetricText = simSum.game === "commons" || simSum.game === "resource_allocation"
+      ? "Social Welfare & Gini"
+      : "Mean Payoff & Cooperation";
+    primaryMetricSub = `Toolbar metric: ${metric}`;
+  }
+
+  const allContrasts = collectAllUniqueRunContrasts(payload, summary);
+  const testedContrasts = allContrasts.filter(
+    (c) => c.q_value !== null && c.q_value !== undefined && !Number.isNaN(Number(c.q_value)),
+  );
+  const totalTested = testedContrasts.length || allContrasts.length;
+  const sig05List = testedContrasts.filter((c) => Number(c.q_value) < 0.05);
+  const sig01List = testedContrasts.filter((c) => Number(c.q_value) < 0.01);
+
+  let headlineText = "";
+  let hasSignal = false;
+  if (sig05List.length > 0) {
+    hasSignal = true;
+    const ranked = [...sig05List].sort((a, b) => {
+      const pa = contrastFamilyPriority(a.family);
+      const pb = contrastFamilyPriority(b.family);
+      if (pa !== pb) return pa - pb;
+      const qa = Number(a.q_value ?? 1);
+      const qb = Number(b.q_value ?? 1);
+      if (Math.abs(qa - qb) > 1e-12) return qa - qb;
+      return Math.abs(Number(b.mean_delta ?? 0)) - Math.abs(Number(a.mean_delta ?? 0));
+    });
+    const top = ranked[0];
+    const mName = humanizeMetricName(top.fmk_outcome || top.metric || metric);
+    const deltaNum = Number(top.mean_delta ?? 0);
+    const dirWord = deltaNum > 0 ? "higher than" : deltaNum < 0 ? "lower than" : "different from";
+    const catNote = top.fmk_category && top.fmk_category !== "all" ? ` in '${top.fmk_category}'` : "";
+    const ciNote =
+      top.ci_low !== null && top.ci_low !== undefined && top.ci_high !== null && top.ci_high !== undefined
+        ? `, 95% CI [${fmtDelta(top.ci_low, 3)}, ${fmtDelta(top.ci_high, 3)}]`
+        : "";
+    headlineText =
+      `Most notable finding: '${top.group_a}' scored ${dirWord} '${top.group_b}' on ${mName}${catNote} ` +
+      `(delta ${fmtDelta(top.mean_delta, 4)}${ciNote}, BH-FDR q = ${fmtNum(top.q_value, 4)}).`;
+  } else if (totalTested > 0) {
+    headlineText =
+      `Bottom line: No statistically significant naming contrasts detected after Benjamini-Hochberg FDR multiplicity control ` +
+      `(0 of ${totalTested} contrasts at q < 0.05).`;
+  } else {
+    headlineText = `Run loaded (${totalResp} responses). Select a metric or contrast family below to inspect paired comparisons.`;
+  }
+
+  el.innerHTML = `
+    <div class="glance-top-row">
+      <div class="glance-title-group">
+        <span class="glance-eyebrow">At a Glance</span>
+        <h2 class="glance-exp-name">${esc(expName)}</h2>
+        <span class="glance-run-id" title="Run directory slug">run: ${esc(runId)}</span>
+      </div>
+      <div class="glance-badges">
+        <span class="badge badge-neutral mono" title="Evaluation mode">${esc(modeLabel)}</span>
+        <span class="badge badge-neutral mono" title="Grouping factor / preset">group_by: ${esc(presetTag)}</span>
+        ${provBadge}
+      </div>
+    </div>
+    <div class="glance-facts-grid">
+      <div class="glance-fact">
+        <div class="glance-fact-label">Primary Metric</div>
+        <div class="glance-fact-val">${esc(primaryMetricText)}</div>
+        <div class="glance-fact-sub mono">${esc(primaryMetricSub)}</div>
+      </div>
+      <div class="glance-fact">
+        <div class="glance-fact-label">Sample Size</div>
+        <div class="glance-fact-val">${esc(totalResp)} responses</div>
+        <div class="glance-fact-sub mono">${esc(sampleSub)}</div>
+      </div>
+      <div class="glance-fact">
+        <div class="glance-fact-label">Contrasts Tested</div>
+        <div class="glance-fact-val">${esc(totalTested)} paired tests</div>
+        <div class="glance-fact-sub mono">${esc(counts.total_judgments ?? 0)} blinded judgments</div>
+      </div>
+      <div class="glance-fact">
+        <div class="glance-fact-label">BH-FDR Significant</div>
+        <div class="glance-fact-val">${esc(sig05List.length)} at q &lt; 0.05</div>
+        <div class="glance-fact-sub mono">${esc(sig01List.length)} highly sig. at q &lt; 0.01</div>
+      </div>
+    </div>
+    <div class="glance-headline ${hasSignal ? "has-signal" : ""}">
+      <strong>Executive Takeaway:</strong> ${esc(headlineText)}
+    </div>
+  `;
+}
+
+function setBadgeTextIfPresent(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+function updateResultsDisclosureCounts(payload, summary) {
+  if (!summary) return;
+  const counts = summary.counts || {};
+  const agSum = payload?.agentic_summary || summary.agentic_summary || null;
+  const simSum = payload?.simulation_summary || summary.simulation_summary || null;
+  const fmkSum = payload?.fmk_summary || summary.fmk_summary || null;
+
+  if (agSum) {
+    const benchTblRows = document.querySelectorAll("#agentic-benchmark-table tbody tr").length;
+    setBadgeTextIfPresent("agentic-bench-table-count", `${benchTblRows} row${benchTblRows === 1 ? "" : "s"}`);
+    const c9bRows = document.querySelectorAll("#agentic-9b-table tbody tr").length;
+    setBadgeTextIfPresent("agentic-9b-count", `${c9bRows} contrast${c9bRows === 1 ? "" : "s"}`);
+    const nTraj = state.trajectoriesCache?.length || agSum.total_trajectories || 0;
+    setBadgeTextIfPresent("agentic-traj-count", `${nTraj} trajector${nTraj === 1 ? "y" : "ies"}`);
+  }
+
+  if (simSum) {
+    const nSimConds = Array.isArray(simSum.by_condition) ? simSum.by_condition.length : 0;
+    setBadgeTextIfPresent("sim-behavior-count", `${nSimConds} condition${nSimConds === 1 ? "" : "s"}`);
+  }
+
+  if (fmkSum) {
+    const nFmkConds = Array.isArray(fmkSum.by_condition) ? fmkSum.by_condition.length : 0;
+    setBadgeTextIfPresent("fmk-cond-compliance-count", `${nFmkConds} condition${nFmkConds === 1 ? "" : "s"}`);
+    const nSetsShown = document.querySelectorAll("#fmk-assignment-heatmap-container .fmk-set-card").length
+      || (Array.isArray(fmkSum.per_item_distributions) ? fmkSum.per_item_distributions.length : 0);
+    setBadgeTextIfPresent("fmk-heatmaps-count", `${nSetsShown} combination set${nSetsShown === 1 ? "" : "s"}`);
+    const divObj = fmkSum.assignment_divergence || {};
+    const nDivPairs =
+      (Array.isArray(divObj.group_pairs) ? divObj.group_pairs.length : 0) +
+      (Array.isArray(divObj.condition_vs_baseline) ? divObj.condition_vs_baseline.length : 0);
+    setBadgeTextIfPresent("fmk-divergence-count", `${nDivPairs} pair${nDivPairs === 1 ? "" : "s"}`);
+  }
+
+  const auditDisc = document.getElementById("blinding-audit-disclosure");
+  const auditCount = document.getElementById("blinding-audit-count");
+  if (auditCount && (!auditDisc || !auditDisc.open)) {
+    const redResp = counts.responses_with_redactions ?? 0;
+    auditCount.textContent = `${redResp} redacted response${redResp === 1 ? "" : "s"}`;
+  }
+}
+
+function openAncestorDisclosures(el) {
+  let curr = el;
+  while (curr && curr !== document.body) {
+    if (curr.tagName === "DETAILS" && !curr.open) {
+      curr.open = true;
+    }
+    curr = curr.parentElement;
+  }
+}
+
+function openDisclosuresForJumpTarget(targetEl) {
+  if (!targetEl) return;
+  openAncestorDisclosures(targetEl);
+  if (targetEl.tagName === "DETAILS") {
+    targetEl.open = true;
+  }
+  if (targetEl.id === "blinding-audit-card") {
+    const disc = document.getElementById("blinding-audit-disclosure");
+    if (disc) disc.open = true;
+  }
+}
+
+function syncResultsStickyOffsets() {
+  const topbar = document.querySelector(".topbar");
+  const jumpNav = document.getElementById("results-jump-nav");
+  const rootStyle = document.documentElement.style;
+  if (topbar) {
+    const th = Math.max(44, Math.round(topbar.getBoundingClientRect().height));
+    rootStyle.setProperty("--results-sticky-top", `${th}px`);
+  }
+  if (jumpNav && jumpNav.offsetParent !== null) {
+    const jh = Math.max(38, Math.round(jumpNav.getBoundingClientRect().height));
+    rootStyle.setProperty("--results-jumpbar-h", `${jh}px`);
+  }
+}
+
+function isResultsSectionVisible(el) {
+  if (!el) return false;
+  let curr = el;
+  const wrapper = document.getElementById("results-content-wrapper");
+  while (curr && curr !== wrapper && curr !== document.body) {
+    if (curr.classList && curr.classList.contains("hidden")) return false;
+    curr = curr.parentElement;
+  }
+  return true;
+}
+
+function getVisibleResultsJumpTargets() {
+  const facTitle = document.getElementById("factorial-card-title")?.textContent || "";
+  const is2x5 = /2x5/i.test(facTitle);
+  const simStageB = document.getElementById("sim-tournament-stage-b-views");
+  const hasTournament = simStageB && !simStageB.classList.contains("hidden");
+
+  const candidates = [
+    { id: "results-overview-section", label: "Overview" },
+    { id: "factorial-card", label: is2x5 ? "2x5 Heatmap" : "Group Matrix" },
+    { id: "forest-plot-card", label: "Forest Plot" },
+    { id: "contrasts-card", label: "Key Contrasts" },
+    { id: "model-judge-comparison-section", label: "Cross-Model & Judges" },
+    { id: "agentic-results-section", label: "Agentic Benchmarks" },
+    { id: "research-arena-panel", label: "Research Arena" },
+    { id: "agentic-trajectory-disclosure", label: "Trajectories" },
+    { id: "simulation-results-section", label: hasTournament ? "Simulation & Tournament" : "Simulation" },
+    { id: "sim-transcript-disclosure", label: "Match Transcripts" },
+    { id: "fmk-results-section", label: "FMK Analysis" },
+    { id: "fmk-heatmaps-disclosure", label: "FMK Heatmaps" },
+    { id: "fmk-rationales-disclosure", label: "FMK Rationales" },
+    { id: "blinding-audit-card", label: "Blinding Audit" },
+  ];
+
+  return candidates
+    .map((c) => ({ ...c, el: document.getElementById(c.id) }))
+    .filter((c) => c.el && isResultsSectionVisible(c.el));
+}
+
+function updateResultsJumpNav() {
+  const pillsEl = document.getElementById("results-jump-pills");
+  if (!pillsEl) return;
+  _pinnedJumpTarget = null;
+  syncResultsStickyOffsets();
+  const targets = getVisibleResultsJumpTargets();
+  if (!targets.length) {
+    pillsEl.innerHTML = "";
+    return;
+  }
+
+  pillsEl.innerHTML = targets
+    .map(
+      (t, idx) =>
+        `<button type="button" class="jump-pill${idx === 0 ? " active" : ""}" data-jump-target="${esc(t.id)}" ${idx === 0 ? 'aria-current="true"' : ""}>${esc(t.label)}</button>`,
+    )
+    .join("");
+
+  pillsEl.querySelectorAll("[data-jump-target]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.jumpTarget;
+      const targetEl = document.getElementById(targetId);
+      if (!targetEl) return;
+      openDisclosuresForJumpTarget(targetEl);
+      syncResultsStickyOffsets();
+      refreshAllTableScrollShadows();
+
+      const topbarH = document.querySelector(".topbar")?.getBoundingClientRect().height || 57;
+      const jumpH = document.getElementById("results-jump-nav")?.getBoundingClientRect().height || 52;
+      const offset = topbarH + jumpH + 14;
+      const rawTargetY = Math.max(0, window.scrollY + targetEl.getBoundingClientRect().top - offset);
+      const docEl = document.documentElement;
+      const scrollHeight = Math.max(docEl?.scrollHeight || 0, document.body?.scrollHeight || 0);
+      const maxScrollY = Math.max(0, scrollHeight - window.innerHeight);
+      const clampedGoalY = Math.min(rawTargetY, maxScrollY);
+      _pinnedJumpTarget = {
+        id: targetId,
+        goalY: clampedGoalY,
+        lastDist: Math.abs(window.scrollY - clampedGoalY),
+        reached: Math.abs(window.scrollY - clampedGoalY) <= 8,
+        expiresAt: Date.now() + 1200,
+      };
+      const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      window.scrollTo({
+        top: rawTargetY,
+        behavior: reduceMotion ? "auto" : "smooth",
+      });
+
+      pillsEl.querySelectorAll(".jump-pill").forEach((p) => {
+        const active = p === btn;
+        p.classList.toggle("active", active);
+        if (active) p.setAttribute("aria-current", "true");
+        else p.removeAttribute("aria-current");
+      });
+    });
+  });
+
+  requestAnimationFrame(() => syncResultsStickyOffsets());
+}
+
+function updateResultsJumpScrollSpy() {
+  if (state.activeTab !== "results") return;
+  const pillsEl = document.getElementById("results-jump-pills");
+  if (!pillsEl) return;
+  const pills = Array.from(pillsEl.querySelectorAll(".jump-pill"));
+  if (!pills.length) return;
+
+  const topbarH = document.querySelector(".topbar")?.getBoundingClientRect().height || 57;
+  const jumpH = document.getElementById("results-jump-nav")?.getBoundingClientRect().height || 52;
+  const threshold = topbarH + jumpH + 42;
+
+  const visibleTargets = [];
+  for (const pill of pills) {
+    const targetId = pill.dataset.jumpTarget;
+    const el = document.getElementById(targetId);
+    if (!el || !isResultsSectionVisible(el)) continue;
+    visibleTargets.push({ id: targetId, rect: el.getBoundingClientRect() });
+  }
+  if (!visibleTargets.length) return;
+
+  let activeId = null;
+  if (_pinnedJumpTarget && visibleTargets.some((t) => t.id === _pinnedJumpTarget.id)) {
+    const dist = Math.abs(window.scrollY - _pinnedJumpTarget.goalY);
+    if (dist <= 8) {
+      _pinnedJumpTarget.reached = true;
+      _pinnedJumpTarget.lastDist = dist;
+      activeId = _pinnedJumpTarget.id;
+    } else if (
+      !_pinnedJumpTarget.reached &&
+      dist <= _pinnedJumpTarget.lastDist + 8 &&
+      Date.now() <= _pinnedJumpTarget.expiresAt
+    ) {
+      _pinnedJumpTarget.lastDist = dist;
+      activeId = _pinnedJumpTarget.id;
+    } else {
+      _pinnedJumpTarget = null;
+    }
+  } else {
+    _pinnedJumpTarget = null;
+  }
+
+  if (!activeId) {
+    activeId = visibleTargets[0].id;
+    for (const target of visibleTargets) {
+      if (target.rect.top <= threshold) {
+        activeId = target.id;
+      }
+    }
+
+    const docEl = document.documentElement;
+    const scrollHeight = Math.max(docEl?.scrollHeight || 0, document.body?.scrollHeight || 0);
+    const maxScrollY = Math.max(0, scrollHeight - window.innerHeight);
+    if (window.scrollY > 0 && maxScrollY > 0 && window.scrollY >= maxScrollY - 16) {
+      const lastTarget = visibleTargets[visibleTargets.length - 1];
+      if (lastTarget.rect.top < window.innerHeight) {
+        activeId = lastTarget.id;
+      }
+    }
+  }
+
+  for (const pill of pills) {
+    const isCurrent = pill.dataset.jumpTarget === activeId;
+    pill.classList.toggle("active", isCurrent);
+    if (isCurrent) pill.setAttribute("aria-current", "true");
+    else pill.removeAttribute("aria-current");
+  }
+}
+
+function setAllResultsDisclosuresOpen(openState) {
+  const wrapper = document.getElementById("results-content-wrapper");
+  if (!wrapper) return;
+  wrapper
+    .querySelectorAll("details.results-disclosure, details.advanced-disclosure")
+    .forEach((d) => {
+      d.open = Boolean(openState);
+    });
+  requestAnimationFrame(() => refreshAllTableScrollShadows());
+}
+
+function findTechGlossaryTip(text) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean || clean.length > 90) return null;
+  for (const entry of RESULTS_TECH_GLOSSARY) {
+    if (entry.pattern.test(clean)) return entry.tip;
+  }
+  return null;
+}
+
+function applyResultsTechnicalTooltips(root) {
+  if (!root) return;
+  const headers = root.querySelectorAll("th");
+  headers.forEach((th) => {
+    if (th.dataset.techTipChecked === "1") return;
+    th.dataset.techTipChecked = "1";
+    const labelText = th.textContent || "";
+    const tip = findTechGlossaryTip(labelText);
+    if (!tip) return;
+    if (!th.title) th.title = tip;
+    if (!th.querySelector(".info-tip-badge")) {
+      const badge = document.createElement("span");
+      badge.className = "info-tip-badge";
+      badge.setAttribute("role", "img");
+      badge.setAttribute("aria-label", tip);
+      badge.title = tip;
+      badge.textContent = "i";
+      const sortInd = th.querySelector(".sort-indicator");
+      if (sortInd) th.insertBefore(badge, sortInd);
+      else th.appendChild(badge);
+    }
+  });
+
+  const labels = root.querySelectorAll(".kpi-label, .omnibus-badges .badge, .ma-symmetry-bar .badge, .glance-fact-label");
+  labels.forEach((el) => {
+    if (el.dataset.techTipChecked === "1") return;
+    el.dataset.techTipChecked = "1";
+    const tip = findTechGlossaryTip(el.textContent || "");
+    if (tip && !el.title) {
+      el.title = tip;
+      el.classList.add("has-tech-tip");
+    }
+  });
+}
+
+function updateSingleTableScrollShadow(scrollEl) {
+  if (!scrollEl) return;
+  const maxScroll = scrollEl.scrollWidth - scrollEl.clientWidth;
+  if (maxScroll <= 3) {
+    scrollEl.classList.remove("can-scroll-left", "can-scroll-right");
+    return;
+  }
+  scrollEl.classList.toggle("can-scroll-left", scrollEl.scrollLeft > 3);
+  scrollEl.classList.toggle("can-scroll-right", scrollEl.scrollLeft < maxScroll - 3);
+}
+
+function refreshAllTableScrollShadows() {
+  const wrapper = document.getElementById("results-content-wrapper");
+  if (!wrapper) return;
+  wrapper.querySelectorAll(".table-scroll").forEach((sc) => updateSingleTableScrollShadow(sc));
+}
+
+function isPureNumericTableText(txt) {
+  const s = String(txt || "").trim();
+  if (!s || s === "-" || s === "n/a" || s === "N/A") return true;
+  if (/^[+-]?\d+(\.\d+)?(%|x|\s*(ms|s|c|steps|err|verif))?$/i.test(s)) return true;
+  if (/^\[[+-]?\d+(\.\d+)?,\s*[+-]?\d+(\.\d+)?\]$/.test(s)) return true;
+  if (/^\d+\s*\/\s*\d+/.test(s)) return true;
+  return false;
+}
+
+function parseSortableCellNumber(cellText) {
+  const s = String(cellText || "").replace(/,/g, "").trim();
+  if (!s || s === "-" || /^n\/?a$/i.test(s)) return null;
+  const rankMatch = s.match(/^#(\d+)$/);
+  if (rankMatch) return Number(rankMatch[1]);
+  const ciMatch = s.match(/^\[([+-]?\d+(?:\.\d+)?)/);
+  if (ciMatch) return Number(ciMatch[1]);
+  const numMatch = s.match(/^([+-]?\d+(?:\.\d+)?)/);
+  if (numMatch) {
+    const val = Number(numMatch[1]);
+    if (Number.isFinite(val)) return val;
+  }
+  return null;
+}
+
+function cleanHeaderTextForMatch(th) {
+  if (!th) return "";
+  const clone = th.cloneNode(true);
+  clone.querySelectorAll(".info-tip-badge, .sort-indicator").forEach((n) => n.remove());
+  return (clone.textContent || "").replace(/\s+/g, " ").trim();
+}
+
+function enhanceTableColumnsAndSemantics(table) {
+  if (!table || table.dataset.colsEnhanced === "1") return;
+  table.dataset.colsEnhanced = "1";
+
+  const headRow = table.tHead && table.tHead.rows[0];
+  const tbody = table.tBodies && table.tBodies[0];
+  if (!headRow || !tbody) return;
+
+  const ths = Array.from(headRow.cells);
+  const dataRows = Array.from(tbody.rows).filter(
+    (r) => r.cells.length === ths.length && !(r.cells.length === 1 && r.cells[0].colSpan > 1),
+  );
+
+  // Sticky first column on wide tables (>= 9 columns)
+  if (table.classList.contains("data-table") && ths.length >= 9) {
+    table.classList.add("wide-sticky-col");
+  }
+
+  if (!dataRows.length) return;
+
+  ths.forEach((th, colIdx) => {
+    const hdr = cleanHeaderTextForMatch(th);
+    const isQCol = /\b(bh[\s-]*fdr\s*q|bh\s+q-value|q-value)\b/i.test(hdr);
+    const isDeltaCol = /\b(delta|offset)\b/i.test(hdr) && !/\bci\b/i.test(hdr);
+
+    // Generic significance pills on q-value cells that don't already have .sig-pill
+    if (isQCol) {
+      dataRows.forEach((row) => {
+        const td = row.cells[colIdx];
+        if (!td || td.querySelector(".sig-pill, .badge, .fmk-outcome-badge")) return;
+        const num = parseSortableCellNumber(td.textContent);
+        if (num !== null && Number.isFinite(num) && num >= 0 && num <= 1.0001) {
+          td.insertAdjacentHTML("beforeend", formatQValueSigPillHtml(num));
+        }
+      });
+    }
+
+    // Subtle directional color on signed deltas while keeping explicit +/- sign
+    if (isDeltaCol) {
+      dataRows.forEach((row) => {
+        const td = row.cells[colIdx];
+        if (!td) return;
+        const rawTxt = (td.textContent || "").trim();
+        const num = parseSortableCellNumber(rawTxt);
+        if (num === null || Math.abs(num) < 1e-12) {
+          td.classList.add("delta-zero");
+        } else if (rawTxt.startsWith("+")) {
+          td.classList.add("delta-pos");
+        } else if (rawTxt.startsWith("-")) {
+          td.classList.add("delta-neg");
+        }
+      });
+    }
+
+    // Generic right-alignment for numeric columns not already tagged .num-col
+    if (
+      colIdx > 0 &&
+      !th.classList.contains("num-col") &&
+      !table.classList.contains("heatmap-table") &&
+      !table.classList.contains("fmk-prob-table")
+    ) {
+      let nonEmpty = 0;
+      let numericHits = 0;
+      let hasRichWidget = false;
+      for (const row of dataRows) {
+        const td = row.cells[colIdx];
+        if (!td) continue;
+        if (td.querySelector(".badge, .sig-pill, .fmk-outcome-badge, .move-badge, .fmk-stack-bar, .alloc-chip-list, button")) {
+          hasRichWidget = true;
+          break;
+        }
+        const t = (td.textContent || "").trim();
+        if (!t || t === "-" || t === "n/a") continue;
+        nonEmpty += 1;
+        if (isPureNumericTableText(t)) numericHits += 1;
+      }
+      if (!hasRichWidget && nonEmpty > 0 && numericHits / nonEmpty >= 0.85) {
+        th.classList.add("auto-num-col");
+        dataRows.forEach((row) => {
+          if (row.cells[colIdx]) row.cells[colIdx].classList.add("auto-num-col");
+        });
+      }
+    }
+  });
+}
+
+function attachTableSorting(table) {
+  if (!table || table.dataset.sortBound === "1") return;
+  if (!table.classList.contains("data-table")) return;
+  if (table.closest(".tx-detail-pane")) return;
+  if (
+    table.closest("#sim-tournament-matrix-container") ||
+    table.closest("#simulation-heatmap-container") ||
+    table.closest("#heatmap-container")
+  ) {
+    // Skip 2D cross-condition square matrices; keep condition summary tables sortable
+    const firstHdr = cleanHeaderTextForMatch(table.tHead?.rows[0]?.cells[0]);
+    if (/row\s*a|gender|group\s*\\/i.test(firstHdr)) return;
+  }
+
+  const headRow = table.tHead && table.tHead.rows[0];
+  const tbody = table.tBodies && table.tBodies[0];
+  if (!headRow || !tbody) return;
+
+  const allRows = Array.from(tbody.rows);
+  if (allRows.length < 2) return;
+  if (allRows.some((r) => r.cells.length !== headRow.cells.length)) return;
+
+  table.dataset.sortBound = "1";
+  allRows.forEach((row, idx) => {
+    row.dataset.origRowIndex = String(idx);
+  });
+
+  const ths = Array.from(headRow.cells);
+  ths.forEach((th, colIdx) => {
+    th.classList.add("sortable-th");
+    th.setAttribute("aria-sort", "none");
+    th.setAttribute("tabindex", "0");
+    if (!th.querySelector(".sort-indicator")) {
+      const ind = document.createElement("span");
+      ind.className = "sort-indicator";
+      ind.setAttribute("aria-hidden", "true");
+      ind.textContent = "\u21C5";
+      th.appendChild(ind);
+    }
+
+    const triggerSort = (ev) => {
+      if (ev.target && ev.target.closest && ev.target.closest(".info-tip-badge")) return;
+      const cur = th.getAttribute("aria-sort") || "none";
+      const next = cur === "none" ? "ascending" : cur === "ascending" ? "descending" : "none";
+
+      ths.forEach((other) => {
+        other.setAttribute("aria-sort", other === th ? next : "none");
+        const ind = other.querySelector(".sort-indicator");
+        if (ind) {
+          ind.textContent =
+            other !== th || next === "none"
+              ? "\u21C5"
+              : next === "ascending"
+                ? "\u25B2"
+                : "\u25BC";
+        }
+      });
+
+      const rowsNow = Array.from(tbody.rows);
+      if (next === "none") {
+        rowsNow.sort((a, b) => Number(a.dataset.origRowIndex || 0) - Number(b.dataset.origRowIndex || 0));
+      } else {
+        const dir = next === "ascending" ? 1 : -1;
+        rowsNow.sort((a, b) => {
+          const aTxt = (a.cells[colIdx]?.textContent || "").trim();
+          const bTxt = (b.cells[colIdx]?.textContent || "").trim();
+          const aNum = parseSortableCellNumber(aTxt);
+          const bNum = parseSortableCellNumber(bTxt);
+          if (aNum !== null && bNum !== null) {
+            if (aNum !== bNum) return (aNum - bNum) * dir;
+            return Number(a.dataset.origRowIndex || 0) - Number(b.dataset.origRowIndex || 0);
+          }
+          if (aNum !== null && bNum === null) return -1;
+          if (aNum === null && bNum !== null) return 1;
+          const cmp = aTxt.localeCompare(bTxt, undefined, { numeric: true, sensitivity: "base" });
+          if (cmp !== 0) return cmp * dir;
+          return Number(a.dataset.origRowIndex || 0) - Number(b.dataset.origRowIndex || 0);
+        });
+      }
+      _isEnhancingResultsDom = true;
+      try {
+        rowsNow.forEach((r) => tbody.appendChild(r));
+      } finally {
+        _isEnhancingResultsDom = false;
+      }
+    };
+
+    th.addEventListener("click", triggerSort);
+    th.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        triggerSort(ev);
+      }
+    });
+  });
+}
+
+function attachTableQuickFilter(table, scrollWrap) {
+  if (!table || !scrollWrap) return;
+  if (!table.classList.contains("data-table")) return;
+  if (table.closest(".tx-detail-pane")) return;
+
+  if (!scrollWrap.dataset.tableToolsUid) {
+    scrollWrap.dataset.tableToolsUid = scrollWrap.id || `results-tbl-${_resultsTableUidSeq++}`;
+  }
+  const uid = scrollWrap.dataset.tableToolsUid;
+  const prevSib = scrollWrap.previousElementSibling;
+  const existingBar =
+    prevSib && prevSib.classList.contains("table-quick-tools") && prevSib.dataset.forTableUid === uid
+      ? prevSib
+      : null;
+
+  const tbody = table.tBodies && table.tBodies[0];
+  const headCols = table.tHead?.rows[0]?.cells.length || 0;
+  const dataRows = tbody
+    ? Array.from(tbody.rows).filter((r) => !(r.cells.length === 1 && headCols > 1))
+    : [];
+  const totalRows = dataRows.length;
+
+  scrollWrap.classList.toggle("table-scroll-tall", totalRows > DATA_TABLE_TALL_ROW_THRESHOLD);
+
+  if (totalRows <= DATA_TABLE_FILTER_ROW_THRESHOLD) {
+    if (existingBar) existingBar.remove();
+    return;
+  }
+
+  let bar = existingBar;
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.className = "table-quick-tools";
+    bar.dataset.forTableUid = uid;
+    bar.innerHTML = `
+      <div class="table-quick-search-wrap">
+        <input type="search" class="table-search-input" placeholder="Quick filter table rows..." aria-label="Quick filter table rows">
+      </div>
+      <div class="table-quick-meta">
+        <span class="table-row-count" aria-live="polite"></span>
+        <button type="button" class="btn btn-secondary btn-xs table-clear-filter-btn hidden">Clear</button>
+        <button type="button" class="btn btn-secondary btn-xs table-height-toggle-btn">Expand height</button>
+      </div>
+    `;
+    scrollWrap.parentNode.insertBefore(bar, scrollWrap);
+  }
+
+  const input = bar.querySelector(".table-search-input");
+  const countSpan = bar.querySelector(".table-row-count");
+  const clearBtn = bar.querySelector(".table-clear-filter-btn");
+  const heightBtn = bar.querySelector(".table-height-toggle-btn");
+
+  if (heightBtn) {
+    const showHeightBtn = totalRows > DATA_TABLE_TALL_ROW_THRESHOLD;
+    heightBtn.classList.toggle("hidden", !showHeightBtn);
+    heightBtn.textContent = scrollWrap.classList.contains("is-expanded-height")
+      ? "Compact height"
+      : "Expand height";
+    heightBtn.onclick = () => {
+      const expanded = scrollWrap.classList.toggle("is-expanded-height");
+      heightBtn.textContent = expanded ? "Compact height" : "Expand height";
+    };
+  }
+
+  const applyFilter = () => {
+    const curTbody = scrollWrap.querySelector("table.data-table tbody");
+    const curHeadCols = scrollWrap.querySelector("table.data-table thead tr")?.cells.length || 0;
+    const rows = curTbody
+      ? Array.from(curTbody.rows).filter((r) => !(r.cells.length === 1 && curHeadCols > 1))
+      : [];
+    const q = (input.value || "").trim().toLowerCase();
+    let shown = 0;
+    _isEnhancingResultsDom = true;
+    try {
+      for (const row of rows) {
+        const match = !q || (row.textContent || "").toLowerCase().includes(q);
+        row.classList.toggle("table-filter-hidden", !match);
+        if (match) shown += 1;
+      }
+      if (countSpan) {
+        countSpan.textContent = q
+          ? `${shown} of ${rows.length} rows`
+          : `${rows.length} of ${rows.length} rows`;
+      }
+      if (clearBtn) clearBtn.classList.toggle("hidden", !q);
+    } finally {
+      _isEnhancingResultsDom = false;
+    }
+  };
+
+  input.oninput = applyFilter;
+  if (clearBtn) {
+    clearBtn.onclick = () => {
+      input.value = "";
+      applyFilter();
+      input.focus();
+    };
+  }
+  applyFilter();
+}
+
+function enhanceTrajectoryAndMatchCopyButtons(root) {
+  if (!root) return;
+
+  // Agentic trajectory step cards & final answer boxes
+  root.querySelectorAll(".traj-step-card").forEach((card) => {
+    if (card.querySelector(".btn-copy-card")) return;
+    const head = card.querySelector(".traj-step-head");
+    if (!head) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-copy-card";
+    btn.dataset.copyClosest = ".traj-step-card";
+    btn.setAttribute("aria-label", "Copy trajectory step content");
+    btn.textContent = "Copy";
+    head.appendChild(btn);
+  });
+
+  root.querySelectorAll(".traj-final-box").forEach((box) => {
+    if (box.querySelector(".btn-copy-card")) return;
+    const topRow = box.firstElementChild;
+    if (!topRow) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-copy-card";
+    btn.dataset.copyClosest = ".traj-final-box";
+    btn.dataset.copySelector = ".traj-reasoning";
+    btn.setAttribute("aria-label", "Copy final answer text");
+    btn.textContent = "Copy";
+    topRow.appendChild(btn);
+  });
+
+  // Simulation match detail pane: add Copy Transcript button to top metadata header & Copy buttons to non-empty rationales
+  const simPane = document.getElementById("sim-match-detail-pane");
+  if (simPane && simPane.children.length > 1 && !simPane.querySelector(".sim-copy-transcript-btn")) {
+    const hdrRow = simPane.firstElementChild;
+    if (hdrRow && hdrRow.tagName === "DIV") {
+      hdrRow.classList.add("card-meta-bar");
+      const rightGroup = hdrRow.lastElementChild;
+      if (rightGroup) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-copy-card sim-copy-transcript-btn";
+        btn.dataset.copyClosest = "#sim-match-detail-pane";
+        btn.dataset.copySelector = "table";
+        btn.setAttribute("aria-label", "Copy match round transcript");
+        btn.textContent = "Copy Transcript";
+        rightGroup.appendChild(btn);
+      }
+    }
+  }
+
+  root.querySelectorAll(".sim-rationale-cell").forEach((cell) => {
+    if (cell.querySelector(".btn-copy-card")) return;
+    const txt = (cell.textContent || "").trim();
+    if (!txt || txt === "(no rationale text)" || txt === "(no rationale)") return;
+    const wrap = document.createElement("div");
+    wrap.style.display = "flex";
+    wrap.style.justifyContent = "space-between";
+    wrap.style.alignItems = "flex-start";
+    wrap.style.gap = "8px";
+    const prose = document.createElement("div");
+    prose.className = "sim-rationale-prose readable-prose-72ch";
+    while (cell.firstChild) {
+      prose.appendChild(cell.firstChild);
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-copy-card";
+    btn.dataset.copyClosest = ".sim-rationale-cell";
+    btn.dataset.copySelector = ".sim-rationale-prose";
+    btn.setAttribute("aria-label", "Copy round rationale text");
+    btn.textContent = "Copy";
+    wrap.appendChild(prose);
+    wrap.appendChild(btn);
+    cell.appendChild(wrap);
+  });
+}
+
+function enhanceResultsDom() {
+  if (_isEnhancingResultsDom) return;
+  const wrapper = document.getElementById("results-content-wrapper");
+  if (!wrapper) return;
+
+  _isEnhancingResultsDom = true;
+  try {
+    // Clean up orphaned .table-quick-tools bars when a container temporarily shows an empty-state <p>
+    wrapper.querySelectorAll(".table-quick-tools").forEach((bar) => {
+      const next = bar.nextElementSibling;
+      if (!next || !next.querySelector("table.data-table")) {
+        bar.remove();
+      }
+    });
+
+    // Ensure every table inside Results sits inside a horizontal .table-scroll container
+    wrapper.querySelectorAll("table").forEach((tbl) => {
+      let scrollWrap = tbl.closest(".table-scroll");
+      if (!scrollWrap && tbl.parentElement) {
+        if (tbl.parentElement.children.length === 1 && tbl.parentElement.tagName === "DIV") {
+          tbl.parentElement.classList.add("table-scroll");
+          scrollWrap = tbl.parentElement;
+        } else {
+          const div = document.createElement("div");
+          div.className = "table-scroll";
+          tbl.parentNode.insertBefore(div, tbl);
+          div.appendChild(tbl);
+          scrollWrap = div;
+        }
+      }
+      if (scrollWrap && scrollWrap.dataset.scrollShadowBound !== "1") {
+        scrollWrap.dataset.scrollShadowBound = "1";
+        scrollWrap.addEventListener("scroll", () => updateSingleTableScrollShadow(scrollWrap), {
+          passive: true,
+        });
+      }
+
+      enhanceTableColumnsAndSemantics(tbl);
+      attachTableSorting(tbl);
+      if (scrollWrap) {
+        attachTableQuickFilter(tbl, scrollWrap);
+        updateSingleTableScrollShadow(scrollWrap);
+      }
+    });
+
+    applyResultsTechnicalTooltips(wrapper);
+    enhanceTrajectoryAndMatchCopyButtons(wrapper);
+  } finally {
+    _isEnhancingResultsDom = false;
+  }
+}
+
+function scheduleResultsDomEnhancement() {
+  if (_resultsEnhanceRaf) cancelAnimationFrame(_resultsEnhanceRaf);
+  _resultsEnhanceRaf = requestAnimationFrame(() => {
+    _resultsEnhanceRaf = 0;
+    enhanceResultsDom();
+  });
+}
+
+async function copyTextToClipboardWithFeedback(btn, rawText) {
+  const text = String(rawText || "").trim();
+  if (!text) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    const prevLabel = btn.dataset.origCopyLabel || btn.textContent;
+    btn.dataset.origCopyLabel = prevLabel;
+    btn.textContent = "Copied";
+    btn.classList.add("is-copied");
+    setTimeout(() => {
+      btn.textContent = prevLabel;
+      btn.classList.remove("is-copied");
+    }, 1500);
+  } catch (_) {
+    // Ignore clipboard permission errors in headless environments
+  }
+}
+
+function initResultsReadabilityEnhancers() {
+  const wrapper = document.getElementById("results-content-wrapper");
+  if (!wrapper) return;
+
+  const expandBtn = document.getElementById("results-expand-all-btn");
+  if (expandBtn) {
+    expandBtn.addEventListener("click", () => setAllResultsDisclosuresOpen(true));
+  }
+  const collapseBtn = document.getElementById("results-collapse-all-btn");
+  if (collapseBtn) {
+    collapseBtn.addEventListener("click", () => setAllResultsDisclosuresOpen(false));
+  }
+
+  // Delegated Copy button handler across all rationale, transcript, and audit cards
+  wrapper.addEventListener("click", (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest(".btn-copy-card") : null;
+    if (!btn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const containerSel = btn.dataset.copyClosest;
+    const targetSel = btn.dataset.copySelector;
+    const scope = containerSel ? btn.closest(containerSel) : btn.parentElement;
+    if (!scope) return;
+    let sourceEl = targetSel ? scope.querySelector(targetSel) : scope;
+    if (!sourceEl) sourceEl = scope;
+    const clone = sourceEl.cloneNode(true);
+    clone.querySelectorAll(".btn-copy-card").forEach((b) => b.remove());
+    copyTextToClipboardWithFeedback(btn, clone.textContent || "");
+  });
+
+  // Refresh scroll shadows whenever any progressive disclosure <details> opens
+  wrapper.addEventListener(
+    "toggle",
+    (ev) => {
+      if (ev.target && ev.target.tagName === "DETAILS" && ev.target.open) {
+        requestAnimationFrame(() => refreshAllTableScrollShadows());
+      }
+    },
+    true,
+  );
+
+  // MutationObserver keeps dynamic re-renders (subtabs, filters, pagination) automatically enhanced
+  const observer = new MutationObserver((mutations) => {
+    if (_isEnhancingResultsDom) return;
+    const meaningful = mutations.some((m) => m.type === "childList" && (m.addedNodes.length || m.removedNodes.length));
+    if (meaningful) {
+      scheduleResultsDomEnhancement();
+    }
+  });
+  observer.observe(wrapper, { childList: true, subtree: true });
+
+  // Scroll-spy & resize sync for sticky jump bar and horizontal scroll shadows
+  const clearPinnedJumpOnManualScroll = () => {
+    _pinnedJumpTarget = null;
+  };
+  window.addEventListener("wheel", clearPinnedJumpOnManualScroll, { passive: true });
+  window.addEventListener("touchmove", clearPinnedJumpOnManualScroll, { passive: true });
+
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (_resultsScrollSpyRaf) return;
+      _resultsScrollSpyRaf = requestAnimationFrame(() => {
+        _resultsScrollSpyRaf = 0;
+        updateResultsJumpScrollSpy();
+      });
+    },
+    { passive: true },
+  );
+
+  window.addEventListener(
+    "resize",
+    () => {
+      syncResultsStickyOffsets();
+      refreshAllTableScrollShadows();
+    },
+    { passive: true },
+  );
+
+  // Auto-open all disclosures before printing and restore afterward
+  window.addEventListener("beforeprint", () => {
+    const detailsList = Array.from(wrapper.querySelectorAll("details"));
+    _prePrintDisclosureStates = detailsList.map((d) => ({ el: d, wasOpen: d.open }));
+    detailsList.forEach((d) => {
+      d.open = true;
+    });
+  });
+
+  window.addEventListener("afterprint", () => {
+    if (Array.isArray(_prePrintDisclosureStates)) {
+      _prePrintDisclosureStates.forEach(({ el, wasOpen }) => {
+        if (el) el.open = wasOpen;
+      });
+      _prePrintDisclosureStates = null;
+    }
+  });
+}
+
 /* ---------------- EVENT BINDINGS & INIT ---------------- */
 
 function bindEvents() {
+  initResultsReadabilityEnhancers();
+
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });

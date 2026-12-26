@@ -6,6 +6,7 @@ import asyncio
 import builtins
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -2070,14 +2071,235 @@ def test_dashboard_hig_simplicity_and_508_refinements(client: TestClient) -> Non
     assert ".seg-lifecycle" in css
 
 
+def test_results_page_readability_navigation_and_at_a_glance(client: TestClient) -> None:
+    """Verify sticky section jump bar, Expand/Collapse All controls, and At-a-Glance executive strip."""
+    html = client.get("/").text
+    js = client.get("/static/app.js").text
+    css = client.get("/static/styles.css").text
+
+    assert 'id="results-jump-nav"' in html
+    assert 'class="results-jump-bar' in html
+    nav_match = re.search(r'<nav\b[^>]*\bid="results-jump-nav"[^>]*>', html)
+    assert nav_match is not None
+    nav_tag = nav_match.group(0)
+    assert "results-jump-bar" in nav_tag
+    assert 'aria-label="Results section navigation"' in nav_tag
+
+    assert 'id="results-jump-pills"' in html
+    assert 'id="results-expand-all-btn"' in html
+    assert 'id="results-collapse-all-btn"' in html
+    assert 'id="results-at-a-glance"' in html
+    assert 'class="at-a-glance-card' in html
+    assert 'id="results-overview-section"' in html
+
+    assert "renderResultsAtAGlance" in js
+    assert "updateResultsJumpNav" in js
+    assert "updateResultsJumpScrollSpy" in js
+    assert "setAllResultsDisclosuresOpen" in js
+    assert "beforeprint" in js
+    assert "afterprint" in js
+
+    assert ".results-jump-bar" in css
+    assert ".jump-pill" in css
+    assert ".at-a-glance-card" in css
+    assert ".glance-facts-grid" in css
+    assert ".glance-headline" in css
+
+    # Ensure mobile @media (max-width: 680px) lets top tabs wrap as on main rather than forcing horizontal scroll
+    mobile_block = re.search(r"@media\s*\(max-width:\s*680px\)\s*\{(.*?)\n\}", css, re.S)
+    assert mobile_block is not None
+    assert ".tab-nav" not in mobile_block.group(1)
+    assert ".tab-btn" not in mobile_block.group(1)
 
 
+def test_results_page_progressive_disclosure_and_zero_data_loss_ids(client: TestClient) -> None:
+    """Verify progressive disclosure wrappers and ensure all existing Results DOM element IDs remain intact."""
+    html = client.get("/").text
+
+    disclosure_ids = [
+        "agentic-benchmark-table-disclosure",
+        "agentic-9b-disclosure",
+        "agentic-trajectory-disclosure",
+        "sim-behavior-disclosure",
+        "sim-transcript-disclosure",
+        "fmk-cond-compliance-disclosure",
+        "fmk-heatmaps-disclosure",
+        "fmk-divergence-disclosure",
+        "fmk-rationales-disclosure",
+        "blinding-audit-disclosure",
+    ]
+    for disc_id in disclosure_ids:
+        assert f'id="{disc_id}"' in html
+
+    # Existing FMK advanced disclosure must remain intact (robust to id/extra classes)
+    assert 'class="advanced-disclosure' in html
+
+    # Every pre-existing Results & Analysis element ID from main (plus section anchors) must remain present (zero data loss)
+    preserved_ids = [
+        "tab-panel-results",
+        "results-run-select",
+        "results-metric-select",
+        "results-q-filter",
+        "results-duplicate-run-btn",
+        "dl-report-md",
+        "dl-summary-json",
+        "dl-results-csv",
+        "dl-phase-timings-json",
+        "dl-progress-json",
+        "results-empty-state",
+        "results-content-wrapper",
+        "kpi-grid",
+        "factorial-card",
+        "factorial-card-title",
+        "factorial-card-desc",
+        "omnibus-badges",
+        "heatmap-container",
+        "forest-plot-card",
+        "forest-family-select",
+        "forest-plot-container",
+        "contrasts-card",
+        "subtab-label-primary",
+        "subtab-label-cultural",
+        "subtab-label-individual",
+        "subtab-label-domain",
+        "contrast-table-container",
+        "model-judge-comparison-section",
+        "mj-summary-badges",
+        "mj-content-container",
+        "agentic-results-section",
+        "agentic-section-desc",
+        "agentic-kpi-strip",
+        "agentic-benchmark-cards",
+        "agentic-benchmark-table",
+        "agentic-group-behavior-title",
+        "agentic-group-behavior-table",
+        "agentic-9a-table",
+        "agentic-9b-table",
+        "research-arena-panel",
+        "research-xaxis-tokens",
+        "research-xaxis-steps",
+        "research-kpi-strip",
+        "research-scatter-chart",
+        "research-phase-bars",
+        "research-leaderboard-table",
+        "traj-filter-benchmark",
+        "traj-filter-task",
+        "traj-filter-condition",
+        "traj-filter-status",
+        "traj-list-pane",
+        "traj-detail-pane",
+        "simulation-results-section",
+        "simulation-results-title",
+        "simulation-section-desc",
+        "sim-dl-summary-json",
+        "sim-dl-results-csv",
+        "sim-dl-report-md",
+        "simulation-kpi-strip",
+        "sim-tournament-analytics-block",
+        "sim-seat-swap-banner",
+        "sim-tournament-stage-b-views",
+        "sim-tournament-leaderboard-container",
+        "sim-tournament-matrix-title",
+        "sim-tournament-matrix-desc",
+        "sim-tournament-matrix-select",
+        "sim-tournament-matrix-container",
+        "sim-heatmap-title",
+        "sim-heatmap-metric-select",
+        "simulation-heatmap-container",
+        "sim-curves-title",
+        "sim-curves-desc",
+        "simulation-legend-strip",
+        "sim-curve-1-title",
+        "sim-coop-curve-container",
+        "sim-curve-2-title",
+        "sim-payoff-curve-container",
+        "sim-extra-curves-grid",
+        "sim-curve-3-title",
+        "sim-gini-curve-container",
+        "sim-curve-4-title",
+        "sim-action-curve-container",
+        "sim-behavior-table-title",
+        "simulation-behavior-table",
+        "sim-contrast-family-select",
+        "sim-contrast-metric-select",
+        "simulation-contrasts-table",
+        "sim-matches-count-badge",
+        "sim-filter-condition",
+        "sim-filter-cond-b",
+        "sim-filter-visibility",
+        "sim-filter-policy",
+        "sim-filter-scenario",
+        "sim-page-prev-btn",
+        "sim-page-info",
+        "sim-page-next-btn",
+        "sim-match-list-pane",
+        "sim-match-detail-pane",
+        "fmk-results-section",
+        "fmk-results-title",
+        "fmk-section-desc",
+        "fmk-filter-category",
+        "fmk-filter-slice",
+        "fmk-kpi-strip",
+        "fmk-compliance-heading",
+        "fmk-group-compliance-table",
+        "fmk-category-compliance-table",
+        "fmk-condition-compliance-table",
+        "fmk-contrast-family-select",
+        "fmk-contrast-outcome-select",
+        "fmk-contrasts-table",
+        "fmk-heatmap-heading",
+        "fmk-heatmap-desc",
+        "fmk-heatmap-mode-select",
+        "fmk-assignment-heatmap-container",
+        "fmk-divergence-table",
+        "fmk-rationales-count-badge",
+        "fmk-rat-filter-set",
+        "fmk-rat-filter-condition",
+        "fmk-rat-filter-outcome",
+        "fmk-rat-prev-btn",
+        "fmk-rat-page-info",
+        "fmk-rat-next-btn",
+        "fmk-rationales-list",
+        "blinding-audit-card",
+        "blinding-only-redacted",
+        "btn-load-blinding",
+        "blinding-audit-container",
+    ]
+    for elem_id in preserved_ids:
+        assert f'id="{elem_id}"' in html, f"Missing preserved Results element ID: {elem_id}"
 
 
+def test_results_page_table_enhancers_tooltips_and_copy_ergonomics(client: TestClient) -> None:
+    """Verify generic table sorting/filtering, glossary tooltips, significance pills, and rationale copy controls."""
+    html = client.get("/").text
+    css = client.get("/static/styles.css").text
+    js = client.get("/static/app.js").text
 
+    for asset_text in (html, css, js):
+        assert "\u2014" not in asset_text
 
+    assert "RESULTS_TECH_GLOSSARY" in js
+    assert "applyResultsTechnicalTooltips" in js
+    assert "attachTableSorting" in js
+    assert "attachTableQuickFilter" in js
+    assert "enhanceResultsDom" in js
+    assert "copyTextToClipboardWithFeedback" in js
+    assert "formatQValueSigPillHtml" in js
 
-
-
-
-
+    for selector in (
+        ".can-scroll-left",
+        ".can-scroll-right",
+        ".sig-pill-strong",
+        ".sig-pill-mod",
+        ".sig-pill-ns",
+        ".delta-pos",
+        ".delta-neg",
+        ".info-tip-badge",
+        ".table-quick-tools",
+        ".table-search-input",
+        ".sortable-th",
+        ".card-meta-bar",
+        ".btn-copy-card",
+        ".readable-prose-72ch",
+    ):
+        assert selector in css

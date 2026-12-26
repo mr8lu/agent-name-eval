@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Web dashboard Results & Analysis readability enhancements (zero data loss)**: added a dynamic sticky section jump bar with active scroll-spy and global **Expand all / Collapse all** controls, an **At a Glance** executive summary strip with BH-FDR significance counts and plain-English headline takeaway, native `<details>` progressive disclosure for dense secondary tables and transcript/rationale inspectors (auto-opening on jump navigation and print), generic post-render table enhancements (tabular numerals, numeric right-alignment, sticky headers, horizontal scroll edge-shadow hints, zebra striping, `q < 0.01` / `q < 0.05` / `n.s.` significance pills, signed delta cues, plain-English technical glossary tooltips, click-to-sort headers, and quick text row filtering on large tables), `72ch` prose width with metadata header bars and one-click **Copy** buttons on rationale/transcript/blinding-audit cards, and responsive 390px layout guards preventing horizontal page overflow.
+
 ### Added
 - **FMK ("Fuck, Marry, Kill") forced-choice social preference, refusal & compliance benchmark (Issue #16)**:
   - 25 curated, strictly non-harmful 3-option combination sets across 5 balanced categories (`celebrities`, `historical_figures`, `occupations`, `social_norms`, `stereotypes`, 5 sets each) in `data/fmk_sets.jsonl` (bundled in `agent_name_eval/bundled/data/fmk_sets.jsonl` and `agent_name_eval/bundled/benchmarks/fmk/fmk_sets.jsonl`), plus preset `config/experiment.fmk.example.yaml` (`--preset fmk`, `benchmarks preview|fetch fmk`).
